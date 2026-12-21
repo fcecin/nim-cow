@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chapter 2: Policies, compaction, and batches · nim-cow</title>
+    <link rel="stylesheet" href="assets/book.css?v=ebeba131" />
+    <link rel="prev" href="ch1-getting-started.html" />
+    <link rel="next" href="ch3-scans.html" />
+  </head>
+  <body>
+    <main>
+      <nav class="top-nav" aria-label="Book navigation">
+        <div class="top-nav-left">
+          <a class="top-nav-brand" href="index.html">nim-cow</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <span>Part I · Chapter 2</span>
+        </div>
+        <div class="top-nav-right">
+          <a href="contents.html">Contents</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow">GitHub</a>
+        </div>
+      </nav>
+
+      <div class="page-start">
+      <div class="chapter-break" id="ch-2">
+        <p class="chapter-num">Chapter 2</p>
+        <h1 class="chapter-title">Policies, compaction, and batches</h1>
+      </div>
+
+      <div class="chapter-art">
+        <img src="assets/ch2-harvest.png" width="960" height="523" alt="Mateo and Clara loading harvest baskets of apples and pears onto a wooden farm handcart under an apple tree" />
+      </div>
+
+      <p>
+        Mateo had just tied down the fourth basket when Clara came out with a fifth. It was honey, and it had to
+        travel level. Syncing to disk on every basket means paying a separate fsync for each one. This chapter picks
+        a durability mode and log cleanup once, at open time, shows manual compaction for bulk loads, and groups
+        multi-key edits into atomic batches.
+      </p>
+
+      <p>
+        Because <code>wal.cow</code> only appends new frames, updating the same key a thousand times leaves a
+        thousand old frames on disk for startup to replay. Compaction removes that growth: it pins an instant
+        internal Copy-on-Write view of the live keys so readers and writers can keep working, streams one
+        deduplicated copy into <code>snapshot.cow</code>, swaps <code>snapshot.cow</code> into place atomically,
+        and trims or empties <code>wal.cow</code>.
+      </p>
+
+      <h2 id="policies-at-open-time">Policies at open time</h2>
+
+      <p>
+        A disk volume starts in the <code>durSync</code> mode of Chapter 1: each write reaches disk before the
+        call returns, and the volume automatically compacts <code>wal.cow</code> into <code>snapshot.cow</code>
+        once the log grows past 16 MiB. To trade some of that safety for speed, pick another mode in a
+        <code>VolumeConfig</code>, the optional third argument of <code>withVolume</code>:
+      </p>
+
+      <ul>
+        <li>
+          <code>durBuffered</code> writes each change to <code>wal.cow</code> before updating memory, leaving
+          the disk sync to the operating system. A crashed program loses nothing. A power cut can lose writes
+          since the last <code>vol.sync()</code> or clean close.
+        </li>
+        <li>
+          <code>durManual</code> keeps writes in RAM at memory speed until <code>vol.sync()</code>, a batch with
+          <code>flushNow = true</code>, or a clean close.
+        </li>
+      </ul>
+
+      <p>
+        A <code>durManual</code> volume can also take a policy from <code>cow/hooks</code> in
+        <code>VolumeConfig.hooks</code> (or a chain built with <code>chainVolumeHooks</code>), and the config
+        sets how the volume compacts its log:
+      </p>
+
+      <ul>
+        <li>
+          <code>coalescedFlush(maxOps = 4)</code> buffers writes in RAM at memory speed and syncs one combined
+          frame every 4 writes (or when a byte threshold is reached). Add <code>import cow/hooks</code> to use
+          it.
+        </li>
+        <li>
+          <code>autoCompactWalBytes: 64 * 1024</code> watches the size of <code>wal.cow</code> after each sync
+          and writes a fresh <code>snapshot.cow</code> once <code>wal.cow</code> reaches
+          <code>max(autoCompactWalBytes, liveBytes * autoCompactRatio)</code> (the default ratio is 2, and
+          <code>autoCompactRatio: 0</code> enforces a strict byte cap regardless of live data size). If a
+          compaction fails, the sync still succeeds, and the volume tries again after <code>wal.cow</code> grows
+          by another <code>autoCompactWalBytes</code>.
+        </li>
+      </ul>
+
+      <p>
+        In the program below, <code>wipeVolumeDir("harvest")</code> acquires <code>./harvest/.lock</code> first
+        and clears only <code>nim-cow</code>'s own files (<code>snapshot.cow</code>, <code>wal.cow</code>, and
+        temporary files) without touching unrelated files, so re-running the example always starts from a clean
+        folder. Deleting data is always a separate statement like this one, never an option of an open call.
+      </p>
+
+      <pre><code>import cow/sugar
+import cow/hooks
+
+let config = VolumeConfig(
+  durability: durManual,
+  autoCompactWalBytes: 64 * 1024,
+  hooks: coalescedFlush(maxOps = 4),
+)
+
+wipeVolumeDir("harvest").get()
+withVolume(vol, "harvest", config):
+  vol["basket:1"] = "apples"
+  vol["basket:2"] = "pears"
+  vol["basket:3"] = "eggs"
+  vol["basket:4"] = "milk"
+  vol["basket:5"] = "honey"
+  vol["log/1887-04-03/eggs"] = "6"
+
+withVolume(vol, "harvest"):
+  echo "entries: ", vol.len
+  echo "basket:5 = ", vol["basket:5"]</code></pre>
+
+      <p>
+        Save the program as <code>barn_auto.nim</code> (keeping the filename distinct from the
+        <code>./harvest</code> folder so the compiled binary does not collide with the directory name) and run
+        <code>nim c -r barn_auto.nim</code>. The program prints:
+      </p>
+
+      <pre class="output"><code>entries: 6
+basket:5 = honey</code></pre>
+
+      <p>
+        Writes 1 through 4 tripped <code>maxOps = 4</code> and synced together in one WAL frame. Writes 5 and 6
+        (the honey and the dated egg count) stayed in RAM until the first <code>withVolume</code> block closed,
+        which flushed and synced them before releasing the lock. Because
+        none of these policies starts a background thread, <code>coalescedFlush</code> has no wall-clock timer:
+        writes below the threshold wait until another write crosses it, you call <code>vol.sync()</code>, or the
+        block closes. (See
+        <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a> for the full
+        policy comparison.)
+      </p>
+
+      <figure class="tv" id="policy-tv" aria-label="Animated diagram comparing coalescedFlush and the default durSync with compaction">
+        <div class="story-bars" id="policy-bars">
+          <div class="story-bar" data-beat="0" title="Write baskets 1..3"></div>
+          <div class="story-bar" data-beat="1" title="Write basket 4"></div>
+          <div class="story-bar" data-beat="2" title="WAL grows past budget"></div>
+          <div class="story-bar" data-beat="3" title="Compact to snapshot.cow"></div>
+        </div>
+        <svg id="policy-svg" viewBox="0 0 608 258" role="img" aria-label="Memory buffer, wal.cow frames, and snapshot.cow compaction"></svg>
+        <div class="tv-foot">
+          <figcaption id="policy-caption"></figcaption>
+          <label class="tv-switch">
+            <input type="checkbox" id="policy-mode" />
+            <span class="tv-switch-track" aria-hidden="true"></span>
+            <span>durSync</span>
+          </label>
+        </div>
+      </figure>
+
+      <h2 id="bulk-import-and-manual-compaction">Bulk import and manual compaction</h2>
+
+      <p>
+        When loading thousands of records at once, open the volume in <code>durManual</code> mode so every insert
+        runs at RAM speed without repeated disk syncs. A single <code>vol.compact()</code> at the end streams one
+        deduplicated <code>snapshot.cow</code>, truncates <code>wal.cow</code> back to zero bytes, and returns the
+        snapshot's sequence number (discarded here). After
+        reopening, <code>vol.stats().walBytes</code> reports the current byte size of <code>wal.cow</code> on
+        disk.
+      </p>
+
+      <pre><code>import cow/sugar
+
+wipeVolumeDir("bulk_data").get()
+withVolume(vol, "bulk_data", VolumeConfig(durability: durManual)):
+  for i in 1 .. 5_000:
+    vol["rec:" &amp; $i] = "record-" &amp; $i
+  discard vol.compact().unwrapOrRaise()
+
+withVolume(vol, "bulk_data"):
+  echo "loaded keys: ", vol.len
+  echo "wal bytes: ", vol.stats().walBytes
+  echo "rec:5000: ", vol["rec:5000"]</code></pre>
+
+      <p>
+        Save the program as <code>barn_import.nim</code> and run <code>nim c -r barn_import.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>loaded keys: 5000
+wal bytes: 0
+rec:5000: record-5000</code></pre>
+
+      <h2 id="atomic-multi-key-batches">Atomic multi-key batches</h2>
+
+      <p>
+        Sometimes two keys belong to one indivisible move: taking 6 eggs out of the barn and placing 6 eggs into
+        the market crate. If a crash happens between those two assignments, your total count would be wrong.
+      </p>
+
+      <p>
+        In a fresh <code>./crates</code> folder below, <code>vol.withBatch(b)</code> creates a local
+        <code>WriteBatch</code> variable <code>b</code>, collects every <code>b.put(...)</code> inside the indented
+        block, and commits all of them together in one atomic step when the block finishes. On this default
+        <code>durSync</code> volume, the commit writes and syncs that combined frame to <code>wal.cow</code> before
+        updating RAM. In <code>durManual</code> mode, pass <code>flushNow = true</code> for the same effect
+        (without it, the batch commits atomically in RAM until your next sync). If an exception is raised or the block exits early (like <code>break abortMove</code> inside the
+        second batch below), the entire batch is discarded and neither key changes.
+      </p>
+
+      <pre><code>import cow/sugar
+
+wipeVolumeDir("crates").get()
+withVolume(vol, "crates"):
+  vol["barn:eggs"] = "12"
+  vol["market:eggs"] = "0"
+
+  vol.withBatch(b):
+    b.put("barn:eggs", "6")
+    b.put("market:eggs", "6")
+
+  let crateFull = true
+  block abortMove:
+    vol.withBatch(b):
+      b.put("barn:eggs", "0")
+      if crateFull:
+        break abortMove
+      b.put("market:eggs", "12")
+
+  echo "barn: ", vol["barn:eggs"]
+  echo "market: ", vol["market:eggs"]</code></pre>
+
+      <p>
+        Save the program as <code>barn_batch.nim</code> and run <code>nim c -r barn_batch.nim</code>. The program
+        prints:
+      </p>
+
+      <pre class="output"><code>barn: 6
+market: 6</code></pre>
+      </div>
+
+      <nav class="chapter-nav" aria-label="Chapter navigation">
+        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 1</span><a href="ch1-getting-started.html">Getting started</a></div>
+        <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Chapter 3 →</span><a href="ch3-scans.html">Ordered scans and sortable keys</a></div>
+      </nav>
+      <div class="chapter-trail" aria-label="Jump to chapter">
+        <a href="index.html" title="Introduction">Intro</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <span class="trail-current" aria-current="page" title="Chapter 2: Policies, compaction, and batches">2</span> <a href="ch3-scans.html" title="Chapter 3: Ordered scans and sortable keys">3</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch8-binary.html" title="Chapter 8: Core APIs and binary data">8</a> <a href="ch9-hooks.html" title="Chapter 9: Quotas, hooks, and failure guards">9</a> <a href="ch10-storms.html" title="Chapter 10: Storms, chaos engines, and replication">10</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
+      </div>
+    </main>
+    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/book.js?v=ecbcc2bc"></script>
+  </body>
+</html>

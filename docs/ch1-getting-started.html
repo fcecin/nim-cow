@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chapter 1: Getting started · nim-cow</title>
+    <link rel="stylesheet" href="assets/book.css?v=ebeba131" />
+    <link rel="prev" href="index.html" />
+    <link rel="next" href="ch2-syncing.html" />
+  </head>
+  <body>
+    <main>
+      <nav class="top-nav" aria-label="Book navigation">
+        <div class="top-nav-left">
+          <a class="top-nav-brand" href="index.html">nim-cow</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <span>Part I · Chapter 1</span>
+        </div>
+        <div class="top-nav-right">
+          <a href="contents.html">Contents</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow">GitHub</a>
+        </div>
+      </nav>
+
+      <div class="page-start">
+      <div class="part-break" id="part-1">
+        <p class="part-num">Part I</p>
+        <p class="part-title">Basics</p>
+        <p class="part-summary">Opening volumes, reading and writing keys, durability policies, compaction, atomic batches, sorted scans, and sortable keys.</p>
+      </div>
+
+      <div class="chapter-break" id="ch-1">
+        <p class="chapter-num">Chapter 1</p>
+        <h1 class="chapter-title">Getting started</h1>
+      </div>
+
+      <div class="chapter-art">
+        <img src="assets/ch1-dawn.png" width="960" height="504" alt="A wooden barn porch bench at dawn holding a basket of eggs, a milk pail, and an open blank notebook with a pencil" />
+      </div>
+
+      <p>
+        Dawn, and the bench by the henhouse already holds a basket of eggs, a pail of milk, and a notebook with
+        nothing in it yet. This chapter fills the first page: open a volume with <code>withVolume</code>, write
+        <code>vol["eggs"] = "6"</code>, read it back, and keep it on disk so it is still six eggs tomorrow,
+        whatever happens to the lights in the night.
+      </p>
+
+      <h2 id="installation">Installation</h2>
+
+      <p>
+        <code>nim-cow</code> requires Nim <code>2.2.0</code> or later (<code>--mm:orc</code>,
+        <code>--mm:arc</code>, or <code>--mm:atomicArc</code>; legacy <code>--mm:refc</code> is unsupported) and
+        the <code>results</code> package. Installing the package exposes the <code>cow</code> module:
+      </p>
+
+      <pre><code>nimble install https://github.com/fcecin/nim-cow</code></pre>
+
+      <p>
+        Or add these requirements to your project's <code>.nimble</code> file:
+      </p>
+
+      <pre><code>requires "nim >= 2.2.0"
+requires "results >= 0.5.0 &amp; &lt; 0.6.0"
+requires "https://github.com/fcecin/nim-cow"</code></pre>
+
+      <h2 id="a-first-program">A first program</h2>
+
+      <p>
+        In <code>nim-cow</code>, your data lives in a <code>Volume</code>: a map from keys to values (Nim strings
+        or raw bytes). You read straight from memory, and each write to a disk volume reaches the disk before
+        the call returns.
+      </p>
+
+      <p>
+        Start with the smallest possible program: an unnamed, RAM-only volume that stores one value and reads it
+        back. <code>withMemoryVolume</code> keeps everything in RAM, so nothing touches the disk yet.
+      </p>
+
+      <pre><code>import cow/sugar
+
+withMemoryVolume(vol):
+  vol["eggs"] = "6"
+  echo vol["eggs"]</code></pre>
+
+      <p>
+        Save the program as <code>barn.nim</code> and run <code>nim c -r barn.nim</code>. The program prints:
+      </p>
+
+      <pre class="output"><code>6</code></pre>
+
+      <p>
+        <code>withMemoryVolume(vol)</code> opens an anonymous <code>Volume</code>, binds it to <code>vol</code> for the
+        indented block, and closes it automatically when the block finishes, even if an error is raised halfway
+        through. Because a <code>Volume</code> stores its bytes outside Nim's garbage-collected heap in C memory,
+        closing frees that memory cleanly on exit. With no directory, everything in this first volume
+        disappears as soon as the block ends.
+      </p>
+
+      <p>
+        Every example in this book starts with <code>import cow/sugar</code>. It imports the core of
+        <code>nim-cow</code> and adds the shorthand calls such as <code>withMemoryVolume</code> and
+        <code>vol["eggs"]</code>. <code>import cow</code> alone exports only the non-raising core, which returns
+        <code>Result</code> values instead of exceptions (Chapter 8).
+      </p>
+
+      <h2 id="defaults-and-deleting-keys">Defaults, deleting keys, and CowException</h2>
+
+      <p>
+        Shorthand calls like <code>withVolume</code> and <code>vol["eggs"]</code> raise a catchable
+        <code>CowException</code> if something goes wrong, such as looking up a missing key or hitting a locked
+        directory. Inspect <code>e.err.kind</code> (a <code>CowErrorKind</code> enum value such as
+        <code>cowNotFound</code> or <code>cowAlreadyLocked</code>) to branch on the exact failure. Whenever you
+        prefer non-raising error values without exceptions, Chapter 8 covers the underlying
+        <code>Result[T, CowError]</code> core on the exact same <code>Volume</code>.
+      </p>
+
+      <p>
+        To check membership without raising, write <code>"milk" in vol</code>. When you want a fallback value for
+        a missing key, call <code>vol.getOrDefault("milk", "0")</code> (which returns <code>"0"</code> if
+        <code>"milk"</code> is absent while still raising <code>CowException</code> for real storage errors). To
+        remove a key, call <code>vol.delete("eggs")</code>; deleting a missing key is a harmless no-op.
+      </p>
+
+      <pre><code>import cow/sugar
+
+withMemoryVolume(vol):
+  vol["eggs"] = "6"
+  echo "has eggs: ", "eggs" in vol
+  echo "missing milk: ", vol.getOrDefault("milk", "0")
+
+  vol.delete("eggs")
+  echo "remaining keys: ", vol.len
+
+  try:
+    discard vol["eggs"]
+  except CowException as e:
+    echo "error kind: ", e.err.kind</code></pre>
+
+      <p>
+        Save the program as <code>barn_delete.nim</code> and run <code>nim c -r barn_delete.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>has eggs: true
+missing milk: 0
+remaining keys: 0
+error kind: cowNotFound</code></pre>
+
+      <h2 id="saving-to-disk">Saving to disk</h2>
+
+      <p>
+        To keep data after a block closes or a program restarts, open the volume with <code>withVolume</code> and
+        a directory path as its second argument. That directory tells <code>nim-cow</code> where on disk to store the volume's
+        files and gives the volume a permanent address so later code can reopen it. A relative path like
+        <code>"barn"</code> uses <code>./barn</code> inside your current working directory (creating it
+        automatically if missing); you can pass an absolute path too, such as <code>"/var/lib/farm/barn"</code>.
+      </p>
+
+      <p>
+        Only one open <code>Volume</code> can hold a directory at a time, enforced by an exclusive
+        <code>.lock</code> file inside that folder. The lock covers only that exact directory, so
+        <code>./barn</code> and <code>./barn/coop</code> can be open at the same time with independent files.
+      </p>
+
+      <p>
+        When you run <code>vol["eggs"] = "6"</code> on a disk volume, <code>nim-cow</code> seals the change into
+        one frame with a CRC32C checksum, appends it to a
+        <a href="https://en.wikipedia.org/wiki/Write-ahead_logging">write-ahead log</a> (<code>wal.cow</code>),
+        asks the operating system to commit the bytes to disk, and only then updates memory. When the line
+        returns, the six eggs are safe on disk.
+      </p>
+
+      <pre><code>import cow/sugar
+
+withVolume(vol, "barn"):
+  vol["eggs"] = "6"
+
+withVolume(vol, "barn"):
+  echo vol["eggs"]</code></pre>
+
+      <p>
+        Save the program as <code>barn_disk.nim</code> and run <code>nim c -r barn_disk.nim</code>. The program
+        prints <code>6</code> and leaves a <code>./barn</code> directory on disk. Run it a second time and it
+        reopens <code>./barn</code>, replays <code>wal.cow</code>, and prints <code>6</code> again.
+      </p>
+
+      <h2 id="unsynced-writes-and-recovery">Unsynced writes and crash recovery</h2>
+
+      <p>
+        A disk write on every call is the safe default. For bulk work,
+        <code>VolumeConfig(durability: durManual)</code> keeps writes in memory until <code>vol.sync()</code> or a
+        clean close, and then writes them as one frame. The next program opens a fresh folder,
+        <code>./barn_2</code>, in this mode. It writes two keys, syncs after <code>"eggs"</code>, and fails
+        before syncing <code>"milk"</code>. <code>vol.sync()</code> is a core call that returns a
+        <code>Result</code>, and <code>unwrapOrRaise()</code> raises <code>CowException</code> if the sync fails.
+      </p>
+
+      <pre><code>import cow/sugar
+
+try:
+  withVolume(vol, "barn_2", VolumeConfig(durability: durManual)):
+    vol["eggs"] = "6"
+    vol.sync().unwrapOrRaise()
+
+    vol["milk"] = "2"
+    <span class="c"># No sync here.</span>
+    raise newException(IOError, "the lights went out")
+except IOError:
+  discard
+
+withVolume(vol, "barn_2"):
+  echo "eggs: ", "eggs" in vol
+  echo "milk: ", "milk" in vol</code></pre>
+
+      <p>
+        Save the program as <code>barn_unsynced.nim</code> and run <code>nim c -r barn_unsynced.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>eggs: true
+milk: false</code></pre>
+
+      <p>
+        Everything written before <code>vol.sync()</code> came back on reopen. The write after it stayed only in
+        memory, and because the block failed, <code>withVolume</code> closed the volume without flushing, so that
+        write vanished. A block that ends normally flushes and syncs its buffered writes when it closes. Peek inside <code>./barn_2</code> and you will find
+        just two files: <code>.lock</code> (holding the exclusive directory lock while open) and
+        <code>wal.cow</code> (holding each checksummed synced frame).
+      </p>
+
+      <p>
+        If a task in this mode updates three keys and fails on the fourth, the failure leaves the directory
+        untouched. If power cuts out partway through writing the last frame, reopening spots the bad CRC32C
+        checksum, trims the torn tail of <code>wal.cow</code>, and recovers up to the last intact frame.
+      </p>
+
+      <figure class="tv" id="wal-tv" aria-label="Animated diagram of memory and write-ahead log recovery">
+        <div class="story-bars" id="wal-bars">
+          <div class="story-bar" data-beat="0" title='vol["eggs"] = "6"'></div>
+          <div class="story-bar" data-beat="1" title="vol.sync()"></div>
+          <div class="story-bar" data-beat="2" title='vol["milk"] = "2"'></div>
+          <div class="story-bar" data-beat="3" title="block fails"></div>
+          <div class="story-bar" data-beat="4" title="reopen &amp; replay"></div>
+        </div>
+        <svg id="wal-svg" viewBox="0 0 608 258" role="img" aria-label="Memory Volume and on-disk wal.cow"></svg>
+        <div class="tv-foot">
+          <figcaption id="wal-caption"></figcaption>
+          <button type="button" class="plug-btn" id="wal-plug">
+            <span class="plug-dot" aria-hidden="true"></span>
+            <span>Pull the plug</span>
+          </button>
+        </div>
+      </figure>
+      </div>
+
+      <nav class="chapter-nav" aria-label="Chapter navigation">
+        <div class="chapter-nav-prev"><span class="nav-label">← Introduction</span><a href="index.html">nim-cow</a></div>
+        <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Chapter 2 →</span><a href="ch2-syncing.html">Policies, compaction, and batches</a></div>
+      </nav>
+      <div class="chapter-trail" aria-label="Jump to chapter">
+        <a href="index.html" title="Introduction">Intro</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <span class="trail-current" aria-current="page" title="Chapter 1: Getting started">1</span> <a href="ch2-syncing.html" title="Chapter 2: Policies, compaction, and batches">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans and sortable keys">3</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch8-binary.html" title="Chapter 8: Core APIs and binary data">8</a> <a href="ch9-hooks.html" title="Chapter 9: Quotas, hooks, and failure guards">9</a> <a href="ch10-storms.html" title="Chapter 10: Storms, chaos engines, and replication">10</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
+      </div>
+    </main>
+    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/book.js?v=ecbcc2bc"></script>
+  </body>
+</html>

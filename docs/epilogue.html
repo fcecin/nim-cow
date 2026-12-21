@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Epilogue: Memory in the open · nim-cow</title>
+    <link rel="stylesheet" href="assets/book.css?v=ebeba131" />
+    <link rel="prev" href="ch10-storms.html" />
+  </head>
+  <body>
+    <main>
+      <nav class="top-nav" aria-label="Book navigation">
+        <div class="top-nav-left">
+          <a class="top-nav-brand" href="index.html">nim-cow</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <span>Epilogue</span>
+        </div>
+        <div class="top-nav-right">
+          <a href="contents.html">Contents</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow">GitHub</a>
+        </div>
+      </nav>
+
+      <div class="page-start">
+      <div class="part-break" id="epilogue">
+        <p class="part-num">Epilogue</p>
+        <h1 class="part-title">Memory in the open</h1>
+      </div>
+
+      <p>
+        Write-ahead logs and streaming periodic snapshots make in-memory state crash-recoverable without
+        overwriting live structures in place. Off-GC Copy-on-Write B-trees let readers traverse frozen
+        point-in-time snapshots across OS threads without blocking on writer <code>fsync()</code> or compaction,
+        while leader-follower group commit coalesces concurrent durable writers into a single frame and sync.
+      </p>
+
+      <p>
+        When historical data outgrows RAM, append-only CRC32C-framed segment files let the operating system's page
+        cache serve concurrent cold reads through unlocked <code>pread()</code>. Sealed <code>.idx</code> sidecars
+        keep restarts proportional to the active segment, compact per-segment zone maps and Bloom filters skip
+        files that cannot match a query, and crash-atomic <code>dropSegment()</code> reclaims expired space in
+        constant time without compaction.
+      </p>
+
+      <p>
+        <code>nim-cow</code> puts those pieces together as an embedded pure-Nim library with one small dependency
+        (<code>results</code>), no separate daemon, and no async runtime requirement. It encodes record fields by
+        name so schemas can evolve over time, maintains secondary indexes atomically with ZigZag intersection,
+        defends against partial writes and failed <code>fsync()</code> calls, and ships checksummed WAL frames or
+        snapshots to a standby follower when needed.
+      </p>
+
+      <h2 id="when-another-tool-fits-better">When another tool fits better</h2>
+
+      <p>
+        No embedded store is right for every workload. Reach for a different tool when your requirements center
+        on:
+      </p>
+
+      <ul>
+        <li>
+          <strong>Ad-hoc SQL queries, multi-table joins, or multi-process shared-file access:</strong> use
+          <strong>SQLite</strong> (or <strong>DuckDB</strong> for columnar analytics). <code>nim-cow</code>
+          enforces single-process exclusive ownership via <code>.lock</code> and queries declared indexes rather
+          than running a SQL planner.
+        </li>
+        <li>
+          <strong>Mutable working sets far larger than RAM:</strong> use <strong>LMDB</strong>,
+          <strong>RocksDB</strong>, or <strong>Pebble</strong>. A <code>Volume</code> keeps its live working set
+          in RAM; <code>SegmentStore</code> is built for append-only cold history and bulk drops, not random
+          in-place overwrites across terabytes.
+        </li>
+        <li>
+          <strong>Multi-leader consensus, automatic failover, or distributed transactions:</strong> use
+          <strong>PostgreSQL</strong>, <strong>etcd</strong> (Raft), or <strong>FoundationDB</strong>.
+          <code>nim-cow</code> provides single-leader WAL and snapshot shipping to standby followers, not
+          distributed consensus.
+        </li>
+        <li>
+          <strong>Short-lived volatile state with no durability or cross-thread snapshot needs:</strong> Nim's
+          standard <code>Table</code> and <code>seq</code> are simpler and already in the standard library.
+        </li>
+      </ul>
+
+      <h2 id="where-to-go-next">Where to go next</h2>
+
+      <ul>
+        <li>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Operational &amp; Policies Guide (<code>POLICIES.md</code>)</a>
+          — durability profile comparison, two-tier locking boundaries, custom hook patterns, failure-mode matrix,
+          and recovery runbook.
+        </li>
+        <li>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/FORMAT.md">On-disk format (<code>FORMAT.md</code>)</a>
+          — every byte of <code>wal.cow</code>, <code>snapshot.cow</code>, the segment files and their checksums,
+          with hex examples.
+        </li>
+        <li>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/ARCHITECTURE.md">Architecture map (<code>ARCHITECTURE.md</code>)</a>
+          — module dependency graph, internal chapter ownership, and lock ordering.
+        </li>
+        <li>
+          <a href="https://github.com/fcecin/nim-cow/tree/main/examples">Example programs</a> — five short programs
+          that grow from a key-value store to typed records, threads with transactions, and a cold archive.
+        </li>
+        <li>
+          <a href="versions.html">Version history</a> — release notes and module summary starting with
+          <code>0.1.0</code>.
+        </li>
+        <li>
+          <a href="https://github.com/fcecin/nim-cow">GitHub repository</a> — source modules under
+          <code>cow/</code>, benchmarks (<code>nimble bench</code>), test suites (<code>nimble test</code>), the
+          <code>cowctl</code> command-line tool (<code>nimble cowctl</code>), and the local fuzzing and soak
+          runners (<code>tools/fuzz/run_fuzz.sh</code>, <code>tools/soak.sh</code>).
+        </li>
+      </ul>
+
+      <div class="epilogue-art">
+        <img
+          src="assets/epilogue-meadow.png?v=6e6c7875"
+          width="1080"
+          height="613"
+          loading="lazy"
+          alt="Mateo napping against a leafy apple tree with the cow's smooth rounded-tip hoverboard leaning quietly against the trunk beside him, Clara sitting on a plaid picnic blanket holding out a russet apple beside a basket, stoneware milk jug, and closed twine-tied notebook, while the natural spotted cow rests peacefully in the clover with her eyes gently closed and her sleek faceted visor pushed up onto her brow"
+        />
+      </div>
+
+      <p class="colophon">
+        Version 0.1.0 · 2026-12-20 · <a href="versions.html">Version history</a>
+      </p>
+      </div>
+
+      <nav class="chapter-nav" aria-label="Chapter navigation">
+        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 10</span><a href="ch10-storms.html">Storms, chaos engines, and replication</a></div>
+        <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Reference</span><a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Operational guide</a></div>
+      </nav>
+      <div class="chapter-trail" aria-label="Jump to chapter">
+        <a href="index.html" title="Introduction">Intro</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Policies, compaction, and batches">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans and sortable keys">3</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch8-binary.html" title="Chapter 8: Core APIs and binary data">8</a> <a href="ch9-hooks.html" title="Chapter 9: Quotas, hooks, and failure guards">9</a> <a href="ch10-storms.html" title="Chapter 10: Storms, chaos engines, and replication">10</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <span class="trail-current" aria-current="page" title="Epilogue: Memory in the open">Epilogue</span>
+      </div>
+    </main>
+    <script src="assets/book.js?v=ecbcc2bc"></script>
+  </body>
+</html>

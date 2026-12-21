@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chapter 7: Cold archives bigger than RAM · nim-cow</title>
+    <link rel="stylesheet" href="assets/book.css?v=ebeba131" />
+    <link rel="prev" href="ch6-indexes.html" />
+    <link rel="next" href="ch8-binary.html" />
+  </head>
+  <body>
+    <main>
+      <nav class="top-nav" aria-label="Book navigation">
+        <div class="top-nav-left">
+          <a class="top-nav-brand" href="index.html">nim-cow</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <span>Part II · Chapter 7</span>
+        </div>
+        <div class="top-nav-right">
+          <a href="contents.html">Contents</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow">GitHub</a>
+        </div>
+      </nav>
+
+      <div class="page-start">
+      <div class="chapter-break" id="ch-7">
+        <p class="chapter-num">Chapter 7</p>
+        <h1 class="chapter-title">Cold archives bigger than RAM</h1>
+      </div>
+
+      <div class="chapter-art">
+        <img src="assets/ch7-vault.png" width="960" height="722" alt="Cozy barn hayloft with hanging herbs, a tiny wooden stepladder, pitchfork, and fiber bundles tied with twine opening directly into a cavernous subterranean vault of magnetic tape reels and disc packs where Mateo rides a brass pneumatic lift" />
+      </div>
+
+      <p>
+        Behind the hayloft, where the back wall used to be, the archive runs on into the hillside in racks of
+        sealed reels that the lamplight does not reach the end of. A <code>Volume</code> holds its working keys
+        in RAM for instant reads and Copy-on-Write snapshots, which works cleanly for live state and active
+        indexes; ten years of daily harvest logs and cold-chain readings will eventually outgrow memory.
+      </p>
+
+      <p>
+        For historical data that outgrows RAM, <code>nim-cow</code> provides
+        <code>SegmentStore</code>: numbered, append-only CRC32C-framed segment files on disk named with 16-digit
+        lowercase hex IDs (so segment <code>2022</code> is <code>seg_00000000000007e6.dat</code>, segment
+        <code>2023</code> is <code>seg_00000000000007e7.dat</code>, and so on). Reads use the operating system's
+        <code>pread</code> call at an exact byte offset, so the OS page cache keeps hot slices warm automatically
+        without loading whole files into your process.
+      </p>
+
+      <h2 id="segments-sealing-and-dropping">Appending, sealing, and dropping segments</h2>
+
+      <p>
+        Open a cold archive directory with <code>withSegmentStore(segs, "shelves", ...)</code>, which acquires an
+        exclusive <code>.lock</code> file just like <code>withVolume</code>. Calling
+        <code>segs.append(segId, payload).get()</code> appends a CRC32C-framed record to segment
+        <code>segId</code> and returns a 32-byte <code>SegmentLoc</code> bookmark carrying the segment ID, exact
+        byte offset, payload length, segment incarnation, record CRC, and segment tail-repair generation. Indexing
+        with <code>segs[loc]</code> reads that record straight off disk via <code>pread</code>. A bookmark remains
+        valid across crash repairs as long as its record survives; because each 24-byte record header also stamps
+        its segment's repair generation, a bookmark pointing to a truncated record can never read a newer record
+        written at the same offset. Call <code>segs.syncSegment(segId).get()</code> to <code>fsync</code> an
+        active segment explicitly.
+      </p>
+
+      <p>
+        On startup, <code>openSegmentStore</code> linearly CRC-verifies every <em>unsealed</em> <code>.dat</code>
+        file to repair any torn crash tail. Each <code>.dat</code> file begins with a 56-byte dual-copy header;
+        tail repair updates one copy at a time, so a crash mid-header-write always leaves the other copy intact.
+        Always call <code>sealIndex</code> (or <code>sealSegment</code> when you have no sidecar bytes) on rotated
+        segments so reopening stays <code>O(active segment + .idx sidecars)</code> instead of rescanning decades
+        of cold history (<code>appendAuto</code>, later in this chapter, seals rotated segments automatically).
+        Four companion operations cover the full segment lifecycle (using <code>cowBytes</code> and
+        <code>cowString</code> to convert between Nim strings and raw byte slices):
+      </p>
+
+      <ul>
+        <li>
+          <code>segs.sealIndex(2024'u64, idxBytes)</code> fsyncs segment <code>2024</code>, seals it against
+          further appends, and writes an atomic checksummed sidecar index file
+          (<code>seg_00000000000007e8.idx</code>) reloaded with <code>segs.readIndex(2024'u64)</code> (or sliced
+          directly off disk with <code>segs.preadIndexBody</code> for large sidecars).
+        </li>
+        <li>
+          <code>segs.writeMeta("catalog", bytes)</code> and <code>segs.readMeta("catalog")</code> store small
+          atomic manifest files (<code>meta_catalog.meta</code>) beside your segments.
+        </li>
+        <li>
+          <code>segs.iterRecords(2024'u64, callback)</code> walks every checksummed record in a segment off disk,
+          passing each record's <code>SegmentLoc</code> and raw bytes to your callback (return <code>false</code>
+          to stop early). A walk from a later <code>startOffset</code> never changes the file.
+        </li>
+        <li>
+          <code>segs.dropSegment(2022'u64)</code> removes an expired segment and its sidecar index in one
+          crash-atomic step using a <code>.drop</code> marker, and <code>segs.listSegments()</code> lists every
+          segment ID still on disk.
+        </li>
+      </ul>
+
+      <p>
+        Just like volume policies, <code>chainSegmentHooks</code> combines two built-in zero-thread segment
+        policies at open time: <code>syncOnRotate()</code> fsyncs each completed segment as writes advance to a
+        new segment ID (and syncs trailing data on clean close), while
+        <code>retentionBudget(maxBytes, syncDir = true)</code> (passing <code>syncDir = true</code> over the
+        <code>false</code> default for strict power-cut directory ordering) automatically drops the oldest
+        non-active segments once disk usage passes your soft cap.
+      </p>
+
+      <pre><code>import cow/sugar
+
+proc main() =
+  var loc24: SegmentLoc
+  wipeSegmentStoreDir("shelves_basic").get()
+  withSegmentStore(segs, "shelves_basic"):
+    discard segs.append(2022'u64, "Oct 10: Apples 30").get()
+    segs.sealIndex(2022'u64, cowBytes("items=1")).get()
+
+    loc24 = segs.append(2024'u64, "Oct 14: Apples 42").get()
+    discard segs.append(2024'u64, "Oct 15: Pears 18").get()
+    segs.sealIndex(2024'u64, cowBytes("items=2")).get()
+    segs.writeMeta("catalog", cowBytes("latest=2024")).get()
+
+  withSegmentStore(segs, "shelves_basic"):
+    echo "direct read: ", segs[loc24]
+    echo "meta: ", cowString(segs.readMeta("catalog").get())
+    echo "index: ", cowString(segs.readIndex(2024'u64).get())
+    var rows: seq[string]
+    discard segs.iterRecords(
+      2024'u64,
+      proc(
+          loc: SegmentLoc, raw: openArray[byte]
+      ): bool {.gcsafe, raises: [].} =
+        rows.add(cowString(raw))
+        true,
+    ).get()
+    for row in rows:
+      echo "  ", row
+    segs.dropSegment(2022'u64).get()
+    echo "remaining segments: ", segs.listSegments()
+
+main()</code></pre>
+
+      <p>
+        Save the program as <code>barn_segments.nim</code> and run <code>nim c -r barn_segments.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>direct read: Oct 14: Apples 42
+meta: latest=2024
+index: items=2
+  Oct 14: Apples 42
+  Oct 15: Pears 18
+remaining segments: @[2024]</code></pre>
+
+      <h2 id="automatic-rotation-and-hot-backups">Automatic rotation and hot backups</h2>
+
+      <p>
+        When segment numbers do not need application meaning, call <code>segs.appendAuto(payload)</code>. It
+        appends to the highest segment until the next record would exceed
+        <code>SegmentStoreConfig.targetSegmentBytes</code> (64 MiB by default), seals the full segment
+        (<code>sealOnRotate = true</code> by default), and writes the record into the next segment ID. Segment
+        selection, sealing, and appending happen on the calling thread under the store's write lock, so multiple
+        threads can call <code>appendAuto</code> concurrently.
+      </p>
+
+      <p>
+        <code>segs.backupTo("shelves_backup")</code> copies the store into a new directory while readers and
+        writers keep running. It copies each segment up to its committed size, verifies the checksum of every
+        <code>.idx</code> and <code>.meta</code> file, and atomically renames a staging directory into place so
+        the destination never exposes a partial copy. Open the copy with <code>openSegmentStore</code> like any
+        other store. Paired with <code>vol.backupTo(path)</code> on the volume, both halves of the farm support
+        live hot backups.
+      </p>
+
+      <pre><code>import std/os
+import cow/sugar
+
+proc main() =
+  wipeSegmentStoreDir("shelves_auto").get()
+  removeDir("shelves_backup")
+  withSegmentStore(segs, "shelves_auto", SegmentStoreConfig(targetSegmentBytes: 4096)):
+    for day in 1 .. 300:
+      discard segs.appendAuto("day " & $day & ": rain 2 mm, soil 18 C").get()
+    let ids = segs.listSegments()
+    echo "segments: ", ids.len
+    echo "sealed before the last: ", segs.hasIndex(ids[^2]), " ", segs.hasIndex(ids[^1])
+    let report = segs.backupTo("shelves_backup").get()
+    echo "segments in the backup: ", report.segmentsBackedUp
+
+  withSegmentStore(copy, "shelves_backup"):
+    echo "records in the backup: ", copy.verify().get().recordsChecked
+
+main()</code></pre>
+
+      <p>
+        Save the program as <code>barn_rotation.nim</code> and run <code>nim c -r barn_rotation.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>segments: 4
+sealed before the last: true false
+segments in the backup: 4
+records in the backup: 300</code></pre>
+
+      <h2 id="skipping-segments-with-zone-maps">Skipping unread segments with zone maps</h2>
+
+      <p>
+        Keeping decades of segments on disk is only fast if you can skip the segments that cannot match your
+        question. Each segment can carry a <code>SegmentZoneMap</code> summary holding its minimum and maximum
+        integer range (such as year or timestamp) plus a
+        <a href="https://en.wikipedia.org/wiki/Bloom_filter">Bloom filter</a> for categorical fields like crop
+        name. A Bloom filter answers <em>"definitely not in this segment"</em> with zero false negatives, so
+        <code>pruneSegments</code> narrows your search in RAM before touching disk. Each filter uses the published
+        Apache Parquet split-block Bloom filter layout with <code>xxHash64</code>, and <code>saveZoneMaps</code>
+        writes every zone map for a store into one RFC 8949 CBOR file (<code>meta_zonemaps.meta</code>) that
+        <code>cowCborToJson</code> can inspect.
+      </p>
+
+      <p>
+        In the program below, each rotated segment is sealed with <code>sealIndex</code> before saving the zone
+        maps via <code>saveZoneMaps</code>. If a segment on disk is later appended to or replaced after its zone
+        map was saved, <code>loadZoneMaps</code> marks that map stale so queries conservatively scan that segment
+        rather than missing new records.
+      </p>
+
+      <pre><code>import cow/sugar
+import cow/[hooks, zonemap]
+
+let shelfHooks = chainSegmentHooks(
+  syncOnRotate(),
+  retentionBudget(maxBytes = 64'u64 * 1024 * 1024, syncDir = true),
+)
+
+var loc24: SegmentLoc
+wipeSegmentStoreDir("shelves_zm").get()
+withSegmentStore(segs, "shelves_zm", SegmentStoreConfig(hooks: shelfHooks)):
+  let loc22 = segs.append(2022'u64, "Oct 10: Apples 30").get()
+  segs.sealIndex(2022'u64, @[]).get()
+  let loc23 = segs.append(2023'u64, "Oct 12: Oats 55").get()
+  segs.sealIndex(2023'u64, @[]).get()
+  loc24 = segs.append(2024'u64, "Oct 14: Apples 42").get()
+  segs.syncSegment(2024'u64).get()
+
+  var maps: seq[SegmentZoneMap]
+  for item in [
+    (2022'i64, "apples", loc22),
+    (2023'i64, "oats", loc23),
+    (2024'i64, "apples", loc24),
+  ]:
+    var zm = initZoneMap(uint64(item[0]))
+    zm.addBloomField("crop", initBloomFor(16))
+    zm.observeInt(item[0])
+    zm.observeField("crop", item[1])
+    zm.observeLoc(item[2])
+    maps.add(zm)
+  segs.saveZoneMaps(maps).get()
+
+withSegmentStore(segs, "shelves_zm"):
+  let reloaded = segs.loadZoneMaps().get()
+  var q = ZoneQuery(
+    hasMinInt: true, minInt: 2024,
+    hasMaxInt: true, maxInt: 2024,
+  )
+  q.addFieldEq("crop", "apples")
+  echo "segments to open: ", segs.pruneSegments(reloaded, q)
+  echo "read from 2024: ", segs[loc24]</code></pre>
+
+      <p>
+        Save the program as <code>barn_archive.nim</code> and run <code>nim c -r barn_archive.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>segments to open: @[2024]
+read from 2024: Oct 14: Apples 42</code></pre>
+
+      <figure class="tv" id="zonemap-tv" aria-label="Animated diagram of zone map and Bloom pruning followed by a single cold pread">
+        <div class="story-bars" id="zonemap-bars">
+          <div class="story-bar" data-beat="0" title="Receive query"></div>
+          <div class="story-bar" data-beat="1" title="Prune zone maps in RAM"></div>
+          <div class="story-bar" data-beat="2" title="pread surviving segment"></div>
+          <div class="story-bar" data-beat="3" title="Return record"></div>
+        </div>
+        <svg id="zonemap-svg" viewBox="0 0 608 244" role="img" aria-label="RAM zone maps pruning disk segments before pread"></svg>
+        <div class="tv-foot">
+          <figcaption id="zonemap-caption"></figcaption>
+          <label class="tv-switch">
+            <input type="checkbox" id="zonemap-mode" />
+            <span class="tv-switch-track" aria-hidden="true"></span>
+            <span>Query 2023 Oats</span>
+          </label>
+        </div>
+      </figure>
+
+      <h2 id="hot-index-in-ram-cold-archive">Hot index in RAM, cold archive on disk</h2>
+
+      <p>
+        When message bodies or historical logs grow to tens of gigabytes, you do not have to keep the payloads in
+        RAM. Store each heavy payload on disk in a <code>SegmentStore</code> (<code>cold</code>) and store only
+        its metadata plus its 32-byte <code>SegmentLoc</code> pointer inside a RAM-backed <code>Volume</code>
+        (<code>hot</code>).
+      </p>
+
+      <p>
+        <code>Collection[LogRef]</code> serializes the <code>SegmentLoc</code> field automatically alongside
+        ordinary Nim fields. In the program below, <code>cold.syncSegment(1'u64).get()</code> flushes the cold
+        segment file before the hot volume writes the pointers (each write of a default <code>durSync</code>
+        volume is durable when it returns), so a power cut never leaves a pointer referring to an unsynced
+        segment.
+      </p>
+
+      <pre><code>import cow/sugar
+
+type LogRef = object
+  topic: string
+  loc: SegmentLoc
+
+wipeVolumeDir("hybrid_hot").get()
+wipeSegmentStoreDir("hybrid_cold").get()
+withVolume(hot, "hybrid_hot"):
+  withSegmentStore(cold, "hybrid_cold"):
+    let idx = openCollection[LogRef](
+      hot,
+      "logs",
+      indexes = [
+        indexDef[LogRef](
+          "by_topic", func(r: LogRef): seq[string] = @[r.topic]
+        ),
+      ],
+    ).get()
+
+    let loc1 = cold.append(1'u64, "1996-11-12 ford froze at -4C").get()
+    let loc2 = cold.append(1'u64, "frost warning at ridge").get()
+    cold.syncSegment(1'u64).get()
+
+    idx["m1"] = LogRef(topic: "weather", loc: loc1)
+    idx["m2"] = LogRef(topic: "alert", loc: loc2)
+
+    for hit in idx.queryExact("by_topic", "weather").get():
+      echo hit.pk, " -&gt; ", cold[hit.val.loc]</code></pre>
+
+      <p>
+        Save the program as <code>barn_hybrid.nim</code> and run <code>nim c -r barn_hybrid.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>m1 -&gt; 1996-11-12 ford froze at -4C</code></pre>
+
+      <h2 id="concurrent-cold-reads">Concurrent cold reads across OS threads</h2>
+
+      <p>
+        Mirroring <code>Volume</code>, <code>SegmentStore</code> uses a symmetric two-tier
+        <code>writeLock -&gt; st.lock</code> split: mutating and syncing calls (<code>append</code>,
+        <code>syncSegment</code>, <code>sealIndex</code>, <code>writeMeta</code>, <code>dropSegment</code>)
+        release <code>st.lock</code> across disk writes and <code>fsync</code>, while worker threads get their own
+        copy of the <code>SegmentStore</code> handle in the thread argument and run unlocked concurrent
+        <code>pread</code> calls plus CRC32C checks (in hardware where the CPU supports it) via a bounded refcounted read-FD LRU
+        (<code>maxOpenReadFds</code>, default <code>64</code>; see
+        <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a>).
+      </p>
+
+      <pre><code>import cow/sugar
+
+type ColdJob = tuple[segs: SegmentStore, loc: SegmentLoc]
+
+proc readShelfWorker(job: ColdJob) {.thread.} =
+  echo "worker read: ", job.segs[job.loc]
+
+wipeSegmentStoreDir("shelves_mt").get()
+withSegmentStore(segs, "shelves_mt"):
+  let loc = segs.append(2024'u64, "Oct 14: Apples 42").get()
+  var t: Thread[ColdJob]
+  createThread(t, readShelfWorker, (segs, loc))
+  joinThread(t)</code></pre>
+
+      <p>
+        Save the program as <code>barn_seg_threads.nim</code> and compile with threading enabled:
+        <code>nim c --threads:on -r barn_seg_threads.nim</code>. The program prints:
+      </p>
+
+      <pre class="output"><code>worker read: Oct 14: Apples 42</code></pre>
+
+      <p>
+        The oldest reel in the vault holds the egg count for the third of April, 1887. It says six.
+      </p>
+      </div>
+
+      <nav class="chapter-nav" aria-label="Chapter navigation">
+        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 6</span><a href="ch6-indexes.html">Typed records and secondary indexes</a></div>
+        <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Chapter 8 →</span><a href="ch8-binary.html">Core APIs and binary data</a></div>
+      </nav>
+      <div class="chapter-trail" aria-label="Jump to chapter">
+        <a href="index.html" title="Introduction">Intro</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Policies, compaction, and batches">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans and sortable keys">3</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <span class="trail-current" aria-current="page" title="Chapter 7: Cold archives bigger than RAM">7</span>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch8-binary.html" title="Chapter 8: Core APIs and binary data">8</a> <a href="ch9-hooks.html" title="Chapter 9: Quotas, hooks, and failure guards">9</a> <a href="ch10-storms.html" title="Chapter 10: Storms, chaos engines, and replication">10</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
+      </div>
+    </main>
+    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/book.js?v=ecbcc2bc"></script>
+  </body>
+</html>

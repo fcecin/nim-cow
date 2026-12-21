@@ -1,0 +1,279 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-matrix:
+    name: Tests (${{ matrix.os }}, Nim ${{ matrix.nim }}, ${{ matrix.mm }}, ${{ matrix.mode }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        nim: ["2.2.0", "2.2.6"]
+        mm: [orc, arc]
+        mode: [debug, release]
+        include:
+          - os: ubuntu-latest
+            nim: "2.4.2"
+            mm: orc
+            mode: release
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: atomicArc
+            mode: release
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: danger
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: threads-off
+          - os: macos-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: debug
+          - os: macos-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: release
+          - os: windows-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: debug
+          - os: windows-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: ${{ matrix.nim }}
+      - name: Install results dependency
+        shell: bash
+        run: nimble install -y "results@>=0.5.0 & <0.6.0"
+      - name: Run all tests and examples
+        shell: bash
+        run: |
+          mkdir -p build
+          FLAGS="--mm:${{ matrix.mm }} --hints:off --outdir:build"
+          if [ "${{ matrix.mode }}" = "release" ]; then
+            FLAGS="$FLAGS -d:release"
+          elif [ "${{ matrix.mode }}" = "danger" ]; then
+            FLAGS="$FLAGS -d:danger"
+          elif [ "${{ matrix.mode }}" = "threads-off" ]; then
+            FLAGS="$FLAGS --threads:off"
+          fi
+          for t in tests/test_cow_*.nim; do
+            echo "=== $t (${{ matrix.mm }} ${{ matrix.mode }}) ==="
+            nim c -r $FLAGS "$t"
+          done
+          for ex in examples/*.nim; do
+            if [ "${{ matrix.mode }}" = "threads-off" ] && grep -q 'needs --threads:on' "$ex"; then
+              echo "=== $ex (skipped: it needs --threads:on) ==="
+              continue
+            fi
+            echo "=== $ex (${{ matrix.mm }} ${{ matrix.mode }}) ==="
+            nim c -r $FLAGS "$ex"
+          done
+          if [ "${{ matrix.mode }}" = "release" ] && [ "${{ matrix.mm }}" = "orc" ]; then
+            echo "=== benchmark compile check ==="
+            nim c --threads:on $FLAGS benchmarks/bench_cow.nim
+          fi
+
+  sanitizers:
+    name: Sanitizers (ASan+LSan & TSan, ${{ matrix.mm }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mm: [orc, arc]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.6"
+      - name: Install results dependency
+        shell: bash
+        run: nimble install -y "results@>=0.5.0 & <0.6.0"
+      - name: ASan + LeakSanitizer (default Nim allocator — verifies off-GC ephemeral threads)
+        shell: bash
+        run: |
+          mkdir -p build
+          ASAN="--mm:${{ matrix.mm }} --passC:-fsanitize=address --passL:-fsanitize=address --hints:off --outdir:build"
+          for t in tests/test_cow_*.nim; do
+            echo "=== ASan+LSan default: $t (${{ matrix.mm }}) ==="
+            nim c -r $ASAN "$t"
+          done
+          for ex in examples/*.nim; do
+            echo "=== ASan+LSan default: $ex (${{ matrix.mm }}) ==="
+            nim c -r $ASAN "$ex"
+          done
+      - name: ASan + LeakSanitizer (-d:useMalloc — full Nim-heap + libc leak verification)
+        shell: bash
+        run: |
+          mkdir -p build
+          ASAN="--mm:${{ matrix.mm }} -d:useMalloc --passC:-fsanitize=address --passL:-fsanitize=address --hints:off --outdir:build"
+          for t in tests/test_cow_*.nim; do
+            echo "=== ASan+LSan useMalloc: $t (${{ matrix.mm }}) ==="
+            nim c -r $ASAN "$t"
+          done
+          for ex in examples/*.nim; do
+            echo "=== ASan+LSan useMalloc: $ex (${{ matrix.mm }}) ==="
+            nim c -r $ASAN "$ex"
+          done
+      - name: ThreadSanitizer on multi-threaded suites
+        shell: bash
+        run: |
+          mkdir -p build
+          TSAN="--mm:${{ matrix.mm }} --threads:on --passC:-fsanitize=thread --passL:-fsanitize=thread --hints:off --outdir:build"
+          for t in tests/test_cow_mt.nim tests/test_cow_query_mt.nim tests/test_cow_hardening.nim tests/test_cow_hooks.nim tests/test_cow_segments.nim tests/test_cow_regressions.nim tests/test_cow_crash_model.nim tests/test_cow_fuzz_mt.nim tests/test_cow_ops.nim; do
+            echo "=== TSan: $t (${{ matrix.mm }}) ==="
+            nim c $TSAN "$t"
+            bin="build/$(basename "$t" .nim)"
+            setarch x86_64 -R "$bin"
+          done
+      - name: LLVM libFuzzer + ASan + LSan + UBSan parser smoke (5 targets)
+        if: matrix.mm == 'orc'
+        shell: bash
+        run: ./tools/fuzz/run_fuzz.sh --seconds 12
+
+  docs-and-quickstart:
+    name: Docs, README, Book, cowctl & Clean-Room Nimble Install
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.6"
+      - name: Install results dependency
+        shell: bash
+        run: nimble install -y "results@>=0.5.0 & <0.6.0"
+      - name: Verify nim doc generates cleanly with zero warnings
+        shell: bash
+        run: |
+          mkdir -p build/docs
+          for m in cow.nim cow/types.nim cow/volume.nim cow/hooks.nim cow/sugar.nim cow/btree.nim cow/keyenc.nim cow/codec.nim cow/index.nim cow/segments.nim cow/zonemap.nim cow/crc32.nim cow/testing.nim; do
+            echo "=== nim doc $m ==="
+            nim doc --hints:off --warningAsError:BrokenLink --outdir:build/docs "$m"
+          done
+      - name: Build cowctl and show its help
+        shell: bash
+        run: |
+          nim c -d:release --hints:off -o:build/cowctl tools/cowctl.nim
+          ./build/cowctl help
+      - name: Compile and run every README program verbatim, then inspect the Quickstart volume with cowctl
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          src = open("README.md").read()
+          m = re.search(r"## Quickstart\s+```nim\n(.*?)\n```", src, re.S)
+          assert m, "Quickstart snippet not found in README.md"
+          blocks = [b for b in re.findall(r"```nim\n(.*?)\n```", src, re.S) if re.search(r"^import cow", b, re.M)]
+          assert m.group(1) in blocks
+          def run(code, name, runs=1):
+            d = os.path.join(os.getcwd(), "build", "readme", name)
+            os.makedirs(d, exist_ok=True)
+            open(os.path.join(d, "prog.nim"), "w").write(code + "\n")
+            subprocess.run(["nim", "c", "--path:" + os.getcwd(), "--hints:off", "-o:" + os.path.join(d, "prog"),
+                            os.path.join(d, "prog.nim")], check=True)
+            outs = []
+            for _ in range(runs):
+              r = subprocess.run([os.path.join(d, "prog")], cwd=d, capture_output=True, text=True)
+              print(r.stdout, r.stderr)
+              assert r.returncode == 0, f"README program {name} failed"
+              outs.append(r.stdout)
+            # Every line that a README program prints must appear in README.md.
+            for line in outs[0].splitlines():
+              assert line.strip() in src, f"README program {name} printed {line!r}, which README.md does not show"
+            return outs
+          for i, code in enumerate(blocks):
+            if code == m.group(1):
+              outs = run(code, "quickstart", runs=2)
+              assert "runs: 1" in outs[0] and "runs: 2" in outs[1], "the Quickstart counter did not persist"
+            else:
+              run(code, f"program_{i}")
+          # The cowctl output that README.md shows, except the first line, which holds the path.
+          out = subprocess.run(["./build/cowctl", "verify", "build/readme/quickstart/farm"],
+                               capture_output=True, text=True, check=True).stdout
+          print(out)
+          for line in out.splitlines()[1:]:
+            assert line in src, f"cowctl printed {line!r}, which README.md does not show"
+          for cmd in (["info"], ["keys"], ["dump"], ["dump", "--format", "diag"], ["wal"]):
+            subprocess.run(["./build/cowctl", cmd[0], "build/readme/quickstart/farm"] + cmd[1:], check=True)
+          PY
+      - name: Compile and run every book program, and compare its output with the page
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, html, os, re, subprocess, tempfile
+          def text(blk):
+            return html.unescape(re.sub(r"<[^>]+>", "", blk))
+          count = 0
+          checked = 0
+          with tempfile.TemporaryDirectory(prefix="cow_book_") as td:
+            for path in sorted(glob.glob("docs/ch*.html")):
+              page = open(path).read()
+              blocks = [(m.group(1) or "", text(m.group(2)))
+                        for m in re.finditer(r'<pre(?: class="([^"]*)")?><code>(.*?)</code></pre>', page, re.S)]
+              for bi, (cls, code) in enumerate(blocks):
+                if cls or "import cow" not in code:
+                  continue
+                # The output block that follows the program, before the next program.
+                expected = None
+                for cls2, nxt in blocks[bi + 1:]:
+                  if cls2 == "output":
+                    expected = nxt
+                    break
+                  if "import cow" in nxt:
+                    break
+                count += 1
+                sub = os.path.join(td, f"{os.path.basename(path)}_{bi}")
+                os.makedirs(sub, exist_ok=True)
+                nf = os.path.join(sub, f"snip_{count}.nim")
+                open(nf, "w").write(code + "\n")
+                r = subprocess.run(
+                  ["nim", "c", "-r", "--threads:on", "--path:" + os.getcwd(), "--hints:off",
+                   "-o:" + os.path.join(sub, "bin"), nf],
+                  cwd=sub, capture_output=True, text=True
+                )
+                assert r.returncode == 0, f"{path}#{bi} failed:\n{r.stdout}\n{r.stderr}"
+                if expected is not None:
+                  checked += 1
+                  assert r.stdout.strip().endswith(expected.strip()), \
+                    f"{path}#{bi} printed:\n{r.stdout}\nbut the page shows:\n{expected}"
+          print(f"Compiled and ran {count} book programs, and {checked} printed the output that the page shows.")
+          PY
+      - name: Clean-room Nimble install & external consumer check
+        shell: bash
+        run: |
+          rm -rf /tmp/nimble_clean /tmp/cow_consumer
+          mkdir -p /tmp/nimble_clean /tmp/cow_consumer
+          nimble --nimbleDir:/tmp/nimble_clean install -y
+          nimble check
+          nimble test
+          cat <<'EOF' > /tmp/cow_consumer/app.nim
+          import cow
+          proc main() =
+            let v = openMemoryVolume().get()
+            defer: v.close()
+            v.put("hello", "world").get()
+            doAssert v.readString("hello").get() == "world"
+          main()
+          EOF
+          PKG_DIR="/tmp/nimble_clean/pkgs2"
+          if [ ! -d "$PKG_DIR" ]; then PKG_DIR="/tmp/nimble_clean/pkgs"; fi
+          nim c -r --clearNimblePath --nimblePath:"$PKG_DIR" --hints:off -o:/tmp/cow_consumer/app /tmp/cow_consumer/app.nim

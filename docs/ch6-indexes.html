@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chapter 6: Typed records and secondary indexes · nim-cow</title>
+    <link rel="stylesheet" href="assets/book.css?v=ebeba131" />
+    <link rel="prev" href="ch5-threads.html" />
+    <link rel="next" href="ch7-archives.html" />
+  </head>
+  <body>
+    <main>
+      <nav class="top-nav" aria-label="Book navigation">
+        <div class="top-nav-left">
+          <a class="top-nav-brand" href="index.html">nim-cow</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <span>Part II · Chapter 6</span>
+        </div>
+        <div class="top-nav-right">
+          <a href="contents.html">Contents</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow">GitHub</a>
+        </div>
+      </nav>
+
+      <div class="page-start">
+      <div class="chapter-break" id="ch-6">
+        <p class="chapter-num">Chapter 6</p>
+        <h1 class="chapter-title">Typed records and secondary indexes</h1>
+      </div>
+
+      <div class="chapter-art">
+        <img src="assets/ch6-dispatch.png" width="960" height="545" alt="Open barn loft overlooking the valley now connected by telegraph poles, with curved-glass CRT terminals on upturned wooden milk crates, a hen sleeping on the warmer screen, Mateo in a headset over his straw hat typing on a milk churn, and Clara filing punched cards beside a basket of eggs" />
+      </div>
+
+      <p>
+        It is difficult to say when the cooperative became a valley-wide dispatch network. There are terminals
+        now, glass-fronted and perched on upturned milk crates because the crates were to hand, and the entries
+        scrolling past have stopped being plain strings and become whole records with fields: a valley, a crop,
+        and a distance in kilometers.
+      </p>
+
+      <h2 id="collections-and-composite-indexes">Collections and composite indexes</h2>
+
+      <p>
+        Inside a <code>Volume</code>, you can store ordinary Nim <code>object</code> values in a
+        <code>Collection[T]</code> opened with <code>openCollection[Plot](vol, "plots", indexes = ...).get()</code>,
+        where <code>"plots"</code> names the collection's namespace prefix. A <code>Collection[T]</code>
+        serializes fields automatically into portable binary bytes and updates every secondary index atomically
+        whenever you write or delete a record. Like <code>VolumeCursor</code> and <code>VolumeTx</code>, each
+        <code>Collection[T]</code> handle is thread-local: open one per worker thread on a shared
+        <code>Volume</code> (per-namespace writes serialize safely underneath).
+      </p>
+
+      <p>
+        Each secondary index is declared with <code>indexDef[Plot](name, extractor)</code>, where the extractor
+        returns a <code>seq[string]</code> of index keys for a record (zero keys for a sparse index, one for a
+        single field, or many for tags). Using the <code>KeyEncoder</code> from Chapter 3,
+        <code>addString</code> and <code>addU32</code> write FoundationDB Tuple Layer elements, so composite
+        keys sort by valley first and ascending distance second, and <code>formatTuple</code> shows a key
+        such as <code>("north", 4)</code> without the schema.
+      </p>
+
+      <p>
+        Query any declared index with <code>queryExact</code>, <code>queryPrefix</code>, or half-open
+        <code>[lo, hi)</code> <code>queryRange</code>. <code>tupleRange(encodeTuple("north"))</code> (both from
+        <code>cow/keyenc</code>) returns the <code>[lo, hi)</code> bounds covering every composite key whose first
+        element is the valley <code>"north"</code>. Both <code>queryPrefix</code> and <code>queryRange</code> accept
+        <code>reverse = true</code> and <code>limit = N</code> for bounded top-K reads, and
+        <code>eachByIndex</code> streams records through a callback without allocating a result <code>seq</code>.
+      </p>
+
+      <pre><code>import cow/sugar
+import cow/keyenc
+
+type Plot = object
+  valley: string
+  crop: string
+  distanceKm: uint32
+
+func valleyAndDist(p: Plot): seq[string] =
+  var enc = newKeyEncoder()
+  enc.addString(p.valley)
+  enc.addU32(p.distanceKm)
+  @[enc.toKey()]
+
+wipeVolumeDir("coop").get()
+withVolume(vol, "coop"):
+  let plots = openCollection[Plot](
+    vol,
+    "plots",
+    indexes = [
+      indexDef[Plot](
+        "by_valley", func(p: Plot): seq[string] = @[p.valley]
+      ),
+      indexDef[Plot]("by_valley_dist", valleyAndDist),
+    ],
+  ).get()
+
+  plots["p1"] = Plot(valley: "north", crop: "apples", distanceKm: 12)
+  plots["p2"] = Plot(valley: "south", crop: "apples", distanceKm: 3)
+  plots["p3"] = Plot(valley: "north", crop: "oats", distanceKm: 5)
+  plots["p4"] = Plot(valley: "north", crop: "apples", distanceKm: 4)
+
+  let north = tupleRange(encodeTuple("north"))
+  echo "north valley, nearest first:"
+  for hit in plots.queryRange("by_valley_dist", north.startKey, north.stopKey).get():
+    echo "  ", hit.pk, " (", hit.val.crop, ", ", hit.val.distanceKm, " km)"
+
+  let lo = encodeTuple("north", 1'u32)
+  let hi = encodeTuple("north", 6'u32)
+  echo "north within [1, 6) km:"
+  for hit in plots.queryRange("by_valley_dist", lo, hi).get():
+    echo "  ", hit.pk, " (", hit.val.distanceKm, " km)"
+
+  let farthest = plots.queryRange(
+    "by_valley_dist", north.startKey, north.stopKey, reverse = true, limit = 1
+  ).get()
+  echo "farthest north: ", farthest[0].pk,
+    " (", farthest[0].val.distanceKm, " km)"
+  echo "exact south count: ", plots.queryExact("by_valley", "south").get().len</code></pre>
+
+      <p>
+        Save the program as <code>coop_plots.nim</code> and run <code>nim c -r coop_plots.nim</code>. The program
+        prints:
+      </p>
+
+      <pre class="output"><code>north valley, nearest first:
+  p4 (apples, 4 km)
+  p3 (oats, 5 km)
+  p1 (apples, 12 km)
+north within [1, 6) km:
+  p4 (4 km)
+  p3 (5 km)
+farthest north: p1 (12 km)
+exact south count: 1</code></pre>
+
+      <h2 id="zigzag-intersection">ZigZag intersection</h2>
+
+      <p>
+        To combine multiple independent indexes without loading whole posting lists into memory, call
+        <code>plots.intersect([eqTerm(index, value), ...]).get()</code>. Because each index keeps matching primary
+        keys sorted (<code>by_valley="north"</code> holds <code>[p1, p3, p4]</code> and
+        <code>by_crop="apples"</code> holds <code>[p1, p2, p4]</code>), <code>intersect</code> opens one cursor
+        per index and leapfrogs the lagging cursor directly to the leading cursor's key via logarithmic seeks —
+        decoding only primary records that match every term.
+      </p>
+
+      <pre><code>import cow/sugar
+
+type Plot = object
+  valley: string
+  crop: string
+  distanceKm: uint32
+
+withMemoryVolume(vol):
+  let plots = openCollection[Plot](
+    vol,
+    "plots",
+    indexes = [
+      indexDef[Plot]("by_valley", func(p: Plot): seq[string] = @[p.valley]),
+      indexDef[Plot]("by_crop", func(p: Plot): seq[string] = @[p.crop]),
+    ],
+  ).get()
+
+  plots["p1"] = Plot(valley: "north", crop: "apples", distanceKm: 12)
+  plots["p2"] = Plot(valley: "south", crop: "apples", distanceKm: 3)
+  plots["p3"] = Plot(valley: "north", crop: "oats", distanceKm: 5)
+  plots["p4"] = Plot(valley: "north", crop: "apples", distanceKm: 4)
+
+  let res = plots.intersect([
+    eqTerm("by_valley", "north"),
+    eqTerm("by_crop", "apples"),
+  ]).get()
+  echo "north + apples:"
+  for hit in res.items:
+    echo "  ", hit.pk, " (", hit.val.distanceKm, " km)"</code></pre>
+
+      <p>
+        Save the program as <code>coop_intersect.nim</code> and run <code>nim c -r coop_intersect.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>north + apples:
+  p1 (12 km)
+  p4 (4 km)</code></pre>
+
+      <figure class="tv" id="zigzag-tv" aria-label="Animated diagram of ZigZag multi-index intersection">
+        <div class="story-bars" id="zigzag-bars">
+          <div class="story-bar" data-beat="0" title="Align on p1"></div>
+          <div class="story-bar" data-beat="1" title="Advance past p1"></div>
+          <div class="story-bar" data-beat="2" title="Leapfrog to p4"></div>
+          <div class="story-bar" data-beat="3" title="Match p4 &amp; finish"></div>
+        </div>
+        <svg id="zigzag-svg" viewBox="0 0 608 238" role="img" aria-label="Two sorted index lists intersecting on p1 and p4"></svg>
+        <div class="tv-foot">
+          <figcaption id="zigzag-caption"></figcaption>
+          <label class="tv-switch">
+            <input type="checkbox" id="zigzag-mode" />
+            <span class="tv-switch-track" aria-hidden="true"></span>
+            <span>Scan every row</span>
+          </label>
+        </div>
+      </figure>
+
+      <h2 id="atomic-collection-batches">Atomic collection batches</h2>
+
+      <p>
+        When inserting or deleting many typed records at once, <code>putBatch</code> and <code>delBatch</code>
+        diff all primary keys and derived secondary-index entries inside one atomic <code>WriteBatch</code> — and
+        one WAL <code>fsync</code> on a default <code>durSync</code> volume (in <code>durManual</code> mode, pass
+        <code>flushNow = true</code> for the same). If any item fails encoding or quota checks,
+        nothing is committed to RAM.
+      </p>
+
+      <pre><code>import cow/sugar
+
+type Dispatch = object
+  route: string
+  crates: uint32
+
+wipeVolumeDir("coop_1979").get()
+withVolume(vol, "coop_1979"):
+  let jobs = openCollection[Dispatch](
+    vol,
+    "dispatch",
+    indexes = [
+      indexDef[Dispatch]("by_route", func(d: Dispatch): seq[string] = @[d.route]),
+    ],
+  ).get()
+
+  jobs.putBatch(
+    [
+      ("1979-04-03:a", Dispatch(route: "mill", crates: 12)),
+      ("1979-04-03:b", Dispatch(route: "ridge", crates: 8)),
+      ("1979-04-03:c", Dispatch(route: "mill", crates: 15)),
+    ],
+  ).get()
+
+  let removed = jobs.delBatch(["1979-04-03:b"]).get()
+  echo "removed: ", removed
+  echo "mill routes: ", jobs.queryExact("by_route", "mill").get().len
+  echo "total jobs: ", jobs.count().get()</code></pre>
+
+      <p>
+        Save the program as <code>coop_batches.nim</code> and run <code>nim c -r coop_batches.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>removed: 1
+mill routes: 2
+total jobs: 2</code></pre>
+
+      <h2 id="unique-values-and-sequence-numbers">Unique values and sequence numbers</h2>
+
+      <p>
+        Some values belong to only one record, such as a cow's ear tag. Declare that constraint with
+        <code>indexDef[Cow]("by_tag", extractor, unique = true)</code>. Every write checks the index under the
+        collection's write lock, so any <code>put</code>, <code>putBatch</code>, <code>update</code>,
+        <code>putIfAbsent</code>, or <code>putIfVersion</code> that assigns a tag already owned by another record
+        fails with <code>cowAlreadyExists</code> and leaves the store unchanged. Re-writing a record with its own
+        tag still succeeds, and a single <code>putBatch</code> can swap tags between two records. The catalog
+        persists the <code>unique</code> flag, so toggling it counts as a schema change just like bumping
+        <code>version</code>.
+      </p>
+
+      <p>
+        <code>herd.nextSequence()</code> advances a durable monotonic counter starting at <code>1</code>; no two
+        calls ever receive the same number, even across concurrent threads. Primary keys can also be
+        <code>uint64</code> or <code>int64</code> values: <code>herd.put(7'u64, cow)</code> stores the record
+        under <code>cowKey(7'u64)</code> so keys sort numerically. Queries return that encoded key, and
+        <code>cowKeyToU64</code> decodes the integer back.
+      </p>
+
+      <pre><code>import cow/sugar
+
+type Cow = object
+  name: string
+  earTag: string
+
+wipeVolumeDir("coop_herd").get()
+withVolume(vol, "coop_herd"):
+  let herd = openCollection[Cow](
+    vol,
+    "herd",
+    indexes = [
+      indexDef[Cow]("by_tag", func(c: Cow): seq[string] = @[c.earTag], unique = true),
+    ],
+  ).get()
+
+  for (name, tag) in [("Mimosa", "BR-0041"), ("Estrela", "BR-0042")]:
+    let id = herd.nextSequence().get()
+    herd.put(id, Cow(name: name, earTag: tag)).get()
+
+  let id3 = herd.nextSequence().get()
+  let dup = herd.put(id3, Cow(name: "Pintada", earTag: "BR-0041"))
+  echo "duplicate tag: ", dup.error.kind
+  echo "cow 2: ", herd.get(2'u64).get().name
+  let hit = herd.queryExact("by_tag", "BR-0041").get()[0]
+  echo "BR-0041: ", hit.val.name, " (id ", cowKeyToU64(hit.pk).get(), ")"
+  echo "next id: ", herd.nextSequence().get()</code></pre>
+
+      <p>
+        Save the program as <code>coop_herd.nim</code> and run <code>nim c -r coop_herd.nim</code>. The program
+        prints:
+      </p>
+
+      <pre class="output"><code>duplicate tag: cowAlreadyExists
+cow 2: Estrela
+BR-0041: Mimosa (id 1)
+next id: 4</code></pre>
+
+      <h2 id="evolving-schemas-and-verifying-indexes">Evolving schemas and verifying indexes</h2>
+
+      <p>
+        The default codec writes each record as an RFC 8949 CBOR map keyed by field name, so adding defaultable fields,
+        removing retired fields, or reordering fields decodes existing records automatically without rewriting
+        them. Meanwhile, every <code>Collection</code> persists its index catalog inside the volume so opening
+        with a changed index list or bumped <code>version</code> fails loudly with <code>cowSchemaMismatch</code>
+        instead of returning stale results.
+      </p>
+
+      <p>
+        Passing <code>autoSyncIndexes = true</code> to <code>openCollection</code> builds added and
+        version-bumped indexes in shadow generations, then atomically swaps the catalog and drops removed indexes
+        (such as <code>"by_crop"</code> below) in one batch — no manual <code>dropIndex</code> call is needed
+        (reserve <code>dropIndex</code> only for orphaned undeclared prefixes). Calling
+        <code>verifyCollection().get()</code> checks that every primary record's derived keys and stored secondary
+        index entries match 1:1 and returns the verified record count.
+      </p>
+
+      <pre><code>import cow/sugar
+import cow/keyenc
+
+type Plot = object
+  valley: string
+  crop: string
+  distanceKm: uint32
+
+func valleyAndDist(p: Plot): seq[string] =
+  var enc = newKeyEncoder()
+  enc.addString(p.valley)
+  enc.addU32(p.distanceKm)
+  @[enc.toKey()]
+
+wipeVolumeDir("coop_v2").get()
+withVolume(vol, "coop_v2"):
+  let v1 = openCollection[Plot](
+    vol,
+    "plots",
+    indexes = [
+      indexDef[Plot]("by_valley", func(p: Plot): seq[string] = @[p.valley]),
+      indexDef[Plot]("by_crop", func(p: Plot): seq[string] = @[p.crop]),
+    ],
+  ).get()
+  v1.putBatch(
+    [
+      ("p1", Plot(valley: "north", crop: "apples", distanceKm: 12)),
+      ("p4", Plot(valley: "north", crop: "apples", distanceKm: 4)),
+    ],
+  ).get()
+
+withVolume(vol, "coop_v2"):
+  let v2 = openCollection[Plot](
+    vol,
+    "plots",
+    indexes = [
+      indexDef[Plot](
+        "by_valley",
+        func(p: Plot): seq[string] = @[p.valley],
+        version = 2'u32,
+      ),
+      indexDef[Plot]("by_valley_dist", valleyAndDist),
+    ],
+    autoSyncIndexes = true,
+  ).get()
+  let verified = v2.verifyCollection().get()
+  echo "verified records: ", verified
+  echo "exact north: ", v2.queryExact("by_valley", "north").get().len</code></pre>
+
+      <p>
+        Save the program as <code>coop_migrate.nim</code> and run <code>nim c -r coop_migrate.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>verified records: 2
+exact north: 2</code></pre>
+      </div>
+
+      <nav class="chapter-nav" aria-label="Chapter navigation">
+        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 5</span><a href="ch5-threads.html">Multiple threads and shared memory</a></div>
+        <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Chapter 7 →</span><a href="ch7-archives.html">Cold archives bigger than RAM</a></div>
+      </nav>
+      <div class="chapter-trail" aria-label="Jump to chapter">
+        <a href="index.html" title="Introduction">Intro</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Policies, compaction, and batches">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans and sortable keys">3</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <span class="trail-current" aria-current="page" title="Chapter 6: Typed records and secondary indexes">6</span> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch8-binary.html" title="Chapter 8: Core APIs and binary data">8</a> <a href="ch9-hooks.html" title="Chapter 9: Quotas, hooks, and failure guards">9</a> <a href="ch10-storms.html" title="Chapter 10: Storms, chaos engines, and replication">10</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
+      </div>
+    </main>
+    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/book.js?v=ecbcc2bc"></script>
+  </body>
+</html>

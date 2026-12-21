@@ -1,0 +1,13 @@
+build/
+data/
+local/
+*.cow
+*.tmp
+seg_*.dat
+*.idx
+*.meta
+*.drop
+*.tomb.*
+.lock
+nimble.develop
+nimble.paths

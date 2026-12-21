@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chapter 4: Snapshots, handles, and safe edits · nim-cow</title>
+    <link rel="stylesheet" href="assets/book.css?v=ebeba131" />
+    <link rel="prev" href="ch3-scans.html" />
+    <link rel="next" href="ch5-threads.html" />
+  </head>
+  <body>
+    <main>
+      <nav class="top-nav" aria-label="Book navigation">
+        <div class="top-nav-left">
+          <a class="top-nav-brand" href="index.html">nim-cow</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <span>Part II · Chapter 4</span>
+        </div>
+        <div class="top-nav-right">
+          <a href="contents.html">Contents</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow">GitHub</a>
+        </div>
+      </nav>
+
+      <div class="page-start">
+      <div class="part-break" id="part-2">
+        <p class="part-num">Part II</p>
+        <p class="part-title">Concurrency, collections, and cold archives</p>
+        <p class="part-summary">Zero-copy snapshots, handles, optimistic transactions, OS multi-threading, strict group commit, typed secondary-indexed collections, and cold archives bigger than RAM.</p>
+      </div>
+
+      <div class="chapter-break" id="ch-4">
+        <p class="chapter-num">Chapter 4</p>
+        <h1 class="chapter-title">Snapshots, handles, and safe edits</h1>
+      </div>
+
+      <div class="chapter-art">
+        <img src="assets/ch4-tabulator.png" width="960" height="554" alt="Stone cellar beneath an open wooden trapdoor and ladder, holding a brass punch-card tabulator, a bellows camera aimed at a basket of six eggs, Clara holding calipers and a binder-clipped sheet, and Mateo lowering a wooden crate" />
+      </div>
+
+      <p>
+        Under the barn floor there is a trapdoor, and under the trapdoor a staircase that goes down rather further
+        than a barn requires. On the first landing someone has installed a brass punch-card tabulator that nobody
+        remembers ordering, and Clara has started carrying calipers.
+      </p>
+
+      <h2 id="freezing-a-snapshot">Freezing a snapshot</h2>
+
+      <p>
+        <code>vol.withSnapshot(snap)</code> pins an instant, zero-copy snapshot of the entire volume, binds the
+        snapshot identifier (<code>SnapId</code>) to <code>snap</code>, and releases the snapshot automatically
+        when the indented block closes. Passing <code>snap</code> as the first index, <code>vol[snap, "eggs"]</code>,
+        reads the value frozen at the moment the snapshot was taken, while <code>vol["eggs"]</code> reads the live
+        updated value.
+      </p>
+
+      <pre><code>import cow/sugar
+
+withMemoryVolume(vol):
+  vol["eggs"] = "6"
+
+  vol.withSnapshot(snap):
+    vol["eggs"] = "9"
+    echo "clara sees: ", vol[snap, "eggs"]
+    echo "mateo sees: ", vol["eggs"]</code></pre>
+
+      <p>
+        Save the program as <code>barn_snapshot.nim</code> and run <code>nim c -r barn_snapshot.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>clara sees: 6
+mateo sees: 9</code></pre>
+
+      <p>
+        Taking a snapshot copies zero payload bytes, whether the volume holds one key or a million. Old bytes
+        remain pinned only until the <code>withSnapshot</code> block exits and frees them.
+      </p>
+
+      <h2 id="handles-clones-and-partial-patches">Handles, clones, and partial patches</h2>
+
+      <p>
+        Calling <code>vol.lookup("eggs").get()</code> returns a 24-byte <code>BlockRef</code> handle: a
+        lightweight bookmark carrying a <code>slot</code> and 64-bit monotonic <code>gen</code> pointing to the
+        stored byte block without copying it. Passing a handle <code>h</code> to <code>vol.readString(h)</code>
+        reads the stored bytes directly (returning a <code>Result[string, CowError]</code>, checked below with
+        <code>.isOk</code>).
+      </p>
+
+      <p>
+        Two operations act directly on stored blocks:
+      </p>
+
+      <ul>
+        <li>
+          <code>vol.patch("eggs", offset = 0, delta = "09")</code> overwrites bytes starting at
+          <code>offset</code> (growing the block if needed). Unlike full assignment (<code>vol["eggs"] = ...</code>),
+          which always writes a fresh block, <code>patch</code> mutates the existing block in place with zero
+          allocation when nobody shares the block and the patched bytes fit within the current length. The instant
+          another reader or cloned key shares that block, <code>patch</code> leaves the shared bytes untouched and
+          allocates a fresh copy automatically.
+        </li>
+        <li>
+          <code>vol.clone("eggs", "market:eggs")</code> creates a second key pointing to the exact same physical
+          block without copying a single byte.
+        </li>
+      </ul>
+
+      <p>
+        Keeping <code>"06"</code>, <code>"09"</code>, and <code>"11"</code> at two bytes below demonstrates both
+        paths. The first unshared <code>patch</code> mutates in place and advances the block's generation so
+        reading <code>h1</code> fails cleanly with <code>cowStaleHandle</code>; after <code>clone</code> shares
+        the block, the second <code>patch</code> allocates a fresh block automatically, leaving
+        <code>"market:eggs"</code> and <code>h2</code> intact at <code>"09"</code>.
+      </p>
+
+      <pre><code>import cow/sugar
+
+withMemoryVolume(vol):
+  vol["eggs"] = "06"
+  let h1 = vol.lookup("eggs").get()
+  discard vol.patch("eggs", offset = 0, delta = "09").get()
+  echo "unshared old handle ok: ", vol.readString(h1).isOk
+
+  discard vol.clone("eggs", "market:eggs").get()
+  let h2 = vol.lookup("eggs").get()
+  discard vol.patch("eggs", offset = 0, delta = "11").get()
+  echo "shared old handle ok: ", vol.readString(h2).isOk
+  echo "barn: ", vol["eggs"]
+  echo "market: ", vol["market:eggs"]</code></pre>
+
+      <p>
+        Save the program as <code>barn_clone.nim</code> and run <code>nim c -r barn_clone.nim</code>. The program
+        prints:
+      </p>
+
+      <pre class="output"><code>unshared old handle ok: false
+shared old handle ok: true
+barn: 11
+market: 09</code></pre>
+
+      <figure class="tv" id="blockref-tv" aria-label="Animated diagram of BlockRef handles under unshared in-place patch versus shared clone Copy-on-Write">
+        <div class="story-bars" id="blockref-bars">
+          <div class="story-bar" data-beat="0" title="Write or clone block"></div>
+          <div class="story-bar" data-beat="1" title="Take BlockRef handle"></div>
+          <div class="story-bar" data-beat="2" title="Patch key"></div>
+          <div class="story-bar" data-beat="3" title="Read old handle"></div>
+        </div>
+        <svg id="blockref-svg" viewBox="0 0 608 234" role="img" aria-label="Keys, BlockRef bookmark, and C-memory block slots"></svg>
+        <div class="tv-foot">
+          <figcaption id="blockref-caption"></figcaption>
+          <label class="tv-switch">
+            <input type="checkbox" id="blockref-mode" />
+            <span class="tv-switch-track" aria-hidden="true"></span>
+            <span>Share via clone</span>
+          </label>
+        </div>
+      </figure>
+
+      <h2 id="guarding-updates-with-versions">Guarding updates with versions</h2>
+
+      <p>
+        Every key in a volume tracks a monotonic version number that increments on every write. Calling
+        <code>vol.stat("eggs").get().version</code> reads that current version.
+      </p>
+
+      <p>
+        When two tasks try to update the same crate count at once, <code>vol.putIfVersion("eggs", v1, "14")</code>
+        succeeds only if <code>"eggs"</code> is still at version <code>v1</code>. Keeping the second call's
+        <code>Result</code> in <code>stale</code> instead of calling <code>.get()</code> lets us verify with
+        <code>stale.isOk</code> that an outdated <code>v1</code> returns <code>cowVersionMismatch</code> instead
+        of silently overwriting the first update.
+      </p>
+
+      <pre><code>import cow/sugar
+
+withMemoryVolume(vol):
+  vol["eggs"] = "11"
+  let v1 = vol.stat("eggs").get().version
+
+  discard vol.putIfVersion("eggs", v1, "14").get()
+  let stale = vol.putIfVersion("eggs", v1, "99")
+  echo "stale update ok: ", stale.isOk
+  echo "final eggs: ", vol["eggs"]</code></pre>
+
+      <p>
+        Save the program as <code>barn_cas.nim</code> and run <code>nim c -r barn_cas.nim</code>. The program
+        prints:
+      </p>
+
+      <pre class="output"><code>stale update ok: false
+final eggs: 14</code></pre>
+
+      <h2 id="multi-key-optimistic-transactions">Multi-key optimistic transactions</h2>
+
+      <p>
+        Chapter 2's <code>withBatch</code> commits multiple blind writes atomically, while
+        <code>putIfVersion</code> guards one key at a time. When an update depends on <em>reading</em> two or more
+        keys together before deciding what to write, <code>vol.withTx(tx)</code> runs an
+        optimistic multi-key transaction over an instant snapshot.
+      </p>
+
+      <p>
+        Every key read through <code>tx["..."]</code> is recorded alongside its exact existence flag, version,
+        slot, and block generation, while writes assigned to <code>tx["..."]</code> stay private until the block
+        finishes. At commit time, <code>nim-cow</code> checks under the volume lock that none of the read keys
+        were modified (or deleted and recreated) by another writer, then applies all staged writes in one atomic
+        step. On a default <code>durSync</code> volume, it syncs <code>wal.cow</code> before updating RAM (in
+        <code>durManual</code> mode, pass <code>flushNow = true</code> for the same effect).
+      </p>
+
+      <p>
+        If another writer changes a read key before commit, <code>withTx</code> discards the staged writes and
+        retries the block on a fresh snapshot up to <code>maxRetries</code> times (default <code>16</code>, after
+        which it raises <code>CowException</code> with <code>cowVersionMismatch</code>). Keep two boundaries in
+        mind: <code>withTx</code> validates point reads on raw <code>Volume</code> keys (not range-scan
+        predicates), and the body of a transaction may run more than once, so keep external side effects outside
+        the block until it commits.
+      </p>
+
+      <pre><code>import std/strutils
+import cow/sugar
+
+wipeVolumeDir("crates_tx").get()
+withVolume(vol, "crates_tx"):
+  vol["barn:eggs"] = "12"
+  vol["order:1911-06-02:eggs"] = "4"
+
+  vol.withTx(tx):
+    let barn = parseInt(tx["barn:eggs"])
+    let order = parseInt(tx["order:1911-06-02:eggs"])
+    tx["barn:eggs"] = $(barn - 5)
+    tx["order:1911-06-02:eggs"] = $(order + 5)
+
+  echo "barn: ", vol["barn:eggs"]
+  echo "order: ", vol["order:1911-06-02:eggs"]</code></pre>
+
+      <p>
+        Save the program as <code>barn_tx.nim</code> and run <code>nim c -r barn_tx.nim</code>. The program
+        prints:
+      </p>
+
+      <pre class="output"><code>barn: 7
+order: 9</code></pre>
+      </div>
+
+      <nav class="chapter-nav" aria-label="Chapter navigation">
+        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 3</span><a href="ch3-scans.html">Ordered scans and sortable keys</a></div>
+        <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Chapter 5 →</span><a href="ch5-threads.html">Multiple threads and shared memory</a></div>
+      </nav>
+      <div class="chapter-trail" aria-label="Jump to chapter">
+        <a href="index.html" title="Introduction">Intro</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Policies, compaction, and batches">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans and sortable keys">3</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <span class="trail-current" aria-current="page" title="Chapter 4: Snapshots, handles, and safe edits">4</span> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch8-binary.html" title="Chapter 8: Core APIs and binary data">8</a> <a href="ch9-hooks.html" title="Chapter 9: Quotas, hooks, and failure guards">9</a> <a href="ch10-storms.html" title="Chapter 10: Storms, chaos engines, and replication">10</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
+      </div>
+    </main>
+    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/book.js?v=ecbcc2bc"></script>
+  </body>
+</html>
