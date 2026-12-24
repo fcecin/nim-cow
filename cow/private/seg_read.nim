@@ -12,55 +12,78 @@
 
 # --- Bounded-FD concurrent unlocked random `pread` ---------------------------
 
-proc acquireReadFdLocked(
+proc tryPinDatReadFdLocked(
     st: ptr SegmentStoreState, segId: uint64
-): Result[ptr ReadFdBox, CowError] {.gcsafe.} =
-  ## Returns a refcounted `ReadFdBox` (LRU-promoted to back of `st.readFds`)
-  ## with caller's reader reference already added so `pread` can run unlocked.
-  for i in 0 ..< st.readFds.len:
-    if st.readFds[i].segId == segId:
+): ptr ReadFdBox {.gcsafe.} =
+  ## Fast LRU hit path under `st.lock` (zero syscalls). Searches newest-first
+  ## so repeated reads of a hot segment hit on the first slot. Returns `nil` on miss.
+  for i in countdown(st.readFds.len - 1, 0):
+    if st.readFds[i].segId == segId and not st.readFds[i].isIdx:
       let box = st.readFds[i]
       if i != st.readFds.len - 1:
         st.readFds.delAt(i)
         st.readFds.add(box)
       inc box.refs
-      return ok(box)
+      return box
+  nil
+
+proc installDatReadFdLocked(
+    st: ptr SegmentStoreState,
+    segId: uint64,
+    file: OsFile,
+    outEvicted: var ptr ReadFdBox,
+    outDuplicate: var bool,
+): ptr ReadFdBox {.gcsafe.} =
+  ## Installs a `.dat` descriptor opened outside `st.lock` into `st.readFds`.
+  ## If another thread raced and already cached `segId`, pins that box and sets
+  ## `outDuplicate = true` so the caller closes `file` outside `st.lock`. Any
+  ## LRU victim whose refcount reaches 0 is returned in `outEvicted` for
+  ## unlocked close.
+  let existing = tryPinDatReadFdLocked(st, segId)
+  if not existing.isNil:
+    outDuplicate = true
+    return existing
   if st.readFds.len >= st.maxOpenReadFds:
     let victim = st.readFds[0]
     st.readFds.delAt(0)
     victim.detached = true
-    dropReadFdBoxRefLocked(victim)
-  let path = datPath(st.dir.toString(), segId)
-  let fRes = openOsFile(path, omRead)
-  if fRes.isErr:
-    return err(trackedDataErr(fRes.error, path))
+    outEvicted = detachReadFdBoxRefLocked(victim)
   let box = cast[ptr ReadFdBox](cCalloc(1, sizeof(ReadFdBox)))
   box.segId = segId
-  box.file = fRes.value
+  box.isIdx = false
+  box.file = file
   box.refs = 2 # 1 for LRU cache + 1 for this in-flight reader
   box.detached = false
   st.readFds.add(box)
-  ok(box)
+  box
 
-proc dropReaderRefLocked(
-    st: ptr SegmentStoreState, box: ptr ReadFdBox, invalidate = false
+proc detachReaderRefLocked(
+    st: ptr SegmentStoreState,
+    box: ptr ReadFdBox,
+    invalidate: bool,
+    outEvicted: var ptr ReadFdBox,
+    outDropped: var ptr ReadFdBox,
 ) {.gcsafe.} =
   ## Releases the caller's reference on `box` (and optionally evicts it from
-  ## `st.readFds`) without modifying `st.activeReads`.
+  ## `st.readFds`) without closing any OS FD inside `st.lock`.
   if not box.isNil:
     if invalidate and not box.detached:
       for i in 0 ..< st.readFds.len:
         if st.readFds[i] == box:
           st.readFds.delAt(i)
           box.detached = true
-          dropReadFdBoxRefLocked(box)
+          outEvicted = detachReadFdBoxRefLocked(box)
           break
-    dropReadFdBoxRefLocked(box)
+    outDropped = detachReadFdBoxRefLocked(box)
 
 proc releaseReadFdLocked(
-    st: ptr SegmentStoreState, box: ptr ReadFdBox, invalidate = false
+    st: ptr SegmentStoreState,
+    box: ptr ReadFdBox,
+    invalidate: bool,
+    outEvicted: var ptr ReadFdBox,
+    outDropped: var ptr ReadFdBox,
 ) {.gcsafe.} =
-  dropReaderRefLocked(st, box, invalidate)
+  detachReaderRefLocked(st, box, invalidate, outEvicted, outDropped)
   dec st.activeReads
   if st.activeReads == 0:
     broadcast(st.closeCond)
@@ -83,10 +106,10 @@ proc liveIdentityDiffers(st: ptr SegmentStoreState, loc: SegmentLoc): bool {.gcs
 const SmallRecordReadBytes = 8192
   ## `read` and `readString` read a disk record with a payload up to this
   ## size with one `pread` of its header and payload into a stack buffer, and
-  ## copy the payload once. They read a larger payload straight into the
-  ## result with a second `pread`, so it is never copied. (Near this size the
-  ## copy and the second system call cost about the same.) `readView` reads
-  ## each record with one `pread`, into stack room up to this size.
+  ## copy the payload once (optimal for cached records). Larger payloads use
+  ## vectored `preadv` (`osPreadExact2`) straight into `(header, payload)` so
+  ## cold records wait for a single device read with zero extra copy. `readView`
+  ## reads each record with one `pread`, into stack room up to this size.
 
 type
   PayloadBufKind = enum
@@ -150,10 +173,13 @@ proc preadRecordUnlocked(
     if payloadLen > 0:
       copyMem(dst, addr small[SegRecordHeaderSize], payloadLen)
   else:
-    ?osPreadExact(f, addr recHdrBytes[0], SegRecordHeaderSize, int64(offset))
     # The record lies inside the tracked size, so `payloadLen` is already bounded.
     dst = buf.reserve(payloadLen)
-    ?osPreadExact(f, cast[ptr byte](dst), payloadLen, int64(offset) + SegRecordHeaderSize)
+    # Single vectored read into header + payload so cold records wait once for the device.
+    ?osPreadExact2(
+      f, addr recHdrBytes[0], SegRecordHeaderSize,
+      cast[ptr byte](dst), payloadLen, int64(offset)
+    )
   ok()
 
 type
@@ -172,6 +198,7 @@ type
     file: OsFile
     readPath: string
     tracked: SegSizeEntry
+    prevIdent: SegIdentity
     loc: SegmentLoc
     totalNeed64: uint64
     endNeed64: uint64
@@ -238,7 +265,9 @@ proc readRecordDiskUnlocked(
     outcome: var DiskReadOutcome,
 ): Result[void, CowError] {.gcsafe.} =
   if plan.verifyExternal:
-    let verified = verifyDataFile(plan.file, plan.readPath, plan.tracked, allowExtraTail = true)
+    let verified = verifyDataFile(
+      plan.file, plan.readPath, plan.tracked, allowExtraTail = true, prevIdent = plan.prevIdent
+    )
     if verified.isErr:
       outcome.invalidateBox = true
       return err(verified.error)
@@ -360,31 +389,33 @@ proc verifyReadRecordHeaderAndCrc(
       return err(cowErr(cowBitRot, "segment checksum mismatch (bit-rot detected)"))
   ok()
 
-proc prepareDiskReadLocked(
+proc finishPrepareDiskReadLocked(
     st: ptr SegmentStoreState,
     dir: string,
     loc: SegmentLoc,
     datIdx: int,
     staleEpoch: bool,
+    box: ptr ReadFdBox,
     plan: var DiskReadPlan,
-    box: var ptr ReadFdBox,
+    outEvicted: var ptr ReadFdBox,
+    outDropped: var ptr ReadFdBox,
 ): Result[void, CowError] {.gcsafe.} =
-  ## Caller holds `st.lock`. Pins a cached read FD, captures tracked metadata
-  ## and seal status, and increments `st.activeReads` for unlocked `pread`.
-  box = ?acquireReadFdLocked(st, loc.segId)
+  ## Caller holds `st.lock` with `box` already pinned. Captures tracked
+  ## metadata and seal status, and increments `st.activeReads` for unlocked `pread`.
   plan.file = box.file
   plan.tracked = st.datSizes[datIdx]
+  plan.prevIdent = repairPrevIdentLocked(st, loc.segId)
   plan.verifyExternal = st.verifyExternalChanges
   if plan.verifyExternal:
     plan.readPath = datPath(dir, loc.segId)
   if plan.endNeed64 > plan.tracked.size and staleEpoch:
-    dropReaderRefLocked(st, box)
+    detachReaderRefLocked(st, box, false, outEvicted, outDropped)
     return err(staleRecordErr(loc))
   if plan.endNeed64 > plan.tracked.size:
     if plan.verifyExternal:
       let sealRes = sealedOnDiskLocked(st, dir, loc.segId)
       if sealRes.isErr:
-        dropReaderRefLocked(st, box)
+        detachReaderRefLocked(st, box, false, outEvicted, outDropped)
         return err(sealRes.error)
       plan.isSealedSnap = sealRes.value
     else:
@@ -400,11 +431,12 @@ proc finalizeDiskReadAttempt(
     canRetry: bool,
 ): Result[bool, CowError] {.gcsafe.} =
   ## Releases `readBox`, checks concurrent growth/repair under `st.lock`, and
-  ## remaps concurrent drop/close/incarnation errors outside `withLock` (avoids
-  ## Nim ORC `=sink` elision leaks and keeps error allocation off `st.lock`).
+  ## closes any evicted/dropped OS descriptor and remaps errors outside `st.lock`.
   ## Returns `ok(true)` to retry once after a concurrent tail repair.
   var remapErrKind = rrkKeep
   var repairedDuringRead = false
+  var toCloseEvicted: ptr ReadFdBox = nil
+  var toCloseDropped: ptr ReadFdBox = nil
   withLock st.lock:
     if outcome.diskErr.isNone:
       # A tail repair can cut and rewrite the bytes of this record between
@@ -418,7 +450,13 @@ proc finalizeDiskReadAttempt(
       checkGrownDataFileLocked(st, plan, readBox, outcome)
     elif outcome.diskErr.isSome and outcome.invalidateBox:
       remapErrKind = classifyDiskReadErrLocked(st, plan.loc.segId, plan.tracked)
-    releaseReadFdLocked(st, readBox, invalidate = outcome.invalidateBox)
+    releaseReadFdLocked(
+      st, readBox, invalidate = outcome.invalidateBox, toCloseEvicted, toCloseDropped
+    )
+  if not toCloseEvicted.isNil:
+    destroyReadFdBoxUnlocked(toCloseEvicted)
+  if not toCloseDropped.isNil:
+    destroyReadFdBoxUnlocked(toCloseDropped)
 
   if outcome.diskErr.isNone:
     return ok(repairedDuringRead and canRetry)
@@ -475,6 +513,12 @@ proc readRecordInto(
       loc: loc, totalNeed64: totalNeed64, endNeed64: endNeed64, payloadLen: payloadLen,
     )
     var isDisk = false
+    var needMissOpen = false
+    var missDir = ""
+    var missIncarnation = 0'u64
+    var prepEvicted: ptr ReadFdBox = nil
+    var prepDropped: ptr ReadFdBox = nil
+    var prepErr = Opt.none(CowError)
 
     withLock st.lock:
       when defined(windows):
@@ -496,8 +540,101 @@ proc readRecordInto(
       if dir.len == 0:
         ?readRecordRamLocked(st, loc, staleEpoch, buf, recOut)
       else:
-        ?prepareDiskReadLocked(st, dir, loc, datIdx, staleEpoch, plan, readBox)
-        isDisk = true
+        readBox = tryPinDatReadFdLocked(st, loc.segId)
+        if not readBox.isNil:
+          let pr = finishPrepareDiskReadLocked(
+            st, dir, loc, datIdx, staleEpoch, readBox, plan, prepEvicted, prepDropped
+          )
+          if pr.isErr:
+            prepErr = Opt.some(pr.error)
+          else:
+            isDisk = true
+        else:
+          needMissOpen = true
+          missDir = dir
+          missIncarnation = st.datSizes[datIdx].incarnation
+
+    if not prepEvicted.isNil:
+      destroyReadFdBoxUnlocked(prepEvicted)
+    if not prepDropped.isNil:
+      destroyReadFdBoxUnlocked(prepDropped)
+    if prepErr.isSome:
+      return err(prepErr.get())
+
+    if needMissOpen:
+      # LRU miss: run `open(2)` completely outside `st.lock` so concurrent
+      # readers and writers never stall on kernel VFS open latency.
+      let openPath = datPath(missDir, loc.segId)
+      let fRes = openOsFile(openPath, omRead)
+      if fRes.isErr:
+        # Remap concurrent drop/close or drop+recreate cleanly if segment vanished during open.
+        var recreated = false
+        withLock st.lock:
+          if st.closed:
+            return err(segClosedErr())
+          let datIdx = findBySegId(st.datSizes, loc.segId)
+          if datIdx < 0:
+            return err(segNotFoundErr(loc.segId))
+          recreated = st.datSizes[datIdx].incarnation != missIncarnation
+        if recreated:
+          if loc.incarnation == 0'u64 and readAttempt == 0:
+            continue
+          return err(segIncarnationMismatchErr(loc.segId))
+        return err(trackedDataErr(fRes.error, openPath))
+      var openedFile = fRes.value
+      var closeFresh = false
+      var reopen = false
+      var installEvicted: ptr ReadFdBox = nil
+      var failEvicted: ptr ReadFdBox = nil
+      var failDropped: ptr ReadFdBox = nil
+      var missErr = Opt.none(CowError)
+      withLock st.lock:
+        when defined(windows):
+          waitWinReadDrainLocked(st)
+        if st.closed:
+          closeFresh = true
+          missErr = Opt.some(segClosedErr())
+        else:
+          let datIdx = findBySegId(st.datSizes, loc.segId)
+          if datIdx < 0:
+            closeFresh = true
+            missErr = Opt.some(segNotFoundErr(loc.segId))
+          elif loc.incarnation != 0'u64 and st.datSizes[datIdx].incarnation == 0'u64:
+            closeFresh = true
+            missErr = Opt.some(segInvalidHeaderErr(loc.segId))
+          elif loc.incarnation != 0'u64 and st.datSizes[datIdx].incarnation != loc.incarnation:
+            closeFresh = true
+            missErr = Opt.some(segIncarnationMismatchErr(loc.segId))
+          elif st.datSizes[datIdx].incarnation != missIncarnation:
+            # Wildcard locator (incarnation == 0): segment ID was dropped and
+            # recreated while opening; close the stale fd and retry once.
+            closeFresh = true
+            reopen = true
+          else:
+            liveTailTruncCount = st.datSizes[datIdx].tailTruncCount
+            let staleEpoch = loc.incarnation != 0'u64 and loc.tailTruncCount != liveTailTruncCount
+            readBox = installDatReadFdLocked(st, loc.segId, openedFile, installEvicted, closeFresh)
+            let pr = finishPrepareDiskReadLocked(
+              st, missDir, loc, datIdx, staleEpoch, readBox, plan, failEvicted, failDropped
+            )
+            if pr.isErr:
+              missErr = Opt.some(pr.error)
+            else:
+              isDisk = true
+      if closeFresh:
+        closeOsFile(openedFile)
+      if not installEvicted.isNil:
+        destroyReadFdBoxUnlocked(installEvicted)
+      if not failEvicted.isNil:
+        destroyReadFdBoxUnlocked(failEvicted)
+      if not failDropped.isNil:
+        destroyReadFdBoxUnlocked(failDropped)
+      if missErr.isSome:
+        return err(missErr.get())
+      if reopen:
+        if readAttempt == 0:
+          continue
+        return err(segIncarnationMismatchErr(loc.segId))
 
     if not isDisk:
       break
@@ -564,23 +701,6 @@ proc readView*(
   ok()
 
 # --- Streaming recovery scan & tail repair -----------------------------------
-
-proc reDirtySegmentRange(
-    scanned, targetFile: OsFile, fromOff, validBytes: int64
-): Result[void, CowError] {.gcsafe.} =
-  ## Re-writes `[fromOff ..< validBytes)` in 64 KiB chunks back to `targetFile` via
-  ## `osPwriteAll` so Linux clean-page amnesia after a failed `fsync` can never
-  ## let a fresh `osSync` return 0 without flushing unconfirmed bytes to media.
-  if validBytes <= fromOff:
-    return ok()
-  var buf = newSeq[byte](int(min(int64(StreamBufCap), validBytes - fromOff)))
-  var off = fromOff
-  while off < validBytes:
-    let n = int(min(int64(buf.len), validBytes - off))
-    ?osPreadExact(scanned, addr buf[0], n, off)
-    ?osPwriteAll(targetFile, buf.toOpenArray(0, n - 1), off)
-    off += int64(n)
-  ok()
 
 proc truncateSegTailUnderWriteLock(
     st: ptr SegmentStoreState,
@@ -650,6 +770,8 @@ proc truncateSegTailUnderWriteLock(
       markSegPoisonedLocked(st, segId)
       st.inFlightAppendSegId = segId
       st.inFlightAppendTargetSize = uint64(origSize)
+      if bump and prevDat.isSome:
+        st.repairPrevIdent = entryIdentity(prevDat.get())
     var hdrWritten = not bump
     var tr: Result[void, CowError] = ok()
     if bump:
@@ -662,6 +784,7 @@ proc truncateSegTailUnderWriteLock(
     withLock st.lock:
       st.inFlightAppendSegId = 0'u64
       st.inFlightAppendTargetSize = 0'u64
+      st.repairPrevIdent = SegIdentity()
       if tr.isErr and prevDat.isSome:
         let prev = prevDat.get()
         # Physical file was not truncated: restore the exact pre-existing
@@ -731,7 +854,7 @@ func partialScanBadRecordErr(segId: uint64, validBytes: int64, startOffset: uint
   cowErr(
     cowCorrupt,
     "bad record in segment " & $segId & " at byte " & $validBytes & " after startOffset " &
-    $startOffset & " (a scan from offset 0 repairs a torn tail)",
+    $startOffset & " (recoverSegment repairs a torn tail)",
   )
 
 func shortSegmentStartOffsetErr(segId: uint64, startOffset: uint32): CowError =
@@ -752,6 +875,7 @@ type
     isSealed: bool
     startDatEpoch: uint64
     startOffset: uint32
+    repair: bool
     allowTruncateCorruptMid: bool
 
   DiskIterCtx = object
@@ -762,6 +886,7 @@ type
     scanned: SegSizeEntry
     fileLen: int64
     startOffset: uint32
+    repair: bool
     allowTruncateCorruptMid: bool
 
 proc wasSegConcurrentlyRecovered(
@@ -817,6 +942,8 @@ proc finishRamIterTail(
       return err(partialScanBadRecordErr(ctx.segId, tail.validBytes, ctx.startOffset))
     if tail.corruptMiddle and not ctx.allowTruncateCorruptMid:
       return err(segCorruptMiddleErr(ctx.segId, tail.validBytes))
+    if not ctx.repair:
+      return ok()
     withLock st.lock:
       var idx = -1
       if not isClosedForCallerLocked(st) and findBySegId(st.ramIdx, ctx.segId) < 0 and
@@ -837,7 +964,7 @@ proc finishRamIterTail(
         setDatIdentityLocked(st, ctx.segId, uint64(tail.validBytes), newSegIdent)
         bumpDatEpochLocked(st, ctx.segId)
         clearSegPoisonedLocked(st, ctx.segId)
-  elif not tail.stoppedEarly and not ctx.isSealed and ctx.startOffset == 0'u32:
+  elif ctx.repair and not tail.stoppedEarly and not ctx.isSealed and ctx.startOffset == 0'u32:
     withLock st.lock:
       var idx = -1
       if not isClosedForCallerLocked(st) and isSegPoisonedLocked(st, ctx.segId) and
@@ -866,15 +993,16 @@ proc iterRecordsRam(
       return err(cowErr(cowCorrupt, "sealed segment " & $ctx.segId & " header is truncated"))
     if ramSnap.len > 0:
       tail.truncated = true
-      withLock st.lock:
-        var idx = -1
-        if not isClosedForCallerLocked(st) and findBySegId(st.ramIdx, ctx.segId) < 0 and
-            ramSegUnchangedLocked(
-              st, ctx.segId, origLen, SegIdentity(), ctx.startDatEpoch, matchTailTrunc = false, idx
-            ):
-          st.ramData[idx].buf.clear()
-          setDatSizeLocked(st, ctx.segId, 0'u64)
-          clearSegPoisonedLocked(st, ctx.segId)
+      if ctx.repair:
+        withLock st.lock:
+          var idx = -1
+          if not isClosedForCallerLocked(st) and findBySegId(st.ramIdx, ctx.segId) < 0 and
+              ramSegUnchangedLocked(
+                st, ctx.segId, origLen, SegIdentity(), ctx.startDatEpoch, matchTailTrunc = false, idx
+              ):
+            st.ramData[idx].buf.clear()
+            setDatSizeLocked(st, ctx.segId, 0'u64)
+            clearSegPoisonedLocked(st, ctx.segId)
     return ok((0, 0'i64, tail.truncated))
   let segIdent = ?parseDataHeader(ramSnap, "segment " & $ctx.segId)
   let ramInc = segIdent.incarnation
@@ -947,9 +1075,10 @@ proc finishDiskIterTail(
         return ok(true)
       return err(segCorruptMiddleErr(segId, tail.validBytes))
 
-  # Only a scan from the first record proves where each record starts, so only
-  # such a scan repairs a tail or clears the poison of a segment.
-  if not tail.stoppedEarly and not ctx.isSealed and not st.readOnly and ctx.startOffset == 0'u32:
+  # Only an explicit `recoverSegment` scan from the first record mutates disk
+  # (truncating a torn tail or clearing segment poison). `iterRecords` is read-only.
+  if ctx.repair and not tail.stoppedEarly and not ctx.isSealed and not st.readOnly and
+      ctx.startOffset == 0'u32:
     withLock st.writeLock:
       var needRepair = false
       var knownSealed = false
@@ -1002,11 +1131,13 @@ proc iterRecordsDisk(
   var tail = IterTailOutcome(validBytes: pos)
   var concurrentlyRecovered = false
   var payloadBuf, unusedChunk: seq[byte]
+  var ra = initReadAheadReader(ctx.file, ctx.fileLen)
   while pos < ctx.fileLen:
     var recHdr: RecHeader
     var endPos = 0'i64
     var stProbe = ?probeRecordHeaderAtDisk(
-      ctx.file, pos, ctx.fileLen, exactRead = false, checkPlatformLimit = true, recHdr, endPos
+      ctx.file, pos, ctx.fileLen, exactRead = false, checkPlatformLimit = true, recHdr, endPos,
+      ra = addr ra,
     )
     if stProbe in {rpsValid, rpsTruncPayload, rpsPlatformLimit} and
         recHdr.truncGen > ctx.scanned.tailTruncCount and
@@ -1021,8 +1152,25 @@ proc iterRecordsDisk(
       break
     if stProbe == rpsValid:
       stProbe = ?probeRecordPayloadAtDisk(
-        ctx.file, pos, recHdr, exactRead = false, unusedChunk, addr payloadBuf
+        ctx.file, pos, recHdr, exactRead = false, unusedChunk, addr payloadBuf,
+        ra = addr ra,
       )
+    if stProbe in {rpsBadHeader, rpsBadCrc, rpsEof}:
+      # Drop read-ahead buffer and re-probe directly from disk in case a
+      # concurrent tail repair or append changed bytes after our refill.
+      ra.reset()
+      stProbe = ?probeRecordHeaderAtDisk(
+        ctx.file, pos, ctx.fileLen, exactRead = false, checkPlatformLimit = true, recHdr, endPos
+      )
+      if stProbe in {rpsValid, rpsTruncPayload, rpsPlatformLimit} and
+          recHdr.truncGen > ctx.scanned.tailTruncCount and
+          wasSegConcurrentlyRecovered(st, segId, startDatEpoch, ctx.fileLen, diskInc):
+        concurrentlyRecovered = true
+        break
+      if stProbe == rpsValid:
+        stProbe = ?probeRecordPayloadAtDisk(
+          ctx.file, pos, recHdr, exactRead = false, unusedChunk, addr payloadBuf
+        )
     case stProbe
     of rpsTruncHeader, rpsTruncPayload:
       tail.truncated = true
@@ -1086,6 +1234,7 @@ proc recoverHeaderlessSegmentUnderWriteLock(
     isSealed, poisoned: bool,
     fileLen: int64,
     startOffset: uint32,
+    repair: bool,
     earlyTruncated: var bool,
 ): Result[void, CowError] {.gcsafe.} =
   ## Handles an uncommitted or truncated header-less `.dat` file during
@@ -1097,10 +1246,10 @@ proc recoverHeaderlessSegmentUnderWriteLock(
   # A crash or a failed first append (including an atomic header+record
   # write whose rollback truncate failed) can leave uncommitted bytes
   # without a committed `datSizes` entry. No records can be delivered, so
-  # finish recovery under `writeLock`.
+  # finish recovery under `writeLock` when `repair` is true.
   let sz = ?osFileSize(file)
-  if st.readOnly:
-    # A read-only store tracks no header-less file and never repairs one.
+  if st.readOnly or not repair:
+    # Read-only stores and `iterRecords` never modify files on disk.
     earlyTruncated = sz > 0
     return ok()
   let poisonedNewFirstAppend = datIdx < 0 and poisoned and not isSealed
@@ -1116,13 +1265,14 @@ proc prepareIterRecords(
     st: ptr SegmentStoreState,
     segId: uint64,
     startOffset: uint32,
+    repair: bool,
     allowTruncateCorruptMid: bool,
     setup: var IterSetup,
 ): Result[void, CowError] {.gcsafe.} =
-  ## Runs `iterRecords` setup under `st.writeLock` (brief `st.lock` reads only;
-  ## disk open, header-less recovery, and `verifyDataFile` run outside `st.lock`).
-  ## Caller always closes `setup.diskCtx.file` and decrements `activeIters` if
-  ## `setup.hasIterRef` was set.
+  ## Runs `iterRecords` / `recoverSegment` setup under `st.writeLock` (brief
+  ## `st.lock` reads only; disk open, header-less recovery, and `verifyDataFile`
+  ## run outside `st.lock`). Caller always closes `setup.diskCtx.file` and
+  ## decrements `activeIters` if `setup.hasIterRef` was set.
   acquire(st.writeLock)
   defer:
     release(st.writeLock)
@@ -1147,6 +1297,7 @@ proc prepareIterRecords(
         isSealed: findBySegId(st.ramIdx, segId) >= 0,
         startDatEpoch: startDatEpoch,
         startOffset: startOffset,
+        repair: repair,
         allowTruncateCorruptMid: allowTruncateCorruptMid,
       )
       let idx = findBySegId(st.ramData, segId)
@@ -1180,7 +1331,7 @@ proc prepareIterRecords(
   if fileLen < SegHeaderSize:
     ?recoverHeaderlessSegmentUnderWriteLock(
       st, path, setup.diskCtx.file, scanned, datIdx, isSealed, poisoned,
-      fileLen, startOffset, setup.earlyTruncated,
+      fileLen, startOffset, repair, setup.earlyTruncated,
     )
     setup.kind = iskEarlyEmpty
     return ok()
@@ -1203,42 +1354,18 @@ proc prepareIterRecords(
   setup.diskCtx.scanned = scanned
   setup.diskCtx.fileLen = fileLen
   setup.diskCtx.startOffset = startOffset
+  setup.diskCtx.repair = repair
   setup.diskCtx.allowTruncateCorruptMid = allowTruncateCorruptMid
   ok()
 
-proc iterRecords*(
+proc scanSegmentImpl(
     s: SegmentStore,
     segId: uint64,
     onRecord: proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].},
-    allowTruncateCorruptMid = false,
-    startOffset = 0'u32,
-): Result[tuple[count: int, validBytes: int64, truncatedTail: bool], CowError] =
-  ## Sequentially scans segment `segId`, verifying header and payload CRC32C on
-  ## every record and invoking `onRecord` OUTSIDE the store lock (safe for
-  ## re-entrant calls).
-  ## * `startOffset > 0` starts at that byte offset. It must be `0` or the
-  ##   `offset` of a `SegmentLoc` that `append`, `iterRecords` or a
-  ##   `SegmentCursor` gave (or the end of the data), else the scan can return
-  ##   `cowInvalidArg`. `0` starts at the first record. Only a scan from `0`
-  ##   proves where each record starts, so a scan with `startOffset > 0` never
-  ##   changes the disk. It never cuts a torn tail and never clears the poison
-  ##   of a segment. It returns `cowCorrupt` at a bad record or a torn tail.
-  ## * A read-only store never repairs: it stops at a torn tail.
-  ## * A repair that cuts records adds 1 to the segment `tailTruncCount`. Thus
-  ##   a zone map built from the locators of this scan is stale. Call `stamp`
-  ##   on it after the scan, or build it again.
-  ## * An unknown or dropped ID has no records. A missing, shortened or
-  ##   replaced file for a tracked ID returns `cowCorrupt` before callbacks.
-  ## * Sealed segments (those with an `.idx`) are never truncated: any corrupt
-  ##   or truncated record returns `cowCorrupt`.
-  ## * Unsealed segments shrink genuine torn tails in place via `ftruncate` +
-  ##   `fsync` only if the segment was not appended to, truncated, sealed, or
-  ##   dropped concurrently during iteration, and refuse mid-segment corruption
-  ##   (`cowCorrupt`) unless `allowTruncateCorruptMid = true`.
-  ## * A record header with a correct header CRC and non-zero `flags` comes
-  ##   from a newer writer. The scan stops there with `cowUnsupportedFormat`
-  ##   and changes nothing. A bad record before such a header is never a
-  ##   torn tail.
+    startOffset: uint32,
+    repair: bool,
+    allowTruncateCorruptMid: bool,
+): Result[tuple[count: int, validBytes: int64, truncatedTail: bool], CowError] {.gcsafe.} =
   if s.raw.isNil:
     return err(segNilErr())
 
@@ -1251,7 +1378,7 @@ proc iterRecords*(
       leaveActiveIter(st)
     dropSegRef(st)
 
-  ?prepareIterRecords(st, segId, startOffset, allowTruncateCorruptMid, setup)
+  ?prepareIterRecords(st, segId, startOffset, repair, allowTruncateCorruptMid, setup)
   case setup.kind
   of iskEarlyEmpty:
     ok((0, 0'i64, setup.earlyTruncated))
@@ -1259,3 +1386,66 @@ proc iterRecords*(
     iterRecordsRam(st, setup.ramCtx, setup.ramSnap, setup.hasRamSeg, onRecord)
   of iskDisk:
     iterRecordsDisk(st, setup.diskCtx, onRecord)
+
+proc iterRecords*(
+    s: SegmentStore,
+    segId: uint64,
+    onRecord: proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].},
+    startOffset = 0'u32,
+): Result[tuple[count: int, validBytes: int64, truncatedTail: bool], CowError] =
+  ## Sequentially scans segment `segId` **read-only** (never truncates files or
+  ## clears segment poison), verifying header and payload CRC32C on every record
+  ## and invoking `onRecord` OUTSIDE the store lock (safe for re-entrant calls).
+  ## * `startOffset > 0` starts at that byte offset (`0` or a `SegmentLoc.offset`
+  ##   or segment end); returns `cowCorrupt` at any bad record or torn tail.
+  ## * At `startOffset == 0` on an unsealed segment with a genuine torn tail,
+  ##   stops at the last intact record and reports `truncatedTail = true`
+  ##   without modifying disk. Call `recoverSegment(segId)` to truncate the torn
+  ##   tail or clear segment poison.
+  ## * An unknown or dropped ID has no records. A missing, shortened or
+  ##   replaced file for a tracked ID returns `cowCorrupt` before callbacks.
+  ## * Mid-segment corruption or any damage in a sealed segment returns
+  ##   `cowCorrupt`. A record header with valid CRC and unknown flags returns
+  ##   `cowUnsupportedFormat`.
+  scanSegmentImpl(
+    s, segId, onRecord, startOffset = startOffset,
+    repair = false, allowTruncateCorruptMid = false,
+  )
+
+proc recoverSegment*(
+    s: SegmentStore,
+    segId: uint64,
+    onRecord: proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].},
+    allowTruncateCorruptMid = false,
+): Result[tuple[count: int, validBytes: int64, truncatedTail: bool], CowError] =
+  ## Explicitly repairs unsealed segment `segId` in place while streaming
+  ## surviving records to `onRecord` (invoked OUTSIDE the store lock).
+  ## * Truncates any genuine torn tail via `ftruncate` + `fsync` (bumping
+  ##   dual-copy `tailTruncCount` if committed bytes were dropped so surviving
+  ##   locators remain valid while cut offsets cannot alias) and clears segment
+  ##   write-poisoning.
+  ## * Returns `cowReadOnly` on a read-only store.
+  ## * Sealed segments (those with an `.idx`) are never truncated: any damaged
+  ##   record returns `cowCorrupt`.
+  ## * Mid-segment corruption returns `cowCorrupt` unless
+  ##   `allowTruncateCorruptMid = true`.
+  ## * If `onRecord` stops early (`false`), no truncation or poison-clear runs.
+  if s.raw.isNil:
+    return err(segNilErr())
+  if s.raw.readOnly:
+    return err(segReadOnlyErr())
+  scanSegmentImpl(
+    s, segId, onRecord, startOffset = 0'u32,
+    repair = true, allowTruncateCorruptMid = allowTruncateCorruptMid,
+  )
+
+proc recoverSegment*(
+    s: SegmentStore,
+    segId: uint64,
+    allowTruncateCorruptMid = false,
+): Result[tuple[count: int, validBytes: int64, truncatedTail: bool], CowError] =
+  ## Convenience overload of `recoverSegment` when the caller does not need
+  ## each surviving record passed to a callback.
+  proc noopRec(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+    true
+  s.recoverSegment(segId, noopRec, allowTruncateCorruptMid = allowTruncateCorruptMid)

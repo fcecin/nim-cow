@@ -55,7 +55,7 @@ proc runVolumeChild(dir, readyPath, ackPath: string, seed: uint64) =
   let col = openCollection[KillOrder](vol, "orders", indexes = orderIndexes()).get()
 
   # Initialize bank accounts once on first cycle.
-  if not vol.exists("acct_a"):
+  if not vol.exists("acct_a").get():
     var initBatch: WriteBatch
     var aBuf, bBuf: array[8, byte]
     var aVal = TotalBalance div 2
@@ -171,9 +171,10 @@ proc runSegmentChild(dir, readyPath, ackPath: string, seed: uint64) =
     for i in 0 ..< sz:
       payload[i] = byte((uint64(step * 31 + i * 17) xor rng) and 0xFF'u64)
     let wantSync = (step and 1) == 1
-    let loc = s.append(pinSeg, payload, sync = wantSync).get()
+    let loc = s.append(pinSeg, payload).get()
     if wantSync:
-      let c = crc32(payload)
+      s.syncSegment(pinSeg).get()
+      let c = crc32c(payload)
       appendLineFlush(
         ackPath,
         "REC " & $loc.segId & " " & $loc.incarnation & " " & $loc.offset & " " & $loc.len & " " &
@@ -184,7 +185,7 @@ proc runSegmentChild(dir, readyPath, ackPath: string, seed: uint64) =
     var zm = initZoneMap(rotSeg, @[("tag", 16, 0.01)])
     for j in 0 ..< 4:
       let rData = cowBytes("rot-" & $rotSeg & "-" & $j & "-" & repeat('x', 64))
-      let rLoc = s.append(rotSeg, rData, sync = false).get()
+      let rLoc = s.append(rotSeg, rData).get()
       zm.observeLoc(rLoc)
       zm.observeInt(int64(rotSeg * 100'u64 + uint64(j)))
       zm.observeField("tag", "t" & $j)
@@ -354,7 +355,7 @@ when isMainModule:
         maxSeqSeen = curSeq
 
         # Bank conservation invariant MUST never tear across SIGKILL!
-        if v.exists("acct_a"):
+        if v.exists("acct_a").get():
           let a = readVal[int64](v, "acct_a").get()
           let b = readVal[int64](v, "acct_b").get()
           check a + b == TotalBalance
@@ -433,7 +434,7 @@ when isMainModule:
           let rr = s.read(rec.loc)
           check rr.isOk
           check uint32(rr.value.len) == rec.loc.len
-          check crc32(rr.value) == rec.crc
+          check crc32c(rr.value) == rec.crc
 
         # Zone maps must either load cleanly or not exist yet (never corrupt/bit-rot).
         let zmRes = s.loadZoneMaps(name = "sigkill_zm")

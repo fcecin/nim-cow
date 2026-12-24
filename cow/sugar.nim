@@ -59,6 +59,72 @@ proc unwrapOrRaise*(r: Result[void, CowError]) {.inline, gcsafe, raises: [CowExc
 # macro-local bindings stay lexically scoped without introducing an anonymous
 # `block:` break target that would swallow a caller's unlabeled `break`.
 
+proc trackHandlers(
+    n, flagSym: NimNode, handled: var seq[NimNode], inHandler = false
+): NimNode {.compileTime.} =
+  ## Rewrites `n` (without descending into nested routine bodies) so
+  ## `buildScopedStore` distinguishes a raise from an early `return`/`break`
+  ## inside both outer and body-local `except` handlers without widening `{.raises.}`.
+  if n.kind in {
+      nnkProcDef, nnkFuncDef, nnkMethodDef, nnkIteratorDef, nnkConverterDef,
+      nnkLambda, nnkDo, nnkTemplateDef, nnkMacroDef
+  }:
+    return n
+  if n.kind == nnkRaiseStmt and (inHandler or n.len == 0 or n[0].kind == nnkEmpty):
+    return newStmtList(newAssignment(flagSym, newLit(true)), n)
+  let isHandler = n.kind == nnkExceptBranch
+  result = copyNimNode(n)
+  for child in n:
+    result.add(trackHandlers(child, flagSym, handled, inHandler or isHandler))
+  if isHandler:
+    let excVar = genSym(nskVar, "cowHandledExc")
+    handled.add(excVar)
+    result[^1] = newStmtList(
+      newAssignment(excVar, newCall(bindSym("getCurrentException"))),
+      newAssignment(flagSym, newLit(false)),
+      result[^1],
+    )
+
+proc forgetHandledBeforeRaise(
+    n, flagSym, prevExcSym: NimNode, handled: openArray[NimNode]
+): NimNode {.compileTime.} =
+  ## Rewrites every `raise x` outside every `except` branch so re-raising an
+  ## old exception object is not mistaken for an early `return`:
+  ## * Clears remembered body-local `handled` exception variables.
+  ## * Sets `flagSym` if `x` is the exact exception object active on entry
+  ##   (`prevExcSym`), so `raise e` of an outer handler discards writes like a
+  ##   bare `raise`.
+  if n.kind in {
+      nnkProcDef, nnkFuncDef, nnkMethodDef, nnkIteratorDef, nnkConverterDef,
+      nnkLambda, nnkDo, nnkTemplateDef, nnkMacroDef, nnkExceptBranch
+  }:
+    return n
+  if n.kind == nnkRaiseStmt:
+    if n.len == 0 or n[0].kind == nnkEmpty:
+      return n
+    result = newStmtList()
+    for h in handled:
+      # Use `reset(h)` instead of `h = nil`: Nim 2.2 `--mm:arc` can elide
+      # `=sink` on a direct nil assignment after a loop `try`/`except`, leaking
+      # the saved `ref Exception`.
+      result.add(newCall(bindSym("reset"), h))
+    let raisedSym = genSym(nskLet, "cowRaised")
+    let ptrType = bindSym("pointer")
+    result.add(newLetStmt(raisedSym, n[0]))
+    result.add(newIfStmt((
+      infix(
+        newTree(nnkCast, ptrType, raisedSym),
+        "==",
+        newTree(nnkCast, ptrType, prevExcSym),
+      ),
+      newStmtList(newAssignment(flagSym, newLit(true))),
+    )))
+    result.add(newTree(nnkRaiseStmt, raisedSym))
+    return
+  result = copyNimNode(n)
+  for child in n:
+    result.add(forgetHandledBeforeRaise(child, flagSym, prevExcSym, handled))
+
 proc buildScopedStore(
     storeIdent: NimNode,
     openSym: NimNode,
@@ -69,24 +135,36 @@ proc buildScopedStore(
 ): NimNode =
   if args.len < 1:
     error("expected a body block", storeIdent)
-  let body = args[^1]
+  let bareRaisedSym = genSym(nskVar, "cowBareRaised")
+  let prevExcSym = genSym(nskLet, "cowPrevExc")
+  var handled: seq[NimNode]
+  let tracked = trackHandlers(args[^1], bareRaisedSym, handled)
+  let body = forgetHandledBeforeRaise(tracked, bareRaisedSym, prevExcSym, handled)
   var openCall = newCall(openSym)
   for i in 0 ..< args.len - 1:
     openCall.add(args[i])
   let curExcSym = bindSym("getCurrentException")
-  let prevExcSym = genSym(nskLet, "cowPrevExc")
   let normalExitSym = genSym(nskVar, "cowNormalExit")
+  var handledDecls = newStmtList()
+  var noNewExc = infix(newCall(curExcSym), "==", prevExcSym)
+  for h in handled:
+    handledDecls.add(
+      newTree(nnkVarSection, newIdentDefs(h, newTree(nnkRefTy, bindSym("Exception"))))
+    )
+    noNewExc = infix(noNewExc, "or", infix(newCall(curExcSym), "==", h))
   quote do:
     if true:
       let `storeIdent` = `unwrapSym`(`openCall`)
       let `prevExcSym` = `curExcSym`()
       var `normalExitSym` = false
+      var `bareRaisedSym` = false
+      `handledDecls`
       try:
         if true:
           `body`
         `normalExitSym` = true
       finally:
-        if `normalExitSym` or (`prevExcSym`.isNil and `curExcSym`().isNil):
+        if `normalExitSym` or (not `bareRaisedSym` and `noNewExc`):
           `unwrapSym`(`closeCheckedSym`(`storeIdent`))
         else:
           `closeSym`(`storeIdent`)
@@ -345,69 +423,29 @@ macro withTx*(vol: typed, tx: untyped, args: varargs[untyped]): untyped =
 
 # --- Volume map-like operators ------------------------------------------------
 
-proc `[]=`*(v: Volume, key: string, val: string) {.gcsafe, raises: [CowException].} =
+proc `[]=`*(v: Volume, key: CowKey, val: string) {.gcsafe, raises: [CowException].} =
   ## Stores string `val` under `key`, raising `CowException` on error.
   unwrapOrRaise(v.put(key, val))
 
-proc `[]=`*(v: Volume, key: uint64, val: string) {.gcsafe, raises: [CowException].} =
-  ## Stores string `val` under big-endian `uint64` `key`, raising `CowException` on error.
-  unwrapOrRaise(v.put(key, val))
-
-proc `[]=`*(v: Volume, key: int64, val: string) {.gcsafe, raises: [CowException].} =
-  ## Stores string `val` under signed `int64` `key`, raising `CowException` on error.
-  unwrapOrRaise(v.put(key, val))
-
 proc `[]=`*(
-    v: Volume, key: string, val: openArray[byte]
+    v: Volume, key: CowKey, val: openArray[byte]
 ) {.gcsafe, raises: [CowException].} =
   ## Stores raw byte slice `val` under `key`, raising `CowException` on error.
   unwrapOrRaise(v.put(key, val))
 
-proc `[]=`*(
-    v: Volume, key: uint64, val: openArray[byte]
-) {.gcsafe, raises: [CowException].} =
-  ## Stores raw byte slice `val` under big-endian `uint64` `key`.
-  unwrapOrRaise(v.put(key, val))
-
-proc `[]=`*(
-    v: Volume, key: int64, val: openArray[byte]
-) {.gcsafe, raises: [CowException].} =
-  ## Stores raw byte slice `val` under signed `int64` `key`.
-  unwrapOrRaise(v.put(key, val))
-
-proc `[]`*(v: Volume, key: string): string {.gcsafe, raises: [CowException].} =
+proc `[]`*(v: Volume, key: CowKey): string {.gcsafe, raises: [CowException].} =
   ## Atomically reads `key` as a string (verifying CRC32C), raising `CowException`
   ## if missing or corrupted.
   unwrapOrRaise(v.readString(key))
 
-proc `[]`*(v: Volume, key: uint64): string {.gcsafe, raises: [CowException].} =
-  ## Atomically reads big-endian `uint64` `key` as a string.
-  unwrapOrRaise(v.readString(key))
-
-proc `[]`*(v: Volume, key: int64): string {.gcsafe, raises: [CowException].} =
-  ## Atomically reads signed `int64` `key` as a string.
-  unwrapOrRaise(v.readString(key))
-
 proc `[]`*(
-    v: Volume, snap: SnapId, key: string
+    v: Volume, snap: SnapId, key: CowKey
 ): string {.gcsafe, raises: [CowException].} =
   ## Reads `key` as a string from frozen MVCC snapshot `snap`.
   unwrapOrRaise(v.readStringAt(snap, key))
 
-proc `[]`*(
-    v: Volume, snap: SnapId, key: uint64
-): string {.gcsafe, raises: [CowException].} =
-  ## Reads big-endian `uint64` `key` as a string from frozen MVCC snapshot `snap`.
-  v[snap, cowKey(key)]
-
-proc `[]`*(
-    v: Volume, snap: SnapId, key: int64
-): string {.gcsafe, raises: [CowException].} =
-  ## Reads signed `int64` `key` as a string from frozen MVCC snapshot `snap`.
-  v[snap, cowKey(key)]
-
 proc getOrDefault*(
-    v: Volume, key: string, default = ""
+    v: Volume, key: CowKey, default = ""
 ): string {.gcsafe, raises: [CowException].} =
   ## Reads `key` as a string, returning `default` if `key` is absent (`cowNotFound`).
   ## Real errors (`cowBitRot`, `cowClosed`, etc.) still raise `CowException`.
@@ -418,44 +456,17 @@ proc getOrDefault*(
     raiseCow(r.error)
   r.value
 
-proc getOrDefault*(
-    v: Volume, key: uint64, default = ""
-): string {.gcsafe, raises: [CowException].} =
-  ## Reads big-endian `uint64` `key` as a string, returning `default` if absent.
-  v.getOrDefault(cowKey(key), default)
-
-proc getOrDefault*(
-    v: Volume, key: int64, default = ""
-): string {.gcsafe, raises: [CowException].} =
-  ## Reads signed `int64` `key` as a string, returning `default` if absent.
-  v.getOrDefault(cowKey(key), default)
-
-proc contains*(v: Volume, key: string): bool {.inline, gcsafe, raises: [].} =
-  ## Returns `true` if `key` currently exists in `v` (`key in v`).
-  v.exists(key)
-
-proc contains*(v: Volume, key: uint64): bool {.inline, gcsafe, raises: [].} =
-  ## Returns `true` if big-endian `uint64` `key` currently exists in `v`.
-  v.exists(key)
-
-proc contains*(v: Volume, key: int64): bool {.inline, gcsafe, raises: [].} =
-  ## Returns `true` if signed `int64` `key` currently exists in `v`.
-  v.exists(key)
+proc contains*(v: Volume, key: CowKey): bool {.inline, gcsafe, raises: [CowException].} =
+  ## Returns `true` if `key` currently exists in `v` (`key in v`), raising
+  ## `CowException` if `v` is nil or closed.
+  unwrapOrRaise(v.exists(key))
 
 proc len*(v: Volume): int {.inline, gcsafe, raises: [].} =
   ## Returns the number of live keys in `v`.
   int(v.stats().liveKeys)
 
-proc delete*(v: Volume, key: string) {.gcsafe, raises: [CowException].} =
+proc delete*(v: Volume, key: CowKey) {.gcsafe, raises: [CowException].} =
   ## Deletes `key` from `v` (no-op if absent), raising `CowException` on store error.
-  discard unwrapOrRaise(v.del(key))
-
-proc delete*(v: Volume, key: uint64) {.gcsafe, raises: [CowException].} =
-  ## Deletes big-endian `uint64` `key` from `v` (no-op if absent).
-  discard unwrapOrRaise(v.del(key))
-
-proc delete*(v: Volume, key: int64) {.gcsafe, raises: [CowException].} =
-  ## Deletes signed `int64` `key` from `v` (no-op if absent).
   discard unwrapOrRaise(v.del(key))
 
 # --- MVCC snapshot iterators (lock-free cursor traversal; pins values briefly) ---
@@ -488,70 +499,30 @@ iterator prefix*(
 
 # --- WriteBatch map-like operators -------------------------------------------
 
-proc `[]=`*(b: var WriteBatch, key: string, val: string) {.inline, gcsafe, raises: [].} =
+proc `[]=`*(b: var WriteBatch, key: CowKey, val: string) {.inline, gcsafe, raises: [].} =
   ## Stages a `Put` of string `val` under `key` in `b`.
   b.put(key, val)
 
-proc `[]=`*(b: var WriteBatch, key: uint64, val: string) {.inline, gcsafe, raises: [].} =
-  ## Stages a `Put` of string `val` under big-endian `uint64` `key` in `b`.
-  b.put(key, val)
-
-proc `[]=`*(b: var WriteBatch, key: int64, val: string) {.inline, gcsafe, raises: [].} =
-  ## Stages a `Put` of string `val` under signed `int64` `key` in `b`.
-  b.put(key, val)
-
-proc `[]=`*(b: var WriteBatch, key: string, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
+proc `[]=`*(b: var WriteBatch, key: CowKey, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
   ## Stages a `Put` of raw bytes `val` under `key` in `b`.
-  b.put(key, val)
-
-proc `[]=`*(b: var WriteBatch, key: uint64, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
-  ## Stages a `Put` of raw bytes `val` under big-endian `uint64` `key` in `b`.
-  b.put(key, val)
-
-proc `[]=`*(b: var WriteBatch, key: int64, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
-  ## Stages a `Put` of raw bytes `val` under signed `int64` `key` in `b`.
   b.put(key, val)
 
 # --- VolumeTx map-like operators ---------------------------------------------
 
-proc `[]=`*(tx: VolumeTx, key: string, val: string) {.inline, gcsafe, raises: [].} =
+proc `[]=`*(tx: VolumeTx, key: CowKey, val: string) {.inline, gcsafe, raises: [].} =
   ## Stages string `val` under `key` inside `tx`.
   tx.put(key, val)
 
-proc `[]=`*(tx: VolumeTx, key: uint64, val: string) {.inline, gcsafe, raises: [].} =
-  ## Stages string `val` under big-endian `uint64` `key` inside `tx`.
-  tx.put(key, val)
-
-proc `[]=`*(tx: VolumeTx, key: int64, val: string) {.inline, gcsafe, raises: [].} =
-  ## Stages string `val` under signed `int64` `key` inside `tx`.
-  tx.put(key, val)
-
-proc `[]=`*(tx: VolumeTx, key: string, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
+proc `[]=`*(tx: VolumeTx, key: CowKey, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
   ## Stages raw bytes `val` under `key` inside `tx`.
   tx.put(key, val)
 
-proc `[]=`*(tx: VolumeTx, key: uint64, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
-  ## Stages raw bytes `val` under big-endian `uint64` `key` inside `tx`.
-  tx.put(key, val)
-
-proc `[]=`*(tx: VolumeTx, key: int64, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
-  ## Stages raw bytes `val` under signed `int64` `key` inside `tx`.
-  tx.put(key, val)
-
-proc `[]`*(tx: VolumeTx, key: string): string {.gcsafe, raises: [CowException].} =
+proc `[]`*(tx: VolumeTx, key: CowKey): string {.gcsafe, raises: [CowException].} =
   ## Reads `key` as a string inside `tx` (recording `key` in `tx`'s read-set).
   unwrapOrRaise(tx.readString(key))
 
-proc `[]`*(tx: VolumeTx, key: uint64): string {.gcsafe, raises: [CowException].} =
-  ## Reads big-endian `uint64` `key` as a string inside `tx`.
-  unwrapOrRaise(tx.readString(key))
-
-proc `[]`*(tx: VolumeTx, key: int64): string {.gcsafe, raises: [CowException].} =
-  ## Reads signed `int64` `key` as a string inside `tx`.
-  unwrapOrRaise(tx.readString(key))
-
 proc getOrDefault*(
-    tx: VolumeTx, key: string, default = ""
+    tx: VolumeTx, key: CowKey, default = ""
 ): string {.gcsafe, raises: [CowException].} =
   ## Reads `key` inside `tx`, returning `default` if absent (`cowNotFound`).
   let r = tx.readString(key)
@@ -561,51 +532,31 @@ proc getOrDefault*(
     raiseCow(r.error)
   r.value
 
-proc getOrDefault*(
-    tx: VolumeTx, key: uint64, default = ""
-): string {.gcsafe, raises: [CowException].} =
-  ## Big-endian `uint64` key overload of `getOrDefault`.
-  tx.getOrDefault(cowKey(key), default)
-
-proc getOrDefault*(
-    tx: VolumeTx, key: int64, default = ""
-): string {.gcsafe, raises: [CowException].} =
-  ## Signed `int64` key overload of `getOrDefault`.
-  tx.getOrDefault(cowKey(key), default)
-
-proc contains*(tx: VolumeTx, key: string): bool {.gcsafe, raises: [CowException].} =
+proc contains*(tx: VolumeTx, key: CowKey): bool {.gcsafe, raises: [CowException].} =
   ## Returns `true` if `key` exists inside `tx` (recording `key` in read-set).
-  unwrapOrRaise(tx.exists(key))
-
-proc contains*(tx: VolumeTx, key: uint64): bool {.gcsafe, raises: [CowException].} =
-  ## Big-endian `uint64` key overload of `contains`.
-  unwrapOrRaise(tx.exists(key))
-
-proc contains*(tx: VolumeTx, key: int64): bool {.gcsafe, raises: [CowException].} =
-  ## Signed `int64` key overload of `contains`.
   unwrapOrRaise(tx.exists(key))
 
 # --- Collection[T] map-like operators & iterators ----------------------------
 
 proc `[]=`*[T](
-    col: Collection[T], pk: string, val: T
+    col: Collection[T], pk: CowKey, val: T
 ) {.gcsafe, raises: [CowException].} =
   ## Stores typed record `val` under primary key `pk`, updating all secondary
   ## indexes atomically and raising `CowException` on error.
   unwrapOrRaise(col.put(pk, val))
 
-proc `[]`*[T](col: Collection[T], pk: string): T {.gcsafe, raises: [CowException].} =
+proc `[]`*[T](col: Collection[T], pk: CowKey): T {.gcsafe, raises: [CowException].} =
   ## Atomically reads and decodes typed record `pk`, raising `CowException` if
   ## absent or corrupted.
   unwrapOrRaise(col.get(pk))
 
-proc `[]`*[T](col: Collection[T], snap: SnapId, pk: string): T {.gcsafe, raises: [CowException].} =
+proc `[]`*[T](col: Collection[T], snap: SnapId, pk: CowKey): T {.gcsafe, raises: [CowException].} =
   ## Reads and decodes typed record `pk` as it was inside frozen MVCC snapshot
   ## `snap`, raising `CowException` if absent or corrupted.
   unwrapOrRaise(col.getAt(snap, pk))
 
 proc getOrDefault*[T](
-    col: Collection[T], pk: string, default: T
+    col: Collection[T], pk: CowKey, default: T
 ): T {.gcsafe, raises: [CowException].} =
   ## Reads typed record `pk`, returning `default` if absent (`cowNotFound`).
   ## Real errors (`cowBitRot`, `cowCodec`, `cowClosed`) still raise `CowException`.
@@ -616,70 +567,13 @@ proc getOrDefault*[T](
     raiseCow(r.error)
   r.value
 
-proc contains*[T](col: Collection[T], pk: string): bool {.inline, gcsafe, raises: [].} =
-  ## Returns `true` if primary key `pk` exists in `col` (`pk in col`).
-  col.exists(pk)
+proc contains*[T](col: Collection[T], pk: CowKey): bool {.inline, gcsafe, raises: [CowException].} =
+  ## Returns `true` if primary key `pk` exists in `col` (`pk in col`), raising
+  ## `CowException` if `col` is nil or its volume is closed.
+  unwrapOrRaise(col.exists(pk))
 
-proc len*[T](col: Collection[T]): int {.gcsafe, raises: [CowException].} =
-  ## Returns the number of records in `col`.
-  unwrapOrRaise(col.count())
-
-proc delete*[T](col: Collection[T], pk: string) {.gcsafe, raises: [CowException].} =
+proc delete*[T](col: Collection[T], pk: CowKey) {.gcsafe, raises: [CowException].} =
   ## Deletes primary key `pk` and its secondary index entries (no-op if absent).
-  discard unwrapOrRaise(col.del(pk))
-
-proc `[]=`*[T](col: Collection[T], pk: uint64, val: T) {.gcsafe, raises: [CowException].} =
-  ## Stores `val` under the primary key `cowKey(pk)`, raising `CowException` on error.
-  unwrapOrRaise(col.put(pk, val))
-
-proc `[]=`*[T](col: Collection[T], pk: int64, val: T) {.gcsafe, raises: [CowException].} =
-  ## Stores `val` under the primary key `cowKey(pk)`, raising `CowException` on error.
-  unwrapOrRaise(col.put(pk, val))
-
-proc `[]`*[T](col: Collection[T], pk: uint64): T {.gcsafe, raises: [CowException].} =
-  ## Reads the record of the primary key `cowKey(pk)`, raising `CowException`
-  ## if it is absent or damaged.
-  unwrapOrRaise(col.get(pk))
-
-proc `[]`*[T](col: Collection[T], pk: int64): T {.gcsafe, raises: [CowException].} =
-  ## Reads the record of the primary key `cowKey(pk)`, raising `CowException`
-  ## if it is absent or damaged.
-  unwrapOrRaise(col.get(pk))
-
-proc `[]`*[T](col: Collection[T], snap: SnapId, pk: uint64): T {.gcsafe, raises: [CowException].} =
-  ## Reads the record of the primary key `cowKey(pk)` in the snapshot `snap`.
-  unwrapOrRaise(col.getAt(snap, pk))
-
-proc `[]`*[T](col: Collection[T], snap: SnapId, pk: int64): T {.gcsafe, raises: [CowException].} =
-  ## Reads the record of the primary key `cowKey(pk)` in the snapshot `snap`.
-  unwrapOrRaise(col.getAt(snap, pk))
-
-proc getOrDefault*[T](
-    col: Collection[T], pk: uint64, default: T
-): T {.gcsafe, raises: [CowException].} =
-  ## `getOrDefault` of the primary key `cowKey(pk)`.
-  col.getOrDefault(cowKey(pk), default)
-
-proc getOrDefault*[T](
-    col: Collection[T], pk: int64, default: T
-): T {.gcsafe, raises: [CowException].} =
-  ## `getOrDefault` of the primary key `cowKey(pk)`.
-  col.getOrDefault(cowKey(pk), default)
-
-proc contains*[T](col: Collection[T], pk: uint64): bool {.inline, gcsafe, raises: [].} =
-  ## Returns `true` if the primary key `cowKey(pk)` exists in `col`.
-  col.exists(pk)
-
-proc contains*[T](col: Collection[T], pk: int64): bool {.inline, gcsafe, raises: [].} =
-  ## Returns `true` if the primary key `cowKey(pk)` exists in `col`.
-  col.exists(pk)
-
-proc delete*[T](col: Collection[T], pk: uint64) {.gcsafe, raises: [CowException].} =
-  ## Deletes the primary key `cowKey(pk)` and its index entries (no-op if absent).
-  discard unwrapOrRaise(col.del(pk))
-
-proc delete*[T](col: Collection[T], pk: int64) {.gcsafe, raises: [CowException].} =
-  ## Deletes the primary key `cowKey(pk)` and its index entries (no-op if absent).
   discard unwrapOrRaise(col.del(pk))
 
 iterator pairs*[T](col: Collection[T]): tuple[key: string, val: T] {.raises: [CowException].} =

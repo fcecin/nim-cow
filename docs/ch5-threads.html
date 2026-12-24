@@ -94,10 +94,14 @@ main sees: 12</code></pre>
         boundary in mind across threads: <code>Volume</code>, <code>SnapId</code>, and <code>BlockRef</code> are
         safe to share across OS threads, while <code>VolumeCursor</code> and <code>VolumeTx</code> are
         thread-local Nim handles — pass the shared <code>Volume</code> to each worker thread and open cursors or
-        transactions on that thread. (<code>volumeById(vol.id())</code> is for code that must not keep a volume
-        open, such as a hook storing only the numeric volume ID, as in Chapter 9.) Long-running servers that repeatedly spawn and
-        join short-lived OS threads allocating temporary Nim strings should compile with <code>-d:useMalloc</code>
-        so the OS allocator reclaims per-thread Nim heap pools cleanly.
+        transactions on that thread.
+      </p>
+
+      <p>
+        Use <code>volumeById(vol.id())</code> only when code must not keep a volume open (such as a hook storing a
+        numeric volume ID, as in Chapter 9). Long-running servers that repeatedly spawn and join short-lived OS
+        threads allocating temporary Nim strings should compile with <code>-d:useMalloc</code> so the OS
+        allocator reclaims per-thread Nim heap pools cleanly.
       </p>
 
       <figure class="tv" id="threads-tv" aria-label="Animated diagram of two OS threads sharing one off-GC Volume, with or without a WAL in RAM">
@@ -237,7 +241,7 @@ pending WAL ops: 0</code></pre>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/diagrams.js?v=38504fce"></script>
     <script src="assets/book.js?v=ecbcc2bc"></script>
   </body>
 </html>

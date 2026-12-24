@@ -25,6 +25,16 @@ func volNilErr*(): CowError {.inline.} =
 func volFullErr*(): CowError {.inline.} =
   cowErr(cowFull, "volume full (ENOSPC)")
 
+func volFullWithSnapsErr*(liveSnapshots: int): CowError {.inline.} =
+  if liveSnapshots > 0:
+    cowErr(
+      cowFull,
+      "volume full (ENOSPC; " & $liveSnapshots &
+      " open snapshot(s) may be pinning overwritten blocks)",
+    )
+  else:
+    volFullErr()
+
 func volBlockTooLargeErr*(): CowError {.inline.} =
   cowErr(cowFull, "block exceeds maximum 4 GiB size")
 

@@ -29,10 +29,10 @@ withMemoryVolume(vol):
     Animal(name: "Pintada", earTag: "BR-03", pasture: "north", species: hen, eggsPerWeek: 6),
     Animal(name: "Bonita", earTag: "BR-04", pasture: "north", species: cattle, litersPerDay: 19.2),
   ]:
-    herd[herd.nextSequence().get()] = a # The keys 1, 2, 3, 4 sort in numeric order.
+    discard herd.insert(a).get() # Allocates ID 1..4 and writes record + indexes in one commit.
 
-  # A duplicate earTag is rejected without modifying the collection.
-  let dup = herd.put(herd.nextSequence().get(), Animal(name: "Copy", earTag: "BR-01"))
+  # A duplicate earTag is rejected without modifying the collection or consuming an ID.
+  let dup = herd.insert(Animal(name: "Copy", earTag: "BR-01"))
   echo "second BR-01: ", dup.error.kind
 
   let northCattle = herd.intersect([eqTerm("by_pasture", "north"), eqTerm("by_species", "cattle")]).get()

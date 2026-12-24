@@ -1,0 +1,96 @@
+name: Setup Nim
+description: Installs Nim from nim-lang.org (falling back to github.com/nim-lang/Nim on mirror outage) with actions/cache.
+
+inputs:
+  nim-version:
+    description: Exact Nim version (e.g. "2.2.6")
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Restore cached Nim toolchain
+      id: nim-cache
+      uses: actions/cache@v5
+      with:
+        path: ~/.nim-ci/${{ inputs.nim-version }}
+        key: nim-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.nim-version }}
+
+    - name: Install Nim ${{ inputs.nim-version }}
+      if: steps.nim-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        NIM_VERSION: ${{ inputs.nim-version }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        NIM_DIR="$HOME/.nim-ci/$NIM_VERSION"
+        rm -rf "$NIM_DIR"
+        mkdir -p "$HOME/.nim-ci"
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+
+        if [ "$RUNNER_OS_NAME" = "Windows" ]; then
+          ZIP_URL="https://nim-lang.org/download/nim-${NIM_VERSION}_x64.zip"
+          echo "Downloading $ZIP_URL"
+          if curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 "$ZIP_URL" -o "$TMP_DIR/nim.zip"; then
+            SYSDIR="$(cygpath -S)"
+            "$SYSDIR/tar.exe" -xf "$TMP_DIR/nim.zip" -C "$TMP_DIR"
+            mv "$TMP_DIR/nim-$NIM_VERSION" "$NIM_DIR"
+          else
+            echo "nim-lang.org unavailable; building v$NIM_VERSION from github.com/nim-lang/Nim"
+            git clone --depth 1 --branch "v$NIM_VERSION" https://github.com/nim-lang/Nim.git "$TMP_DIR/Nim"
+            (
+              cd "$TMP_DIR/Nim"
+              cmd //c build_all.bat
+            )
+            rm -rf "$TMP_DIR/Nim/.git" "$TMP_DIR/Nim/csources_v2" "$TMP_DIR/Nim/csources_v4" \
+                   "$TMP_DIR/Nim/dist/nimble" "$TMP_DIR/Nim/tests" "$TMP_DIR/Nim/nimcache"
+            mv "$TMP_DIR/Nim" "$NIM_DIR"
+          fi
+        else
+          DOWNLOADED=0
+          if [ "$RUNNER_OS_NAME" = "Linux" ] && [ "$RUNNER_ARCH_NAME" = "X64" ]; then
+            TAR_URL="https://nim-lang.org/download/nim-${NIM_VERSION}-linux_x64.tar.xz"
+            echo "Trying $TAR_URL"
+            if curl -fsSL --connect-timeout 10 --max-time 45 "$TAR_URL" -o "$TMP_DIR/nim.tar.xz" &&
+               tar -xf "$TMP_DIR/nim.tar.xz" -C "$TMP_DIR"; then
+              mv "$TMP_DIR/nim-$NIM_VERSION" "$NIM_DIR"
+              DOWNLOADED=1
+            else
+              echo "nim-lang.org unavailable; building v$NIM_VERSION from github.com/nim-lang/Nim"
+            fi
+          fi
+          if [ "$DOWNLOADED" -eq 0 ]; then
+            git clone --depth 1 --branch "v$NIM_VERSION" https://github.com/nim-lang/Nim.git "$TMP_DIR/Nim"
+            (
+              cd "$TMP_DIR/Nim"
+              . ci/funs.sh
+              nimBuildCsourcesIfNeeded
+              ./bin/nim c --noNimblePath --skipUserCfg --skipParentCfg --hints:off koch
+              ./koch boot -d:release --skipUserCfg --skipParentCfg --hints:off
+              ./koch nimble --skipUserCfg --skipParentCfg --hints:off
+            )
+            rm -rf "$TMP_DIR/Nim/.git" "$TMP_DIR/Nim/csources_v2" "$TMP_DIR/Nim/csources_v4" \
+                   "$TMP_DIR/Nim/dist/nimble" "$TMP_DIR/Nim/tests" "$TMP_DIR/Nim/nimcache" \
+                   "$TMP_DIR/Nim/koch" "$TMP_DIR/Nim"/bin/nim_csources_*
+            mv "$TMP_DIR/Nim" "$NIM_DIR"
+          fi
+        fi
+
+    - name: Add Nim to PATH
+      shell: bash
+      env:
+        NIM_VERSION: ${{ inputs.nim-version }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS_NAME" = "Windows" ]; then
+          BIN_DIR="$(cygpath -w "$HOME/.nim-ci/$NIM_VERSION/bin")"
+        else
+          BIN_DIR="$HOME/.nim-ci/$NIM_VERSION/bin"
+        fi
+        echo "$BIN_DIR" >> "$GITHUB_PATH"
+        "$HOME/.nim-ci/$NIM_VERSION/bin/nim" --version
+        "$HOME/.nim-ci/$NIM_VERSION/bin/nimble" --version

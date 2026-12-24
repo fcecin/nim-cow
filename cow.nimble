@@ -1,7 +1,7 @@
 # Package
-version       = "0.1.0"
+version       = "0.2.0"
 author        = "Fabiana Cecin"
-description   = "Pure-Nim embedded storage: a Copy-on-Write key-value Volume in RAM with a WAL and snapshots on disk, typed CBOR Collection[T] records with secondary indexes, and an append-only SegmentStore cold archive with zone maps."
+description   = "Durable off-GC shared memory for Nim threads: a Copy-on-Write key-value Volume in RAM with CRC32C WAL and snapshots, typed CBOR Collection[T] records with secondary indexes and multi-collection transactions, plus a SegmentStore cold archive with zone maps."
 license       = "Unlicense"
 skipDirs      = @["tests", "examples", "benchmarks", "docs", "tools", "local", "build", "tmp"]
 skipFiles     = @["config.nims"]

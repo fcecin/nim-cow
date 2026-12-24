@@ -26,13 +26,13 @@ const
   WalPayLenAt = 36
   WalHdrCrcAt = 40 # header CRC covers bytes 0 ..< 40
   WalFrameCrcAt = 44 # frame CRC covers bytes 0 ..< 40 and the payload
-  SnapHdr = 32     # [magic][ver][flags][lineage][lastSeq][hdrCrc]
-  SnapHdrCrcAt = 28
+  SnapHdr = 40     # [magic][ver][flags][lineage][lastSeq][modRev][hdrCrc]
+  SnapHdrCrcAt = 36
   SnapMin = SnapHdr + 12
   FuzzLineage = 1'u64
 
 proc fixSnapCrc(raw: openArray[byte]): seq[byte] =
-  ## Makes `raw` a format v1 snapshot with correct header and file CRCs.
+  ## Makes `raw` a format v2 snapshot with correct header and file CRCs.
   if raw.len >= 4 and raw[0] == byte('C') and raw[1] == byte('S') and
       raw[2] == byte('N') and raw[3] == byte('P'):
     result = @raw
@@ -45,13 +45,13 @@ proc fixSnapCrc(raw: openArray[byte]): seq[byte] =
     putU64LE(result, 20, 1'u64)
     if raw.len > 0:
       copyMem(addr result[SnapHdr], unsafeAddr raw[0], raw.len)
-  putU32LE(result, 4, 1'u32)
+  putU32LE(result, 4, 2'u32)
   putU32LE(result, 8, 0'u32)
-  putU32LE(result, SnapHdrCrcAt, crc32(result.toOpenArray(0, SnapHdrCrcAt - 1)))
+  putU32LE(result, SnapHdrCrcAt, crc32c(result.toOpenArray(0, SnapHdrCrcAt - 1)))
   # The footer CRC covers the header fields and the body, not the header CRC.
-  var c = crc32Update(0xFFFFFFFF'u32, result.toOpenArray(0, SnapHdrCrcAt - 1))
+  var c = crc32cUpdate(0xFFFFFFFF'u32, result.toOpenArray(0, SnapHdrCrcAt - 1))
   if result.len - 4 > SnapHdr:
-    c = crc32Update(c, result.toOpenArray(SnapHdr, result.len - 5))
+    c = crc32cUpdate(c, result.toOpenArray(SnapHdr, result.len - 5))
   putU32LE(result, result.len - 4, not c)
 
 proc sealFrame(b: var seq[byte], pos: int, payLen: uint32) =
@@ -60,11 +60,11 @@ proc sealFrame(b: var seq[byte], pos: int, payLen: uint32) =
   putU64LE(b, pos + 12, FuzzLineage)
   # The timestamp (bytes 28 ..< 36) stays as the input gives it.
   putU32LE(b, pos + WalPayLenAt, payLen)
-  putU32LE(b, pos + WalHdrCrcAt, crc32(b.toOpenArray(pos, pos + WalHdrCrcAt - 1)))
+  putU32LE(b, pos + WalHdrCrcAt, crc32c(b.toOpenArray(pos, pos + WalHdrCrcAt - 1)))
   # The frame CRC covers the header fields and the payload, not the header CRC.
-  var c = crc32Update(0xFFFFFFFF'u32, b.toOpenArray(pos, pos + WalHdrCrcAt - 1))
+  var c = crc32cUpdate(0xFFFFFFFF'u32, b.toOpenArray(pos, pos + WalHdrCrcAt - 1))
   if payLen > 0'u32:
-    c = crc32Update(c, b.toOpenArray(pos + WalHdr, pos + WalHdr + int(payLen) - 1))
+    c = crc32cUpdate(c, b.toOpenArray(pos + WalHdr, pos + WalHdr + int(payLen) - 1))
   putU32LE(b, pos + WalFrameCrcAt, not c)
 
 proc fixWalCrc(raw: openArray[byte]): seq[byte] =

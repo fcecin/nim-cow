@@ -63,46 +63,108 @@ proc cFree*(p: pointer) {.inline, gcsafe.} =
   if not p.isNil:
     cFreeRaw(p)
 
-# --- Raw libc-owned byte slice (explicit lifetime) ---------------------------
+# --- Raw libc-owned byte slice with 15-byte inline SSO (explicit lifetime) ---
+
+const
+  CBytesInlineCap* = 15
+    ## Maximum byte length stored inline inside `CBytes` (zero libc allocation).
+  CBytesHeapTag = 0xFF'u8
 
 type
-  CBytes* = object
-    data*: ptr UncheckedArray[byte]
-    len*: int
+  CBytesHeap = object
+    data: ptr UncheckedArray[byte]
+    len: uint32
+    when sizeof(pointer) == 8:
+      pad: array[3, byte]
+    else:
+      pad: array[7, byte]
+    tag: byte
+
+  CBytes* {.union.} = object
+    ## 16-byte off-GC byte slice: stores up to 15 bytes inline with zero heap
+    ## allocation (`inline[15] <= 15`) and falls back to libc `malloc` for
+    ## longer slices (`heap.tag == 0xFF`). Zero-initialized value is empty.
+    inline: array[16, byte]
+    heap: CBytesHeap
+
+static:
+  doAssert sizeof(CBytes) == 16
+  doAssert offsetOf(CBytesHeap, tag) == 15
+
+func isInline*(cb: CBytes): bool {.inline, gcsafe.} =
+  cb.inline[15] != CBytesHeapTag
+
+func len*(cb: CBytes): int {.inline, gcsafe.} =
+  if cb.inline[15] != CBytesHeapTag:
+    int(cb.inline[15])
+  else:
+    int(cb.heap.len)
 
 proc initCBytes*(s: string): CBytes {.inline, gcsafe.} =
-  result.len = s.len
-  if s.len > 0:
-    result.data = cast[ptr UncheckedArray[byte]](cMalloc(s.len))
-    copyMem(result.data, unsafeAddr s[0], s.len)
+  if s.len <= CBytesInlineCap:
+    if s.len > 0:
+      copyMem(addr result.inline[0], unsafeAddr s[0], s.len)
+    result.inline[15] = byte(s.len)
+  else:
+    if uint64(s.len) > uint64(high(uint32)):
+      raise newException(OutOfMemDefect, "nim-cow: CBytes length exceeds uint32")
+    let p = cast[ptr UncheckedArray[byte]](cMalloc(s.len))
+    copyMem(p, unsafeAddr s[0], s.len)
+    result.heap.data = p
+    result.heap.len = uint32(s.len)
+    result.heap.tag = CBytesHeapTag
 
 proc cloneCBytes*(cb: CBytes): CBytes {.inline, gcsafe.} =
-  result.len = cb.len
-  if cb.len > 0 and not cb.data.isNil:
-    result.data = cast[ptr UncheckedArray[byte]](cMalloc(cb.len))
-    copyMem(result.data, cb.data, cb.len)
+  if cb.inline[15] != CBytesHeapTag:
+    return cb
+  let n = int(cb.heap.len)
+  if n > 0 and not cb.heap.data.isNil:
+    let p = cast[ptr UncheckedArray[byte]](cMalloc(n))
+    copyMem(p, cb.heap.data, n)
+    result.heap.data = p
+    result.heap.len = cb.heap.len
+    result.heap.tag = CBytesHeapTag
 
 proc freeCBytes*(cb: var CBytes) {.inline, gcsafe.} =
-  if not cb.data.isNil:
-    cFree(cb.data)
-    cb.data = nil
-  cb.len = 0
+  if cb.inline[15] == CBytesHeapTag and not cb.heap.data.isNil:
+    cFree(cb.heap.data)
+  zeroMem(addr cb, sizeof(CBytes))
 
 proc toString*(cb: CBytes): string {.inline, gcsafe.} =
-  result = newString(cb.len)
-  if cb.len > 0 and not cb.data.isNil:
-    copyMem(addr result[0], cb.data, cb.len)
+  let n = cb.len
+  result = newString(n)
+  if n > 0:
+    if cb.inline[15] != CBytesHeapTag:
+      copyMem(addr result[0], unsafeAddr cb.inline[0], n)
+    elif not cb.heap.data.isNil:
+      copyMem(addr result[0], cb.heap.data, n)
 
 proc cmpCBytesStr*(a: CBytes, b: string): int {.inline, gcsafe.} =
-  let minLen = min(a.len, b.len)
+  let aLen = a.len
+  let minLen = min(aLen, b.len)
   if minLen > 0:
-    let c = cMemcmp(a.data, unsafeAddr b[0], csize_t(minLen))
+    let aPtr =
+      if a.inline[15] != CBytesHeapTag:
+        cast[pointer](unsafeAddr a.inline[0])
+      else:
+        cast[pointer](a.heap.data)
+    let c = cMemcmp(aPtr, unsafeAddr b[0], csize_t(minLen))
     if c != 0:
       return int(c)
-  cmp(a.len, b.len)
+  cmp(aLen, b.len)
 
 proc eqCBytesStr*(a: CBytes, b: string): bool {.inline, gcsafe.} =
-  a.len == b.len and (a.len == 0 or cMemcmp(a.data, unsafeAddr b[0], csize_t(a.len)) == 0)
+  let aLen = a.len
+  if aLen != b.len:
+    return false
+  if aLen == 0:
+    return true
+  let aPtr =
+    if a.inline[15] != CBytesHeapTag:
+      cast[pointer](unsafeAddr a.inline[0])
+    else:
+      cast[pointer](a.heap.data)
+  cMemcmp(aPtr, unsafeAddr b[0], csize_t(aLen)) == 0
 
 # --- Growable libc-owned byte buffer (explicit lifetime) ---------------------
 
@@ -123,6 +185,14 @@ proc reserve*(b: var CBuf, needed: int) {.gcsafe.} =
     newCap = newCap * 2
   b.data = cast[ptr UncheckedArray[byte]](cRealloc(b.data, newCap))
   b.cap = newCap
+
+proc reserveExact*(b: var CBuf, needed: int) {.gcsafe.} =
+  ## Ensures `b.cap >= needed` allocating the exact byte count instead of
+  ## power-of-two doubling (avoids 2x memory overshoot on known-size images).
+  if needed <= b.cap:
+    return
+  b.data = cast[ptr UncheckedArray[byte]](cRealloc(b.data, needed))
+  b.cap = needed
 
 proc addByte*(b: var CBuf, v: byte) {.inline, gcsafe.} =
   if b.len + 1 > b.cap:
@@ -161,6 +231,13 @@ proc freeBuf*(b: var CBuf) {.inline, gcsafe.} =
   b.len = 0
   b.cap = 0
 
+proc shrinkAfterFlush*(b: var CBuf, flushedBytes: int, minCap = 1024 * 1024) {.gcsafe.} =
+  ## Releases excess capacity after a flush/clear when a large spike grew
+  ## `b.cap` past `minCap` (1 MiB), keeping steady-state <= 1 MiB buffers warm.
+  discard flushedBytes
+  if b.cap > minCap:
+    b.freeBuf()
+
 proc toSeq*(b: CBuf): seq[byte] {.inline, gcsafe.} =
   result = newSeq[byte](b.len)
   if b.len > 0 and not b.data.isNil:
@@ -180,7 +257,9 @@ type
     len*: int
     cap*: int
 
-proc reserve*[T](v: var CVec[T], needed: int) {.gcsafe.} =
+proc reserveUnzeroed*[T](v: var CVec[T], needed: int) {.gcsafe.} =
+  ## Like `reserve`, but does not eagerly zero the unused tail above `v.len`.
+  ## Avoids O(N) page-fault stalls when the caller initializes every pushed item.
   if needed <= v.cap:
     return
   var newCap = if v.cap == 0: 16 else: v.cap
@@ -192,16 +271,28 @@ proc reserve*[T](v: var CVec[T], needed: int) {.gcsafe.} =
   if newCap > high(int) div sizeof(T):
     raise newException(OutOfMemDefect, "nim-cow: CVec overflow")
   let byteCap = newCap * sizeof(T)
-  let p = cast[ptr UncheckedArray[T]](cRealloc(v.data, byteCap))
-  if newCap > v.cap:
-    zeroMem(addr p[v.cap], (newCap - v.cap) * sizeof(T))
-  v.data = p
+  v.data = cast[ptr UncheckedArray[T]](cRealloc(v.data, byteCap))
   v.cap = newCap
+
+proc reserve*[T](v: var CVec[T], needed: int) {.gcsafe.} =
+  if needed <= v.cap:
+    return
+  let oldCap = v.cap
+  v.reserveUnzeroed(needed)
+  if v.cap > oldCap:
+    zeroMem(addr v.data[oldCap], (v.cap - oldCap) * sizeof(T))
 
 proc add*[T](v: var CVec[T], item: T) {.inline, gcsafe.} =
   let val = item
   if v.len + 1 > v.cap:
     v.reserve(v.len + 1)
+  v.data[v.len] = val
+  inc v.len
+
+proc addUnzeroed*[T](v: var CVec[T], item: T) {.inline, gcsafe.} =
+  let val = item
+  if v.len + 1 > v.cap:
+    v.reserveUnzeroed(v.len + 1)
   v.data[v.len] = val
   inc v.len
 
@@ -218,6 +309,24 @@ proc freeVec*[T](v: var CVec[T]) {.inline, gcsafe.} =
     v.data = nil
   v.len = 0
   v.cap = 0
+
+proc shrinkToFit*[T](v: var CVec[T], minCap = 256) {.gcsafe.} =
+  ## Releases excess capacity when `v` has shrunk far below its high-water mark.
+  if v.len <= 0:
+    if v.cap > 0:
+      v.freeVec()
+    return
+  let floorCap = max(16, minCap)
+  if v.cap <= floorCap or v.cap < v.len * 2:
+    return
+  var newCap = floorCap
+  while newCap < v.len and newCap <= high(int) div 2:
+    newCap = newCap * 2
+  if newCap < v.len:
+    newCap = v.len
+  if newCap < v.cap:
+    v.data = cast[ptr UncheckedArray[T]](cRealloc(v.data, newCap * sizeof(T)))
+    v.cap = newCap
 
 template `[]`*[T](v: CVec[T], idx: int): var T =
   v.data[idx]
@@ -451,7 +560,9 @@ template retainHandleRef*(stExpr: typed) =
   if not stRef.isNil:
     discard stRef.handleRefs.fetchAdd(1, moRelaxed)
 
-template dropHandleRef*(stExpr: typed, closeFromDestroyFn, destroyStateFn: untyped) =
+template dropHandleRef*(
+    stExpr: typed, unregisterFn, closeFromDestroyFn, destroyStateFn: untyped
+) =
   block:
     let stDrop = stExpr
     if not stDrop.isNil:
@@ -460,6 +571,7 @@ template dropHandleRef*(stExpr: typed, closeFromDestroyFn, destroyStateFn: untyp
         withLock stDrop.lock:
           needClose = stDrop.closeState == csOpen and not stDrop.hooks.onClose.isNil
         if needClose:
+          unregisterFn(stDrop.id)
           stDrop.handleRefs.store(1, moRelease)
           closeFromDestroyFn(stDrop)
         else:

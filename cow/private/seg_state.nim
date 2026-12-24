@@ -206,14 +206,52 @@ proc markSegPoisonedLocked(st: ptr SegmentStoreState, segId: uint64) {.inline, g
 proc clearSegPoisonedLocked(st: ptr SegmentStoreState, segId: uint64) {.inline, gcsafe.} =
   discard st.poisonedSegs.exclSwap(segId)
 
+proc lowerBoundU64(vec: CVec[uint64], val: uint64): int {.inline, gcsafe.} =
+  var lo = 0
+  var hi = vec.len
+  while lo < hi:
+    let mid = (lo + hi) shr 1
+    if vec[mid] < val:
+      lo = mid + 1
+    else:
+      hi = mid
+  lo
+
 proc isSegPendingDropLocked(st: ptr SegmentStoreState, segId: uint64): bool {.inline, gcsafe.} =
-  st.pendingDrops.contains(segId)
+  let lo = lowerBoundU64(st.pendingDrops, segId)
+  lo < st.pendingDrops.len and st.pendingDrops[lo] == segId
 
 proc markSegPendingDropLocked(st: ptr SegmentStoreState, segId: uint64) {.inline, gcsafe.} =
-  st.pendingDrops.inclUniq(segId)
+  let lo = lowerBoundU64(st.pendingDrops, segId)
+  if lo >= st.pendingDrops.len or st.pendingDrops[lo] != segId:
+    st.pendingDrops.insertAt(lo, segId)
 
 proc clearSegPendingDropLocked(st: ptr SegmentStoreState, segId: uint64) {.inline, gcsafe.} =
-  discard st.pendingDrops.exclSwap(segId)
+  let lo = lowerBoundU64(st.pendingDrops, segId)
+  if lo < st.pendingDrops.len and st.pendingDrops[lo] == segId:
+    st.pendingDrops.delAt(lo)
+
+proc removeSizeEntriesBatchLocked(
+    vec: var CVec[SegSizeEntry], trackedBytes: var uint64, sortedDropIds: openArray[uint64]
+) {.gcsafe.} =
+  ## Removes every entry whose `segId` is in ascending `sortedDropIds` in ONE
+  ## O(S + K) linear merge pass instead of K O(S) shifts.
+  if vec.len == 0 or sortedDropIds.len == 0:
+    return
+  var dst = 0
+  var dIdx = 0
+  for i in 0 ..< vec.len:
+    let sid = vec[i].segId
+    while dIdx < sortedDropIds.len and sortedDropIds[dIdx] < sid:
+      inc dIdx
+    if dIdx < sortedDropIds.len and sortedDropIds[dIdx] == sid:
+      let sz = vec[i].size
+      trackedBytes = if trackedBytes >= sz: trackedBytes - sz else: 0'u64
+    else:
+      if dst != i:
+        vec[dst] = vec[i]
+      inc dst
+  vec.len = dst
 
 proc releaseActiveRead(st: ptr SegmentStoreState) {.inline, gcsafe.} =
   withLock st.lock:
@@ -310,10 +348,22 @@ proc bumpDatEpochLocked(st: ptr SegmentStoreState, segId: uint64) {.inline, gcsa
   if datIdx >= 0:
     st.datSizes[datIdx].datEpoch = st.nextDatEpoch
 
+proc bumpSegChangeEpochLocked(st: ptr SegmentStoreState) {.inline, gcsafe.} =
+  discard st.segChangeEpoch.fetchAdd(1'u64, moRelease)
+
 proc setDatSizeLocked(
     st: ptr SegmentStoreState, segId, newSize: uint64, incarnation = 0'u64, synced = false
 ) {.inline, gcsafe.} =
+  let prevIdx = findBySegId(st.datSizes, segId)
+  let shrinkOrChange =
+    prevIdx >= 0 and (
+      newSize == 0'u64 or
+      newSize < st.datSizes[prevIdx].size or
+      (incarnation != 0'u64 and st.datSizes[prevIdx].incarnation != incarnation)
+    )
   setSizeEntryLocked(st.datSizes, st.trackedBytes, segId, newSize, incarnation, synced)
+  if shrinkOrChange:
+    bumpSegChangeEpochLocked(st)
 
 proc setIdxSizeLocked(st: ptr SegmentStoreState, segId, newSize: uint64) {.inline, gcsafe.} =
   setSizeEntryLocked(st.idxSizes, st.trackedBytes, segId, newSize, 0'u64)
@@ -323,7 +373,9 @@ proc setDatTailTruncLocked(
 ) {.inline, gcsafe.} =
   let datIdx = findBySegId(st.datSizes, segId)
   if datIdx >= 0:
-    st.datSizes[datIdx].tailTruncCount = tailTruncCount
+    if st.datSizes[datIdx].tailTruncCount != tailTruncCount:
+      st.datSizes[datIdx].tailTruncCount = tailTruncCount
+      bumpSegChangeEpochLocked(st)
 
 proc setDatIdentityLocked(
     st: ptr SegmentStoreState, segId, newSize: uint64, segIdent: SegIdentity, synced = false
@@ -404,8 +456,15 @@ func trackedDataErr(e: CowError, path: string): CowError =
 func segSizeChangedErr(path: string): CowError {.inline.} =
   cowErr(cowCorrupt, "segment size changed in " & path)
 
+func isRepairPrevIdent(segIdent, prevIdent: SegIdentity): bool {.inline.} =
+  prevIdent.incarnation != 0'u64 and segIdent == prevIdent
+
+proc repairPrevIdentLocked(st: ptr SegmentStoreState, segId: uint64): SegIdentity {.inline, gcsafe.} =
+  if st.inFlightAppendSegId == segId: st.repairPrevIdent else: SegIdentity()
+
 proc verifyDataFile(
-    f: OsFile, path: string, entry: SegSizeEntry, allowExtraTail = false
+    f: OsFile, path: string, entry: SegSizeEntry, allowExtraTail = false,
+    prevIdent = SegIdentity(),
 ): Result[int64, CowError] =
   ## Return the physical size so recovery can detect changes during callbacks.
   let size = osFileSize(f, path)
@@ -417,7 +476,7 @@ proc verifyDataFile(
   var hdrBytes: array[SegHeaderSize, byte]
   ?osPreadExact(f, addr hdrBytes[0], SegHeaderSize, 0'i64)
   let segIdent = ?parseDataHeader(hdrBytes, path)
-  if segIdent != entryIdentity(entry):
+  if segIdent != entryIdentity(entry) and not isRepairPrevIdent(segIdent, prevIdent):
     return err(cowErr(cowCorrupt, "segment incarnation changed in " & path))
   ok(size.value)
 
@@ -451,7 +510,8 @@ proc checkSegmentDiskUnderWriteLock(
       return err(verified.error)
     when defined(windows):
       if active:
-        discard st.writeFile.seekAppendEnd()
+        if st.writeFile.seekAppendEnd().isErr:
+          closeWriteUnderWriteLock(st)
   if sync:
     let sr = osSync(f)
     if sr.isErr:
@@ -520,7 +580,9 @@ proc scanSegmentDirFiles(dir: string): Result[SegDirListing, CowError] {.gcsafe.
   ## Classifies `seg_*.dat`, `seg_*.idx`, `seg_*.drop`, and `meta_*.meta` files in `dir`.
   var listing: SegDirListing
   try:
-    for kind, path in walkDir(dir):
+    # `checkDir = true` ensures failed `opendir` (`EMFILE`, `EACCES`) raises an
+    # error instead of silently returning an empty store listing.
+    for kind, path in walkDir(dir, checkDir = true):
       if kind != pcFile:
         continue
       let name = extractFilename(path)
@@ -572,12 +634,14 @@ proc refreshSizesFromDiskLocked(
     st: ptr SegmentStoreState,
     outAllIdxIds: ptr seq[uint64] = nil,
     outTornHdrIds: ptr seq[uint64] = nil,
+    outDamagedIds: ptr seq[uint64] = nil,
 ): Result[void, CowError] {.gcsafe.} =
   ## Rebuilds the in-memory sizes, identities and metadata sizes from disk (or
   ## from the RAM buffers). A read-only store leaves out every segment with a
   ## `.drop` marker, because it cannot finish the drop. `outTornHdrIds` gets
   ## each disk segment with one bad header slot.
   inc st.nextDatEpoch
+  bumpSegChangeEpochLocked(st)
   let refreshDatEpoch = st.nextDatEpoch
   st.datSizes.clear()
   st.idxSizes.clear()
@@ -595,6 +659,12 @@ proc refreshSizesFromDiskLocked(
     filterDroppedSegFiles(listing.datFiles, listing.dropIds)
     filterDroppedSegFiles(listing.idxFiles, listing.dropIds)
 
+  # Sort ascending by segId / normName so insertions append at the end of
+  # sorted CVecs in O(1) each (O(S log S) total instead of O(S^2) memmoves).
+  listing.datFiles.sort(proc(a, b: tuple[segId: uint64, path: string]): int = cmp(a.segId, b.segId))
+  listing.idxFiles.sort(proc(a, b: tuple[segId: uint64, path: string]): int = cmp(a.segId, b.segId))
+  listing.metaFiles.sort(proc(a, b: tuple[name, normName, path: string]): int = cmp(a.normName, b.normName))
+
   for item in listing.datFiles:
     var sz: uint64
     var segIdent: SegIdentity
@@ -605,9 +675,10 @@ proc refreshSizesFromDiskLocked(
       outTornHdrIds[].add(item.segId)
     if sz > 0'u64:
       setDatIdentityLocked(st, item.segId, sz, segIdent)
+  # `dirSynced` stays `false`: a killed process can leave a `.dat` name that no
+  # directory sync made durable, so the first seal after an open must sync it.
   for i in 0 ..< st.datSizes.len:
     st.datSizes[i].datEpoch = refreshDatEpoch
-    st.datSizes[i].dirSynced = true
 
   for item in listing.idxFiles:
     if not outAllIdxIds.isNil:
@@ -626,7 +697,10 @@ proc refreshSizesFromDiskLocked(
     let segId = st.idxSizes[i].segId
     let datIdx = findBySegId(st.datSizes, segId)
     if datIdx < 0 or st.datSizes[datIdx].incarnation == 0'u64:
-      return err(cowErr(cowCorrupt, "missing or invalid data header for sealed segment " & $segId))
+      if not outDamagedIds.isNil:
+        outDamagedIds[].add(segId)
+      else:
+        return err(cowErr(cowCorrupt, "missing or invalid data header for sealed segment " & $segId))
   ok()
 
 # --- FD management & lifecycle -----------------------------------------------
@@ -639,15 +713,44 @@ proc closeWriteUnderWriteLock(st: ptr SegmentStoreState) {.gcsafe.} =
     st.writeIdent = SegIdentity()
     st.writeDirSynced = true
 
-proc dropReadFdBoxRefLocked(box: ptr ReadFdBox) {.inline, gcsafe.} =
-  dec box.refs
-  if box.refs <= 0:
+proc destroyReadFdBoxUnlocked(box: ptr ReadFdBox) {.inline, gcsafe.} =
+  ## Closes and frees a detached `ReadFdBox` strictly outside `st.lock`.
+  if not box.isNil:
     closeOsFile(box.file)
     cFree(box)
+
+proc detachReadFdBoxRefLocked(box: ptr ReadFdBox): ptr ReadFdBox {.inline, gcsafe.} =
+  ## Decrements `box.refs` under `st.lock`. If the last reference dropped,
+  ## returns `box` so the caller can close its OS FD outside `st.lock`.
+  if box.isNil:
+    return nil
+  dec box.refs
+  if box.refs <= 0:
+    return box
+  nil
+
+proc dropReadFdBoxRefLocked(box: ptr ReadFdBox) {.inline, gcsafe.} =
+  let dead = detachReadFdBoxRefLocked(box)
+  if not dead.isNil:
+    destroyReadFdBoxUnlocked(dead)
+
+proc closeIdxReadForSegLocked(st: ptr SegmentStoreState, segId: uint64) {.gcsafe.} =
+  ## Detaches any cached `.idx` read descriptors for `segId` (e.g., on re-seal).
+  inc st.readFdEpoch
+  var i = 0
+  while i < st.readFds.len:
+    if st.readFds[i].segId == segId and st.readFds[i].isIdx:
+      let box = st.readFds[i]
+      st.readFds.delAt(i)
+      box.detached = true
+      dropReadFdBoxRefLocked(box)
+    else:
+      inc i
 
 proc closeReadForSegLocked(st: ptr SegmentStoreState, segId: uint64): bool {.discardable, gcsafe.} =
   ## Detaches any cached read descriptors for `segId`. Returns `true` if any
   ## detached descriptor still has in-flight unlocked readers.
+  inc st.readFdEpoch
   var i = 0
   while i < st.readFds.len:
     if st.readFds[i].segId == segId:
@@ -675,6 +778,7 @@ proc destroySegState(st: ptr SegmentStoreState) {.gcsafe.} =
   var hooksToDestroy: SegmentHooks
   withLock st.lock:
     st.closed = true
+    bumpSegChangeEpochLocked(st)
     st.closeState = csClosed
     st.hooksClosingDone = true
     hooksToDestroy = st.hooks
@@ -708,7 +812,7 @@ proc retainSegRef(st: ptr SegmentStoreState) {.inline, gcsafe.} =
   retainHandleRef(st)
 
 proc dropSegRef(st: ptr SegmentStoreState) {.gcsafe.} =
-  dropHandleRef(st, closeSegRawFromDestroy, destroySegState)
+  dropHandleRef(st, unregisterSegStore, closeSegRawFromDestroy, destroySegState)
 
 proc `=destroy`*(s: SegmentStore) =
   dropSegRef(s.raw)
@@ -845,6 +949,6 @@ func segRecoveryErr(segId: uint64, action: static[string]): CowError =
   cowErr(
     cowIo,
     "segment " & $segId & " needs recovery before " & action &
-      "; run iterRecords(), dropSegment(), or reopen the store",
+      "; run recoverSegment(), dropSegment(), or reopen the store",
   )
 

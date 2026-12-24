@@ -10,7 +10,8 @@
 
 import std/[algorithm, tables]
 import cow
-import cow/[btree, keyenc]
+import cow/keyenc
+import cow/private/btree
 import ../../tests/tuple_oracle
 
 proc NimMain() {.importc.}
@@ -131,6 +132,14 @@ proc runBTreeDiff(raw: openArray[byte]) =
       for k in oracle.keys: exp.add(k)
       exp.sort()
       doAssert got == exp
+      doAssert t.verifySubtreeCounts()
+      if exp.len >= 2:
+        let lo = exp[exp.len div 4]
+        let hi = exp[(exp.len * 3) div 4]
+        var wantRange = 0
+        for k in exp:
+          if k >= lo and k < hi: inc wantRange
+        doAssert t.countRange(hasStart = true, startKey = lo, hasStop = true, stopKey = hi) == wantRange
     of 4'u8:
       if i >= raw.len: break
       let klen = int(raw[i] and 7'u8)
@@ -158,6 +167,7 @@ proc runBTreeDiff(raw: openArray[byte]) =
       doAssert got == exp
 
   for snap in snaps:
+    doAssert snap[0].verifySubtreeCounts()
     var got: seq[string]
     var c = snap[0].initCursor()
     if c.seekFirst():

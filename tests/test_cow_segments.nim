@@ -1,10 +1,10 @@
 import std/[json, os, strutils, tables, unittest]
 when compileOption("threads"):
-  import std/atomics
+  import std/[atomics, typedthreads]
 when defined(posix):
   import std/posix
 import ../cow/sugar
-import ../cow/[hooks, testing, zonemap]
+import ../cow/[crc32, hooks, testing, zonemap]
 from ../cow/segments import SegHeaderSize, SegHeaderSlotSize, SegRecordHeaderSize,
   SegIdxHeaderSize, SegTaggedHeaderSize
 
@@ -28,7 +28,7 @@ proc runSegmentSuite(dir: string) =
   for seg in 1'u64 .. 12'u64:
     for i in 0 ..< 15:
       let payload = "seg=" & $seg & ",idx=" & $i & ",body=0123456789abcdef"
-      let loc = s.append(seg, cowBytes(payload), sync = false).get()
+      let loc = s.append(seg, cowBytes(payload)).get()
       locs.add((seg, loc, payload))
     let idxPayload = cowBytes("index-for-seg-" & $seg)
     s.sealIndex(seg, idxPayload, sync = true).get()
@@ -54,7 +54,8 @@ proc runSegmentSuite(dir: string) =
   check s.totalBytes() < bytesBefore
   check s.read(locs[0][1]).isErr
 
-  # Crash with torn tail on a new unsealed hot segment -> iterRecords recovers & truncates!
+  # Crash with torn tail on a new unsealed hot segment:
+  # iterRecords stays read-only (does not truncate or clear poison); recoverSegment repairs!
   let hotSeg = 13'u64
   var hotExpected: seq[string]
   for i in 0 ..< 5:
@@ -63,8 +64,19 @@ proc runSegmentSuite(dir: string) =
     hotExpected.add(p)
   s.crash(corruptSegId = hotSeg, corruptTail = true).get()
 
+  var roRecovered: seq[string]
+  let roScan = s.iterRecords(
+    hotSeg,
+    proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+      roRecovered.add(cowString(data))
+      true,
+  ).get()
+  check roScan.truncatedTail and roScan.count == 5 and roRecovered == hotExpected
+  # iterRecords did NOT clear poison or repair the torn tail.
+  check s.append(hotSeg, cowBytes("still-poisoned")).isErr
+
   var recovered: seq[string]
-  let scanRes = s.iterRecords(
+  let scanRes = s.recoverSegment(
     hotSeg,
     proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
       recovered.add(cowString(data))
@@ -158,7 +170,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
           let read = s.read(loc)
           check read.isErr and read.error.kind == cowCorrupt
 
-  test "sync and rotation report changed files and retry outstanding data":
+  test "sync and closeChecked report changed files and retry outstanding data":
     let dir = getTempDir() / ("nim_cow_sync_changed_" & $getCurrentProcessId())
     defer:
       if dirExists(dir): removeDir(dir)
@@ -172,7 +184,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
         let s = openSegmentStore(
           dir,
           SegmentStoreConfig(
-            hooks: chainSegmentHooks(SegmentHooks(ctx: addr syncs, onSync: onSync), syncOnRotate()),
+            hooks: SegmentHooks(ctx: addr syncs, onSync: onSync),
             verifyExternalChanges: true,
           ),
         ).get()
@@ -182,7 +194,9 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
         s.dropSegment(0).get()
         s.syncSegment(0).get()
         check syncs == 0
-        discard s.append(2, "other", sync = true).get()
+        discard s.append(2, "other").get()
+        s.syncSegment(2).get()
+        syncs = 0
         discard s.append(1, "first").get()
         if rotated:
           discard s.iterRecords(1, scanAll).get() # closes the active writer
@@ -196,8 +210,6 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
         of "replaced": writeFile(path, readFile(dir / "seg_0000000000000002.dat"))
         else: moveFile(path, dir / "saved")
         check s.syncSegment(1).isErr
-        check syncs == 0
-        check s.append(3, "rotate", sync = true).isErr
         check syncs == 0
         if change == "missing":
           check not fileExists(path)
@@ -239,7 +251,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
       of "replaced": data = readFile(dir / "seg_0000000000000002.dat")
       else: moveFile(path, dir / "old")
       if change != "missing": writeFile(path, data)
-      check s.append(1, "after", sync = true).isErr
+      check s.append(1, "after").isErr
       check s.totalBytes() == before
       check appends == 2
       if change == "missing": check not fileExists(path)
@@ -309,7 +321,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
     check readFile(path) == data
     data[^1] = char(uint8(data[^1]) xor 1'u8)
     writeFile(path, data)
-    let scan = s.iterRecords(1, scanAll, allowTruncateCorruptMid = true)
+    let scan = s.recoverSegment(1, scanAll, allowTruncateCorruptMid = true)
     check scan.isErr and scan.error.kind == cowCorrupt
     check readFile(path) == data
 
@@ -335,7 +347,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
         replacement.setLen(0)
       if change != "missing": writeFile(swap, replacement)
       var swapped = false
-      let scan = s.iterRecords(1,
+      let scan = s.recoverSegment(1,
         proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
           swapped = renameFileAtomic(path, saved).isOk and
             (change == "missing" or renameFileAtomic(swap, path).isOk)
@@ -349,7 +361,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
         check readFile(path) == replacement
         removeFile(path)
       moveFile(saved, path)
-      check s.iterRecords(1, scanAll).get().truncatedTail
+      check s.recoverSegment(1).get().truncatedTail
     for change in ["different", "same header", "empty", "missing"]:
       runSwap(dir, change)
 
@@ -362,7 +374,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
     for location in ["", dir]:
       var syncs = 0
       let cfg = SegmentStoreConfig(
-        hooks: chainSegmentHooks(SegmentHooks(ctx: addr syncs, onSync: onSync), syncOnRotate())
+        hooks: SegmentHooks(ctx: addr syncs, onSync: onSync)
       )
       let s = (if location.len > 0: openSegmentStore(location, cfg) else: openMemorySegmentStore(cfg)).get()
       defer: s.close()
@@ -370,7 +382,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
       s.crash(corruptTail = true).get()
       check s.syncSegment(1).isErr
       check syncs == 0
-      check s.iterRecords(1, scanAll).get().truncatedTail
+      check s.recoverSegment(1).get().truncatedTail
       s.closeChecked().get()
       check syncs == 1
 
@@ -552,7 +564,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
       var loc1: SegmentLoc
       block:
         let s = openSegmentStore(dir).get()
-        loc1 = s.append(1'u64, "survives-close-crash-race", sync = true).get()
+        loc1 = s.append(1'u64, "survives-close-crash-race").get()
 
         var entered, release, iterOk, gotClosed: Atomic[bool]
         entered.store(false, moRelease)
@@ -600,7 +612,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
       wipeSegmentStoreDir(dir).get()
       let s = openSegmentStore(dir).get()
       defer: s.close()
-      let loc = s.append(1'u64, "hello-world-payload", sync = true).get()
+      let loc = s.append(1'u64, "hello-world-payload").get()
       check s.readString(loc).get() == "hello-world-payload"
       # Flip payload byte in place: default read() still verifies record CRC32!
       let p = dir / "seg_0000000000000001.dat"
@@ -622,7 +634,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
       let s2 = openSegmentStore(dir).get()
       defer: s2.close()
       check s2.listSegments().len == 0
-      let l2 = s2.append(2'u64, "survives-torn", sync = true).get()
+      let l2 = s2.append(2'u64, "survives-torn").get()
       s2.crash(corruptSegId = 2'u64, corruptTail = true).get()
       # Reopening recovers the torn tail automatically.
       s2.close()
@@ -698,8 +710,8 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
     block:
       wipeSegmentStoreDir(dir).get()
       let s = openSegmentStore(dir).get()
-      a = s.append(1'u64, "alpha", sync = true).get()
-      b = s.append(1'u64, "bravo", sync = true).get()
+      a = s.append(1'u64, "alpha").get()
+      b = s.append(1'u64, "bravo").get()
       check a.tailTruncCount == 0'u32 and b.incarnation == a.incarnation
       let raw = readFile(datP)
       check m2Le32(raw, 20) == 0'u32 and m2Le64(raw, 12) == a.incarnation
@@ -713,7 +725,7 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
       check m2Le32(readFile(datP), SegHeaderSlotSize + 20) == 1'u32
       check m2Le64(readFile(datP), SegHeaderSlotSize + 12) == a.incarnation
       check s.readString(a).get() == "alpha" and s.readString(b).get() == "bravo"
-      c = s.append(1'u64, "charlie", sync = true).get()
+      c = s.append(1'u64, "charlie").get()
       check c.incarnation == a.incarnation and c.tailTruncCount == 1'u32
       s.crash(corruptSegId = 1'u64, corruptTail = true).get()
       s.close()
@@ -726,13 +738,13 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
       check s.readString(a).get() == "alpha"
       check s.readString(b).get() == "bravo"
       check s.readString(c).get() == "charlie"
-      let d = s.append(1'u64, "delta", sync = true).get()
+      let d = s.append(1'u64, "delta").get()
       check d.tailTruncCount == 2'u32
       let recs = m2Recs(s, 1'u64)
       check recs.len == 4 and recs[3][1] == "delta"
       check recs[0][0].payloadCrc == a.payloadCrc and recs[2][0].payloadCrc == c.payloadCrc
 
-  test "an in-process iterRecords repair keeps surviving locators across 2 crashes (disk and RAM)":
+  test "an in-process recoverSegment repair keeps surviving locators across 2 crashes (disk and RAM)":
     let dir = m2SegDir("ttc_iter")
     if dirExists(dir): removeDir(dir)
     defer:
@@ -746,13 +758,14 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
       for round in 0 ..< 2:
         for i in 0 ..< 3:
           let p = "round" & $round & "-rec" & $i
-          kept.add((s.append(9'u64, p, sync = true).get(), p))
+          kept.add((s.append(9'u64, p).get(), p))
+        s.syncSegment(9'u64).get()
         s.crash(corruptSegId = 9'u64, corruptTail = true).get()
-        let ir = s.iterRecords(9'u64, scanAll).get()
+        let ir = s.recoverSegment(9'u64).get()
         check ir.truncatedTail and ir.count == kept.len
         for item in kept:
           check s.readString(item[0]).get() == item[1]
-      let last = s.append(9'u64, "after", sync = true).get()
+      let last = s.append(9'u64, "after").get()
       check last.incarnation == kept[0][0].incarnation
       check last.tailTruncCount == 2'u32
 
@@ -765,11 +778,11 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
     block:
       wipeSegmentStoreDir(dir).get()
       let s = openSegmentStore(dir).get()
-      keepA = s.append(2'u64, "keep", sync = true).get()
-      lostA = s.append(2'u64, "LOST-AAAA", sync = true).get()
-      keepB = s.append(6'u64, "keep", sync = true).get()
-      lostB1 = s.append(6'u64, "LOST-B1", sync = true).get()
-      lostB2 = s.append(6'u64, "LOST-B2", sync = true).get()
+      keepA = s.append(2'u64, "keep").get()
+      lostA = s.append(2'u64, "LOST-AAAA").get()
+      keepB = s.append(6'u64, "keep").get()
+      lostB1 = s.append(6'u64, "LOST-B1").get()
+      lostB2 = s.append(6'u64, "LOST-B2").get()
       s.close()
     # Damage the tail records. A reopen finds no intact record after the first
     # bad one, so it cuts them as a torn tail.
@@ -785,7 +798,7 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
     check s.readString(lostA).error.kind == cowStaleHandle
     check s.readString(lostB2).error.kind == cowStaleHandle
     # A same-length replacement at the same offset.
-    let repl = s.append(2'u64, "LOST-BBBB", sync = true).get()
+    let repl = s.append(2'u64, "LOST-BBBB").get()
     check repl.offset == lostA.offset and repl.len == lostA.len
     check repl.incarnation == lostA.incarnation
     check s.readString(lostA).error.kind == cowStaleHandle
@@ -797,7 +810,7 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
     )
     check s.readString(wild).get() == "LOST-BBBB"
     # A longer record starts at the offset of `lostB1` and covers `lostB2`.
-    let big = s.append(6'u64, repeat('Z', 64), sync = true).get()
+    let big = s.append(6'u64, repeat('Z', 64)).get()
     check big.offset == lostB1.offset
     check uint64(lostB2.offset) < uint64(big.offset) + uint64(SegRecordHeaderSize) + uint64(big.len)
     check s.readString(lostB1).error.kind == cowStaleHandle
@@ -817,7 +830,7 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
       wipeSegmentStoreDir(dir).get()
       let s = openSegmentStore(dir).get()
       for i in 0 ..< 4:
-        last = s.append(3'u64, "rec-" & $i & "-AAAA", sync = true).get()
+        last = s.append(3'u64, "rec-" & $i & "-AAAA").get()
         zm.observeLoc(last)
         zm.observeField("topic", "alpha")
       check not zm.stale
@@ -830,7 +843,7 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
     let s = openSegmentStore(dir).get()
     defer: s.close()
     check s.segmentDataBytes(3'u64) == uint64(last.offset)
-    let repl = s.append(3'u64, "rec-3-BBBB", sync = true).get()
+    let repl = s.append(3'u64, "rec-3-BBBB").get()
     check repl.offset == last.offset
     check s.segmentDataBytes(3'u64) == sizeBefore
     let q = ZoneQuery(clauses: @[ZoneFieldClause(field: "topic", values: @["omega"])])
@@ -857,13 +870,13 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
     let s = openSegmentStore(dir).get()
     defer: s.close()
     var fresh = initZoneMap(1'u64, @[(field: "topic", expectedItems: 8, fpRate: 0.01)])
-    fresh.observeLoc(s.append(1'u64, "a", sync = true).get())
+    fresh.observeLoc(s.append(1'u64, "a").get())
     fresh.observeField("topic", "alpha")
     var gap = initZoneMap(2'u64)
-    discard s.append(2'u64, "not-observed", sync = true).get()
-    gap.observeLoc(s.append(2'u64, "observed", sync = true).get())
+    discard s.append(2'u64, "not-observed").get()
+    gap.observeLoc(s.append(2'u64, "observed").get())
     check gap.stale
-    discard s.append(3'u64, "x", sync = true).get()
+    discard s.append(3'u64, "x").get()
     s.saveZoneMaps(@[fresh, gap, initZoneMap(3'u64)], name = "zm").get()
 
     let js = cowCborToJson(s.readMeta("zm").get()).get()
@@ -898,11 +911,11 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
       wipeSegmentStoreDir(dir).get()
       let s = openSegmentStore(dir).get()
       for i in 0 ..< 3:
-        sealedLocs.add(s.append(1'u64, "sealed-" & $i, sync = true).get())
+        sealedLocs.add(s.append(1'u64, "sealed-" & $i).get())
       s.sealIndex(1'u64, "idx-1").get()
       for i in 0 ..< 4:
-        liveLocs.add(s.append(2'u64, "live-" & $i, sync = true).get())
-      droppedLoc = s.append(3'u64, "doomed", sync = true).get()
+        liveLocs.add(s.append(2'u64, "live-" & $i).get())
+      droppedLoc = s.append(3'u64, "doomed").get()
       s.writeMeta("m", "meta-body").get()
       s.crash(corruptSegId = 2'u64, corruptTail = true).get()
       s.close()
@@ -969,7 +982,7 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
     check not dirExists(dir)
     block:
       let rw = openSegmentStore(dir).get()
-      discard rw.append(1'u64, "x", sync = true).get()
+      discard rw.append(1'u64, "x").get()
       check wipeSegmentStoreDir(dir).error.kind == cowAlreadyLocked
       check openSegmentStoreReadOnly(dir).error.kind == cowAlreadyLocked
       rw.close()
@@ -990,7 +1003,7 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
       block:
         wipeSegmentStoreDir(dir).get()
         let s = openSegmentStore(dir).get()
-        loc = s.append(1'u64, "frozen", sync = true).get()
+        loc = s.append(1'u64, "frozen").get()
         s.writeMeta("m", "v").get()
         s.close()
       removeFile(dir / ".lock")
@@ -1019,9 +1032,10 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
       let s = (if d.len > 0: openSegmentStore(d) else: openMemorySegmentStore()).get()
       check not s.isClosed() and not s.isReadOnly()
       check s.dir == (if d.len > 0: normalizedPath(absolutePath(d)) else: "")
-      discard s.append(1'u64, "one", sync = false).get()
-      discard s.append(2'u64, "two", sync = false).get()
-      discard s.append(3'u64, "three", sync = true).get()
+      discard s.append(1'u64, "one").get()
+      discard s.append(2'u64, "two").get()
+      discard s.append(3'u64, "three").get()
+      s.syncSegment(3'u64).get()
       var st = s.stats()
       check st.totalSegments == 3 and st.sealedSegments == 0 and st.unsealedSegments == 3
       check st.unsyncedSegments == 2 and st.poisonedSegments == 0
@@ -1173,10 +1187,10 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
     defer: s.close()
     var locs: seq[SegmentLoc]
     for i in 0 ..< 3:
-      discard s.append(1'u64, "sealed-" & $i, sync = true).get()
+      discard s.append(1'u64, "sealed-" & $i).get()
     s.sealIndex(1'u64, "idx-body").get()
     for i in 0 ..< 5:
-      locs.add(s.append(2'u64, "live-record-" & $i, sync = true).get())
+      locs.add(s.append(2'u64, "live-record-" & $i).get())
     s.writeMeta("m", "meta-body").get()
     let before = m2Files(dir)
     let rep = s.verify().get()
@@ -1231,14 +1245,17 @@ suite "SegmentStore tail-repair locators, read-only mode, cursors, scrub, and da
       wipeSegmentStoreDir(dir).get()
       let s = openSegmentStore(dir).get()
       defer: s.close()
-      discard s.append(1'u64, "seed", sync = true).get()
+      discard s.append(1'u64, "seed").get()
+      s.syncSegment(1'u64).get()
       const Total = 5000
       var done: Atomic[bool]
       done.store(false, moRelaxed)
       proc appender(args: tuple[id: uint32, done: ptr Atomic[bool]]) {.thread.} =
         let st = segmentStoreById(args.id).get()
         for i in 0 ..< Total:
-          discard st.append(1'u64, "rec-" & $i, sync = (i mod 500) == 0).get()
+          discard st.append(1'u64, "rec-" & $i).get()
+          if (i mod 500) == 0:
+            st.syncSegment(1'u64).get()
         args.done[].store(true, moRelease)
       var th: Thread[tuple[id: uint32, done: ptr Atomic[bool]]]
       createThread(th, appender, (s.id, addr done))
@@ -1707,3 +1724,401 @@ suite "SegmentStore appendAuto, zero-copy reads and hot backup":
           let b = openSegmentStore(bdir).get()
           check b.verify().isOk
           b.close()
+
+  test "dropSegments batch drop, verifyIndexesOnOpen=false, cached preadIndexBody, >64 KiB SegmentCursor, and per-segment zonemap index":
+    let dir = getTempDir() / ("nim_cow_seg_wave2_" & $getCurrentProcessId())
+    removeDir(dir)
+    defer: removeDir(dir)
+
+    block:
+      let s = openSegmentStore(dir).get()
+      for segId in 1'u64 .. 8'u64:
+        var zm = initZoneMap(segId)
+        for i in 0 ..< 10:
+          let loc = s.append(segId, "seg-" & $segId & "-rec-" & $i).get()
+          zm.observeLoc(loc)
+          zm.observeInt(int64(segId * 100'u64 + uint64(i)))
+        if segId <= 4'u64:
+          s.sealZoneMapIndex(zm).get()
+        else:
+          s.sealIndex(segId, cowBytes("idx-v1-" & $segId)).get()
+
+      # Cached .idx FD read + invalidation on re-seal
+      check cowString(s.preadIndexBody(5'u64, 0'i64, 8).get()) == "idx-v1-5"
+      s.sealIndex(5'u64, cowBytes("idx-v2-5")).get()
+      check cowString(s.preadIndexBody(5'u64, 0'i64, 8).get()) == "idx-v2-5"
+
+      # Per-segment zonemap index round-trip
+      let zm1 = s.readZoneMapIndex(1'u64).get()
+      check zm1.segId == 1'u64 and zm1.recordCount == 10'u64 and zm1.minInt == 100'i64 and zm1.maxInt == 109'i64
+
+      # Multi-refill (>64 KiB) SegmentCursor scan
+      for i in 0 ..< 400:
+        discard s.append(99'u64, payloadOf(i, 300)).get()
+      let cur = s.openSegmentCursor(99'u64).get()
+      var seen = 0
+      while cur.valid():
+        check cur.dataString() == payloadOf(seen, 300)
+        inc seen
+        discard cur.next()
+      check cur.status().isOk and seen == 400
+      cur.close()
+
+      # Crash-atomic batch dropSegments (with duplicate and missing IDs)
+      s.dropSegments([2'u64, 4'u64, 2'u64, 999'u64, 6'u64]).get()
+      check s.listSegments() == @[1'u64, 3'u64, 5'u64, 7'u64, 8'u64, 99'u64]
+      check s.verify().isOk
+      s.close()
+
+    # Fast O(1) open with verifyIndexesOnOpen = false validates .idx headers without full body scan
+    block:
+      let sFast = openSegmentStore(dir, SegmentStoreConfig(verifyIndexesOnOpen: false)).get()
+      check sFast.listSegments() == @[1'u64, 3'u64, 5'u64, 7'u64, 8'u64, 99'u64]
+      let zm3 = sFast.readZoneMapIndex(3'u64).get()
+      check zm3.segId == 3'u64 and zm3.recordCount == 10'u64
+      sFast.close()
+
+  test "zeroed SegmentStoreConfig refused, loadZoneMapIndexes + rebuildZoneMap, and closeChecked in hook (P02-17, P02-16, A04-03)":
+    let dir = getTempDir() / ("nim_cow_seg_wave9c_" & $getCurrentProcessId())
+    removeDir(dir)
+    defer: removeDir(dir)
+
+    # P02-17: var cfg: SegmentStoreConfig leaves maxOpenReadFds == 0 -> cowInvalidArg.
+    var badCfg: SegmentStoreConfig
+    badCfg.createDir = true
+    let badRes = openSegmentStore(dir, badCfg)
+    check badRes.isErr and badRes.error.kind == cowInvalidArg
+
+    # P02-16 / P03-11: loadZoneMapIndexes + rebuildZoneMap.
+    block:
+      let s = openSegmentStore(dir, SegmentStoreConfig(sealOnRotate: false)).get()
+      defer: s.close()
+      var zm1 = initZoneMap(1'u64, @[("tag", 16, 0.01)])
+      for i in 0 ..< 5:
+        let loc = s.append(1'u64, "t" & $i).get()
+        zm1.observeLoc(loc)
+        zm1.observeInt(int64(i))
+        zm1.observeField("tag", "t" & $i)
+      s.sealZoneMapIndex(zm1).get()
+
+      # Segment 2 sealed with empty index -> loadZoneMapIndexes returns stale = true.
+      discard s.append(2'u64, "plain").get()
+      s.sealSegment(2'u64).get()
+
+      # Segment 3 unsealed active segment -> skipped by loadZoneMapIndexes, recovered by rebuildZoneMap.
+      for i in 10 ..< 15:
+        discard s.append(3'u64, "u" & $i).get()
+
+      let loaded = s.loadZoneMapIndexes().get()
+      check loaded.len == 2
+      check loaded[0].segId == 1'u64 and not loaded[0].stale and loaded[0].minInt == 0'i64 and loaded[0].maxInt == 4'i64
+      check loaded[1].segId == 2'u64 and loaded[1].stale
+
+      let rebuilt = s.rebuildZoneMap(
+        3'u64,
+        @[("tag", 16, 0.01)],
+        proc(loc: SegmentLoc, data: openArray[byte], zm: var SegmentZoneMap) {.gcsafe, raises: [].} =
+          zm.observeField("tag", data),
+      ).get()
+      check rebuilt.segId == 3'u64 and not rebuilt.stale and rebuilt.recordCount == 5'u64
+      var q = ZoneQuery()
+      q.addFieldEq("tag", "u12")
+      let cands = s.pruneSegments(@[loaded[0], loaded[1], rebuilt], q)
+      check 1'u64 notin cands and 2'u64 in cands and 3'u64 in cands
+
+      # Appending to segment 3 after rebuild marks rebuilt stale on pruneSegments.
+      discard s.append(3'u64, "u99").get()
+      var qMiss = ZoneQuery()
+      qMiss.addFieldEq("tag", "never")
+      check 3'u64 in s.pruneSegments(@[rebuilt], qMiss)
+
+    # Q02-08: one rotted `.idx` marks only its own segment stale in loadZoneMapIndexes.
+    block:
+      m2FlipByte(dir / "seg_0000000000000001.idx", SegIdxHeaderSize + 2)
+      let s = openSegmentStore(dir, SegmentStoreConfig(verifyIndexesOnOpen: false)).get()
+      defer: s.close()
+      check s.readZoneMapIndex(1'u64).error.kind == cowBitRot
+      let loaded = s.loadZoneMapIndexes().get()
+      check loaded[0].segId == 1'u64 and loaded[0].stale
+
+    # A04-03: calling closeChecked() from inside onDrop during multi-segment dropSegments must succeed without deadlock.
+    block:
+      let dHook = dir & "_hook"
+      removeDir(dHook)
+      defer: removeDir(dHook)
+      type DropCloseCtx = object
+        calls: int
+        closedOk: bool
+      var ctx = DropCloseCtx()
+      proc dropClosesStore(
+          p: pointer, s: SegmentStore, segId: uint64, totalBytes: uint64
+      ) {.nimcall, gcsafe, raises: [].} =
+        let c = cast[ptr DropCloseCtx](p)
+        inc c.calls
+        c.closedOk = s.closeChecked().isOk
+      let s = openSegmentStore(
+        dHook,
+        SegmentStoreConfig(hooks: SegmentHooks(ctx: addr ctx, onDrop: dropClosesStore)),
+      ).get()
+      discard s.append(1'u64, "abc").get()
+      discard s.append(2'u64, "def").get()
+      s.dropSegments([1'u64, 2'u64]).get()
+      check ctx.calls == 1 and ctx.closedOk
+      check s.stats().closed
+
+  test "B04-01, B04-02, B04-04: unsorted dropSegments, batch drop stops cursors, and probe error rolls back markers":
+    # B04-01: unsorted IDs untrack every segment cleanly (no phantoms, appendAuto works).
+    block:
+      let dir = getTempDir() / ("nim_cow_seg_batch_order_" & $getCurrentProcessId())
+      removeDir(dir)
+      defer: removeDir(dir)
+      block:
+        let s = openSegmentStore(dir).get()
+        defer: s.close()
+        for segId in 1'u64 .. 4'u64:
+          discard s.append(segId, "seg-" & $segId).get()
+        s.sealSegment(1'u64).get()
+        s.sealSegment(3'u64).get()
+        let kept = s.segmentBytes(2'u64)
+        s.dropSegments([4'u64, 1'u64, 3'u64]).get()
+        check s.listSegments() == @[2'u64]
+        check s.totalBytes() == kept
+        check s.stats().sealedSegments == 0
+        check s.verify().isOk
+        check s.append(1'u64, "again").isOk
+      removeDir(dir)
+      block:
+        let s = openSegmentStore(dir).get()
+        defer: s.close()
+        discard s.append(1'u64, "a").get()
+        discard s.append(2'u64, "b").get()
+        s.dropSegments([2'u64, 1'u64]).get()
+        check s.listSegments().len == 0 and s.totalBytes() == 0'u64
+        check s.appendAuto("next").isOk
+
+    # B04-02: batch dropSegments bumps segChangeEpoch so open cursors stop immediately.
+    block:
+      let dir = getTempDir() / ("nim_cow_seg_batch_cursor_" & $getCurrentProcessId())
+      removeDir(dir)
+      defer: removeDir(dir)
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+      for segId in 1'u64 .. 3'u64:
+        for i in 0 ..< 3:
+          discard s.append(segId, "r" & $i).get()
+      let cur = s.openSegmentCursor(1'u64).get()
+      let other = s.openSegmentCursor(3'u64).get()
+      check cur.valid() and cur.dataString() == "r0"
+      s.dropSegments([1'u64, 2'u64]).get()
+      check not cur.next()
+      check cur.status().isErr and cur.status().error.kind == cowStaleHandle
+      check other.next() and other.dataString() == "r1"
+      cur.close()
+      other.close()
+
+    # B04-04: probe error on a later segment rolls back markers written for earlier segments.
+    when defined(posix):
+      block:
+        let dir = getTempDir() / ("nim_cow_seg_batch_probe_" & $getCurrentProcessId())
+        removeDir(dir)
+        defer: removeDir(dir)
+        let idx2 = dir / "seg_0000000000000002.idx"
+        block:
+          let s = openSegmentStore(dir).get()
+          defer: s.close()
+          discard s.append(1'u64, "one").get()
+          discard s.append(2'u64, "two").get()
+          createSymlink(idx2, idx2)
+          let r = s.dropSegments([1'u64, 2'u64])
+          removeFile(idx2)
+          check r.isErr
+          check not fileExists(dir / "seg_0000000000000001.drop")
+          check s.append(1'u64, "still writable").isOk
+        let re = openSegmentStore(dir).get()
+        defer: re.close()
+        check re.listSegments() == @[1'u64, 2'u64]
+
+  when compileOption("threads"):
+    test "C04-03: reading during drop and immediate segment ID reuse never reports corruption":
+      type ReuseArg = object
+        store: SegmentStore
+        loc: SegmentLoc
+        stop: ptr Atomic[bool]
+        bad: ptr Atomic[int]
+
+      proc reuseReader(a: ReuseArg) {.thread.} =
+        while not a.stop[].load(moAcquire):
+          let r = a.store.read(a.loc)
+          if r.isErr and r.error.kind notin {cowNotFound, cowStaleHandle}:
+            discard a.bad[].fetchAdd(1, moRelaxed)
+
+      proc wildcardReader(a: ReuseArg) {.thread.} =
+        let any = initSegmentLoc(a.loc.segId, a.loc.offset, a.loc.len)
+        while not a.stop[].load(moAcquire):
+          let r = a.store.read(any)
+          if r.isErr and r.error.kind notin {cowNotFound, cowStaleHandle}:
+            discard a.bad[].fetchAdd(1, moRelaxed)
+
+      let dir = getTempDir() / ("nim_cow_id_reuse_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+      let loc = s.append(7'u64, "same-size").get()
+      var stop: Atomic[bool]
+      var bad: Atomic[int]
+      stop.store(false)
+      bad.store(0)
+      var readers: array[4, Thread[ReuseArg]]
+      for t in 0 ..< readers.len:
+        let arg = ReuseArg(store: s, loc: loc, stop: addr stop, bad: addr bad)
+        if t mod 2 == 0: createThread(readers[t], reuseReader, arg)
+        else: createThread(readers[t], wildcardReader, arg)
+      for _ in 1 .. 500:
+        s.dropSegment(7'u64).get()
+        discard s.append(7'u64, "same-size").get()
+      stop.store(true, moRelease)
+      for t in 0 ..< readers.len:
+        joinThread(readers[t])
+      check bad.load(moAcquire) == 0
+
+  test "SegmentStoreConfig.durability, closeChecked auto-sync, and read-only iterRecords vs recoverSegment":
+    let dir = getTempDir() / ("nim_cow_seg_dur_contract_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+
+    # Unsupported durability modes are rejected cleanly.
+    check openSegmentStore(dir, SegmentStoreConfig(durability: durManual)).error.kind == cowInvalidArg
+    check openSegmentStore(dir, SegmentStoreConfig(durability: durMemory)).error.kind == cowInvalidArg
+    check openMemorySegmentStore(SegmentStoreConfig(durability: durManual)).error.kind == cowInvalidArg
+    # W02-06: SegmentStore.append/appendAuto take durability from config, not a `sync` parameter.
+    block:
+      let s = openMemorySegmentStore().get()
+      defer: s.close()
+      check not compiles(s.append(1'u64, "x", sync = false))
+      check not compiles(s.appendAuto("x", sync = false))
+
+    # durSync marks every append synced immediately.
+    block:
+      let s = openSegmentStore(dir, SegmentStoreConfig(durability: durSync)).get()
+      defer: s.close()
+      discard s.append(1'u64, "sync-1").get()
+      discard s.appendAuto("sync-2").get()
+      check s.stats().unsyncedSegments == 0
+
+    # durBuffered leaves segments unsynced until syncSegment/syncAll/closeChecked.
+    block:
+      wipeSegmentStoreDir(dir).get()
+      var syncedIds: seq[uint64]
+      var unsyncedAtClose = -1
+      proc onSync(ctx: pointer, s: SegmentStore, segId: uint64) {.nimcall, gcsafe, raises: [].} =
+        cast[ptr seq[uint64]](ctx)[].add(segId)
+      proc onClose(ctx: pointer, s: SegmentStore): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+        cast[ptr int](ctx)[] = s.stats().unsyncedSegments
+        ok()
+      let hooks = chainSegmentHooks(
+        SegmentHooks(ctx: addr syncedIds, onSync: onSync),
+        SegmentHooks(ctx: addr unsyncedAtClose, onClose: onClose),
+      )
+      let s = openSegmentStore(dir, SegmentStoreConfig(durability: durBuffered, hooks: hooks)).get()
+      discard s.append(10'u64, "buf-a").get()
+      discard s.append(11'u64, "buf-b").get()
+      check s.stats().unsyncedSegments == 2
+      s.closeChecked().get()
+      check unsyncedAtClose == 0
+      check 10'u64 in syncedIds and 11'u64 in syncedIds
+
+    # iterRecords never modifies a torn file; recoverSegment truncates and clears poison.
+    block:
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+      discard s.append(20'u64, "rec-ok").get()
+      s.syncSegment(20'u64).get()
+      s.crash(corruptSegId = 20'u64, corruptTail = true).get()
+      let p = dir / "seg_0000000000000014.dat"
+      let beforeBytes = readFile(p)
+      let ro = s.iterRecords(20'u64, scanAll).get()
+      check ro.count == 1 and ro.truncatedTail
+      check readFile(p) == beforeBytes
+      check s.stats().poisonedSegments == 1
+      # Closing a poisoned store propagates the sync error!
+      let rec = s.recoverSegment(20'u64).get()
+      check rec.count == 1 and rec.truncatedTail
+      check readFile(p).len < beforeBytes.len
+      check s.stats().poisonedSegments == 0
+      check s.append(20'u64, "after-recover").isOk
+      s.closeChecked().get()
+
+  test "P02-01: recoverSegmentStore skips corrupt segments while openSegmentStore stays strict and refuses newer formats":
+    let dir = getTempDir() / ("nim_cow_seg_recover_store_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+
+    # Empty dir and readOnly are rejected with cowInvalidArg.
+    check recoverSegmentStore("").error.kind == cowInvalidArg
+    check recoverSegmentStore(dir, SegmentStoreConfig(readOnly: true)).error.kind == cowInvalidArg
+
+    var loc1, loc3: SegmentLoc
+    block:
+      let s = openSegmentStore(dir).get()
+      loc1 = s.append(1'u64, "healthy-1").get()
+      s.sealIndex(1'u64, cowBytes("idx-1")).get()
+      discard s.append(2'u64, "corrupt-idx").get()
+      s.sealIndex(2'u64, cowBytes("idx-2")).get()
+      loc3 = s.append(3'u64, "healthy-3").get()
+      s.sealIndex(3'u64, cowBytes("idx-3")).get()
+      discard s.append(4'u64, "missing-dat").get()
+      s.sealIndex(4'u64, cowBytes("idx-4")).get()
+      discard s.append(5'u64, "mid-1").get()
+      discard s.append(5'u64, "mid-2").get()
+      discard s.append(5'u64, "mid-3").get()
+      s.closeChecked().get()
+
+    # Corrupt segment 2 .idx body, delete segment 4 .dat, corrupt record 1 of unsealed segment 5 (middle).
+    block:
+      var idx2 = readFile(dir / "seg_0000000000000002.idx")
+      idx2[33] = char(ord(idx2[33]) xor 0xFF)
+      writeFile(dir / "seg_0000000000000002.idx", idx2)
+      removeFile(dir / "seg_0000000000000004.dat")
+      var dat5 = readFile(dir / "seg_0000000000000005.dat")
+      # Corrupt payload of record 1 (at SegHeaderSize + SegRecordHeaderSize = 56 + 24 = 80) while records 2 & 3 stay intact.
+      dat5[80] = char(ord(dat5[80]) xor 0xFF)
+      writeFile(dir / "seg_0000000000000005.dat", dat5)
+
+    # Strict default open refuses the directory.
+    check openSegmentStore(dir).error.kind == cowCorrupt
+
+    # Opt-in recoverSegmentStore drops 2, 4, and 5 cleanly while keeping 1 and 3 intact!
+    let rec = recoverSegmentStore(dir).get()
+    check rec.skippedSegments == @[2'u64, 4'u64, 5'u64]
+    check rec.store.listSegments() == @[1'u64, 3'u64]
+    check rec.store.readString(loc1).get() == "healthy-1"
+    check rec.store.readString(loc3).get() == "healthy-3"
+    check rec.store.verify().isOk
+    rec.store.closeChecked().get()
+
+    # Subsequent strict open succeeds cleanly!
+    block:
+      let s2 = openSegmentStore(dir).get()
+      defer: s2.close()
+      check s2.listSegments() == @[1'u64, 3'u64]
+      check s2.readString(loc1).get() == "healthy-1"
+      check s2.readString(loc3).get() == "healthy-3"
+
+    # Never drop a segment written by an unsupported newer format version!
+    block:
+      var futureDat = readFile(dir / "seg_0000000000000001.dat")
+      # Bump format version in BOTH header slots (offsets 4 and 32) and re-sign CRCs.
+      for slotBase in [0, 28]:
+        futureDat[slotBase + 4] = char(2)
+        let c = crc32c(futureDat.toOpenArrayByte(slotBase, slotBase + 23))
+        futureDat[slotBase + 24] = char(c and 0xFF'u32)
+        futureDat[slotBase + 25] = char((c shr 8) and 0xFF'u32)
+        futureDat[slotBase + 26] = char((c shr 16) and 0xFF'u32)
+        futureDat[slotBase + 27] = char((c shr 24) and 0xFF'u32)
+      writeFile(dir / "seg_0000000000000009.dat", futureDat)
+      check recoverSegmentStore(dir).error.kind == cowUnsupportedFormat
+      check fileExists(dir / "seg_0000000000000009.dat")

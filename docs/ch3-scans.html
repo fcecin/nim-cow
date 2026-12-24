@@ -59,10 +59,10 @@
 
       <p>
         Two core helpers operate on an entire prefix in one call: <code>vol.countPrefix("plot:")</code> counts
-        matching keys, and <code>vol.delPrefix("basket:")</code> removes every key sharing that prefix. Because
-        core procedures return <code>Result[T, CowError]</code> instead of raising, calling <code>.get()</code>
-        unwraps the integer count directly (Chapter 8 covers handling <code>Result</code> values without
-        <code>.get()</code>).
+        matching keys in O(log N) time using B-tree subtree counts (without walking every entry), and
+        <code>vol.delPrefix("basket:")</code> removes every key sharing that prefix. Because core procedures
+        return <code>Result[T, CowError]</code> instead of raising, calling <code>.get()</code> unwraps the
+        integer count directly (Chapter 8 covers handling <code>Result</code> values without <code>.get()</code>).
       </p>
 
       <pre><code>import cow/sugar
@@ -264,7 +264,7 @@ jobs left: 1</code></pre>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/diagrams.js?v=38504fce"></script>
     <script src="assets/book.js?v=ecbcc2bc"></script>
   </body>
 </html>

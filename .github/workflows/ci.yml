@@ -10,8 +10,23 @@ permissions:
   contents: read
 
 jobs:
+  prepare-nim-linux:
+    name: Prepare Nim (ubuntu-latest, Nim ${{ matrix.nim }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        nim: ["2.2.0", "2.2.6", "2.4.2"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-nim
+        with:
+          nim-version: ${{ matrix.nim }}
+
   test-matrix:
     name: Tests (${{ matrix.os }}, Nim ${{ matrix.nim }}, ${{ matrix.mm }}, ${{ matrix.mode }})
+    needs: prepare-nim-linux
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -56,7 +71,7 @@ jobs:
             mode: release
     steps:
       - uses: actions/checkout@v7
-      - uses: jiro4989/setup-nim-action@v2
+      - uses: ./.github/actions/setup-nim
         with:
           nim-version: ${{ matrix.nim }}
       - name: Install results dependency
@@ -93,6 +108,7 @@ jobs:
 
   sanitizers:
     name: Sanitizers (ASan+LSan & TSan, ${{ matrix.mm }})
+    needs: prepare-nim-linux
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -101,7 +117,7 @@ jobs:
         mm: [orc, arc]
     steps:
       - uses: actions/checkout@v7
-      - uses: jiro4989/setup-nim-action@v2
+      - uses: ./.github/actions/setup-nim
         with:
           nim-version: "2.2.6"
       - name: Install results dependency
@@ -151,11 +167,12 @@ jobs:
 
   docs-and-quickstart:
     name: Docs, README, Book, cowctl & Clean-Room Nimble Install
+    needs: prepare-nim-linux
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: jiro4989/setup-nim-action@v2
+      - uses: ./.github/actions/setup-nim
         with:
           nim-version: "2.2.6"
       - name: Install results dependency
@@ -165,15 +182,28 @@ jobs:
         shell: bash
         run: |
           mkdir -p build/docs
-          for m in cow.nim cow/types.nim cow/volume.nim cow/hooks.nim cow/sugar.nim cow/btree.nim cow/keyenc.nim cow/codec.nim cow/index.nim cow/segments.nim cow/zonemap.nim cow/crc32.nim cow/testing.nim; do
+          for m in cow.nim cow/types.nim cow/volume.nim cow/hooks.nim cow/sugar.nim cow/keyenc.nim cow/codec.nim cow/index.nim cow/segments.nim cow/zonemap.nim cow/crc32.nim cow/testing.nim; do
             echo "=== nim doc $m ==="
             nim doc --hints:off --warningAsError:BrokenLink --outdir:build/docs "$m"
           done
-      - name: Build cowctl and show its help
+      - name: Build cowctl and verify README covers every bench_cow row
         shell: bash
         run: |
           nim c -d:release --hints:off -o:build/cowctl tools/cowctl.nim
           ./build/cowctl help
+          nim c -d:release --threads:on --hints:off -o:build/bench_cow benchmarks/bench_cow.nim
+          python3 - <<'PY'
+          import subprocess
+          expected = [l.strip() for l in subprocess.run(
+            ["./build/bench_cow", "--list"], capture_output=True, text=True, check=True
+          ).stdout.splitlines() if l.strip()]
+          src = open("README.md").read()
+          missing = [name for name in expected if f"| {name} |" not in src]
+          assert not missing, f"README.md omits bench_cow rows: {missing}"
+          count_phrase = f"All {len(expected)} rows of `bench_cow`"
+          assert count_phrase in src, f"README.md missing exact row-count phrase: {count_phrase!r}"
+          print(f"Verified README.md includes all {len(expected)} bench_cow rows.")
+          PY
       - name: Compile and run every README program verbatim, then inspect the Quickstart volume with cowctl
         shell: bash
         run: |

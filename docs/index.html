@@ -51,9 +51,10 @@
       </p>
 
       <p>
-        <code>nim-cow</code> is a pure-Nim embedded storage library (one small dependency, <code>results</code>,
-        and no async runtime) that keeps your working data in off-GC RAM and writes changes safely to a directory
-        on disk.
+        <code>nim-cow</code> gives Nim programs durable shared memory that lives outside Nim's garbage-collected
+        heap, with one small dependency (<code>results</code>) and no async runtime. Your live working data stays
+        in RAM with instant Copy-on-Write snapshots across OS threads while changes write safely to a directory on
+        disk, paired with an optional append-only segment archive for cold history.
       </p>
 
       <p>
@@ -85,7 +86,7 @@
       </p>
 
       <p class="colophon">
-        Version 0.1.0 · 2026-12-20 · <a href="versions.html">Version history</a>
+        Version 0.2.0 · 2026-12-24 · <a href="versions.html">Version history</a>
       </p>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">

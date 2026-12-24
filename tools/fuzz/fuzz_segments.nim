@@ -46,7 +46,7 @@ proc buildHeaderSlot(inc: uint64, tailTruncCount: uint32): seq[byte] =
   putU32LE(result, 8, 0'u32)
   putU64LE(result, 12, inc)
   putU32LE(result, 20, tailTruncCount)
-  putU32LE(result, 24, crc32(result.toOpenArray(0, 23)))
+  putU32LE(result, 24, crc32c(result.toOpenArray(0, 23)))
 
 proc buildValidDatEx(
     raw: openArray[byte], tailTruncCount = 0'u32, tornSlot = -1, futureFlags = 0'u32
@@ -84,17 +84,17 @@ proc buildValidDatEx(
     # Bit 6 of the tag writes a record of an older tail repair.
     let truncGen = if (tag and 0x40'u8) != 0'u8 and tailTruncCount > 0'u32: tailTruncCount - 1'u32 else: tailTruncCount
     putU32LE(dat, recOff + 12, truncGen)
-    putU32LE(dat, recOff + 16, crc32(dat.toOpenArray(recOff, recOff + 15)))
+    putU32LE(dat, recOff + 16, crc32c(dat.toOpenArray(recOff, recOff + 15)))
     if take > 0:
       copyMem(addr dat[recOff + RecHdrSize], unsafeAddr raw[pos], take)
     # The payload CRC covers the 4-byte length and the payload.
     putU32LE(dat, recOff + 20,
-      crc32(dat[recOff + 8 .. recOff + 11] & dat[recOff + RecHdrSize ..< recOff + RecHdrSize + take]))
+      crc32c(dat[recOff + 8 .. recOff + 11] & dat[recOff + RecHdrSize ..< recOff + RecHdrSize + take]))
     pos += take
   let flagged = futureFlags != 0'u32 and lastRecOff >= 0
   if flagged:
     putU32LE(dat, lastRecOff + 4, futureFlags)
-    putU32LE(dat, lastRecOff + 16, crc32(dat.toOpenArray(lastRecOff, lastRecOff + 15)))
+    putU32LE(dat, lastRecOff + 16, crc32c(dat.toOpenArray(lastRecOff, lastRecOff + 15)))
   (dat, flagged)
 
 proc buildValidDat(raw: openArray[byte], tailTruncCount = 0'u32, tornSlot = -1): seq[byte] =
@@ -108,7 +108,7 @@ proc buildTagged(magic: array[4, byte], body: openArray[byte]): seq[byte] =
   putU32LE(result, 8, 0'u32)
   if body.len > 0:
     copyMem(addr result[MetaHdrSize], unsafeAddr body[0], body.len)
-  let c = crc32(result.toOpenArray(0, result.len - 5))
+  let c = crc32c(result.toOpenArray(0, result.len - 5))
   putU32LE(result, result.len - 4, c)
 
 proc buildIdx(body: openArray[byte], datSize: int, tailTruncCount = 0'u32): seq[byte] =
@@ -123,7 +123,7 @@ proc buildIdx(body: openArray[byte], datSize: int, tailTruncCount = 0'u32): seq[
   putU32LE(result, 28, tailTruncCount)
   if body.len > 0:
     copyMem(addr result[IdxHdrSize], unsafeAddr body[0], body.len)
-  let c = crc32(result.toOpenArray(0, result.len - 5))
+  let c = crc32c(result.toOpenArray(0, result.len - 5))
   putU32LE(result, result.len - 4, c)
 
 proc cleanDir(d: string) =
@@ -222,26 +222,28 @@ proc runOne(raw: openArray[byte]) =
     defer: s.close()
     for segId in s.listSegments():
       var locs: seq[SegmentLoc]
-      let ir = s.iterRecords(
+      let ir = s.recoverSegment(
         segId,
-        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
-          if locs.len < 32:
-            locs.add(loc)
-          true,
         allowTruncateCorruptMid = (flags and 8'u8) != 0'u8,
       )
       if ir.isOk:
+        discard s.iterRecords(
+          segId,
+          proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+            if locs.len < 32:
+              locs.add(loc)
+            true,
+        )
         for loc in locs:
           discard s.read(loc, verifyCrc = true)
           discard s.read(loc, verifyCrc = false)
-        # A scan from a later offset never changes the file.
+        # iterRecords (including from a later offset) never changes the file.
         if locs.len > 1:
           let p = fuzzDir / ("seg_" & toHex(segId, 16).toLowerAscii() & ".dat")
           let before = readFile(p)
           discard s.iterRecords(
             segId,
             proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true,
-            allowTruncateCorruptMid = true,
             startOffset = locs[^1].offset,
           )
           if readFile(p) != before:

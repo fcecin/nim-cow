@@ -21,8 +21,29 @@ type
     idxFilePath: string
     markerFilePath: string
 
+  BatchDropEntry = object
+    segId: uint64
+    paths: DropPaths
+    hasFiles: bool
+    hadMarker: bool
+    wroteMarker: bool
+
+proc rollbackBatchMarkersUnderWriteLock(
+    st: ptr SegmentStoreState, dir: string, entries: openArray[BatchDropEntry]
+) {.gcsafe.} =
+  ## Unlinks `.drop` markers written by a failed batch and clears `pendingDrops`
+  ## strictly after `fsyncDir` makes the removal durable (matching `dropSegment`).
+  var removed: seq[uint64]
+  for e in entries:
+    if e.wroteMarker and unlinkFileSafe(e.paths.markerFilePath, syncDir = false).isOk:
+      removed.add(e.segId)
+  if removed.len > 0 and fsyncDir(dir).isOk:
+    withLock st.lock:
+      for id in removed:
+        clearSegPendingDropLocked(st, id)
+
 proc dropSegmentRamLocked(
-    st: ptr SegmentStoreState, segId: uint64
+    st: ptr SegmentStoreState, segId: uint64, reserveHook = true
 ): DropOutcome {.gcsafe.} =
   let existed =
     findBySegId(st.ramData, segId) >= 0 or
@@ -34,7 +55,7 @@ proc dropSegmentRamLocked(
   clearSegPoisonedLocked(st, segId)
   result.didDrop = existed
   result.totalAfter = st.trackedBytes
-  if result.didDrop and not st.hooks.onDrop.isNil:
+  if reserveHook and result.didDrop and not st.hooks.onDrop.isNil:
     result.reservedDropHook = reserveHookLocked(st, allowDuringClosing = true)
 
 proc finishDropMarkerBarrierUnderWriteLock(
@@ -267,3 +288,250 @@ proc dropSegment*(
     withReservedSegHook(s.raw):
       s.raw.hooks.onDrop(s.raw.hooks.ctx, s, segId, outcome.totalAfter)
   dropRes
+
+proc dropSegments*(
+    s: SegmentStore, segIds: openArray[uint64], syncDir = true
+): Result[void, CowError] =
+  ## Crash-atomic batched deletion of multiple segments using O(1) directory
+  ## sync barriers (at most 2 `fsyncDir` calls, or 3 with `syncDir = true`)
+  ## instead of 2-3 `fsyncDir` calls per segment.
+  ##
+  ## Writes all `seg_<id>.drop` markers -> 1 `fsyncDir` (commit point) ->
+  ## unlinks all `.idx`/`.idx.tmp`/`.dat` -> 1 `fsyncDir` -> unlinks all
+  ## `.drop` markers -> optional trailing `fsyncDir`. Fires `onDrop` hooks
+  ## outside `writeLock` for each segment that actually existed.
+  if s.raw.isNil:
+    return err(segNilErr())
+  if s.raw.readOnly:
+    return err(segReadOnlyErr())
+  if segIds.len == 0:
+    return ok()
+
+  var uniqueIds = newSeqOfCap[uint64](segIds.len)
+  var seen = initHashSet[uint64](segIds.len)
+  for id in segIds:
+    if not seen.containsOrIncl(id):
+      uniqueIds.add(id)
+  if uniqueIds.len == 1:
+    return s.dropSegment(uniqueIds[0], syncDir = syncDir)
+
+  var droppedEvents: seq[tuple[segId: uint64, totalAfter: uint64]]
+  var reservedDropHook = false
+  var batchRes: Result[void, CowError] = ok()
+
+  withLock s.raw.writeLock:
+    let st = s.raw
+    var dir = ""
+    var isRam = false
+    withLock st.lock:
+      if isClosedForCallerLocked(st):
+        return err(segClosedErr())
+      dir = st.dir.toString()
+      isRam = dir.len == 0
+
+    if isRam:
+      withLock st.lock:
+        for id in uniqueIds:
+          let outc = dropSegmentRamLocked(st, id, reserveHook = false)
+          if outc.didDrop:
+            droppedEvents.add((id, outc.totalAfter))
+    else:
+      # Step A: probe files and write all missing `.drop` markers before ONE `fsyncDir`.
+      var entries = newSeqOfCap[BatchDropEntry](uniqueIds.len)
+      var anyNewMarker = false
+      var anyWork = false
+      template probeOrRollback(path: string): bool =
+        let probed = fileExistsStrict(path)
+        if probed.isErr:
+          rollbackBatchMarkersUnderWriteLock(st, dir, entries)
+          return err(probed.error)
+        probed.value
+
+      for id in uniqueIds:
+        let p = DropPaths(
+          dir: dir,
+          datFilePath: datPath(dir, id),
+          idxFilePath: idxPath(dir, id),
+          markerFilePath: dropMarkerPath(dir, id),
+        )
+        let hasDat = probeOrRollback(p.datFilePath)
+        let hasIdx = probeOrRollback(p.idxFilePath)
+        let hadMarker = probeOrRollback(p.markerFilePath)
+        let hasFiles = hasDat or hasIdx
+        if not hasFiles and not hadMarker:
+          continue
+        anyWork = true
+        var wroteMarker = false
+        if hadMarker:
+          withLock st.lock:
+            markSegPendingDropLocked(st, id)
+        elif hasFiles:
+          var empty: array[0, byte]
+          let wr = writeAllBytes(p.markerFilePath, empty, sync = false)
+          if wr.isErr:
+            rollbackBatchMarkersUnderWriteLock(st, dir, entries)
+            return wr
+          withLock st.lock:
+            markSegPendingDropLocked(st, id)
+          wroteMarker = true
+          anyNewMarker = true
+        entries.add(BatchDropEntry(
+          segId: id, paths: p, hasFiles: hasFiles, hadMarker: hadMarker, wroteMarker: wroteMarker
+        ))
+
+      if anyNewMarker:
+        let markerSync = fsyncDir(dir)
+        if markerSync.isErr:
+          rollbackBatchMarkersUnderWriteLock(st, dir, entries)
+          return markerSync
+        markDirSyncedUnderWriteLock(st)
+
+      if anyWork:
+        # Step B: untrack sizes/FDs and unlink `.idx`/`.idx.tmp`/`.dat` for every entry.
+        var unlinkedEntries = newSeqOfCap[BatchDropEntry](entries.len)
+        when not defined(windows):
+          # On POSIX, untrack all K entries from `datSizes`/`idxSizes` in ONE
+          # O(S + K) lock hold (saving per-entry rollback snapshots) instead of
+          # K O(S) vector shifts.
+          var savedDats = newSeq[Opt[SegSizeEntry]](entries.len)
+          var savedIdxs = newSeq[Opt[SegSizeEntry]](entries.len)
+          var savedPoisoned = newSeq[bool](entries.len)
+          var batchDropIds = newSeqOfCap[uint64](entries.len)
+          for e in entries:
+            batchDropIds.add(e.segId)
+          # `removeSizeEntriesBatchLocked` requires strictly ascending IDs.
+          batchDropIds.sort()
+          var totalAfterBatch = 0'u64
+          withLock st.lock:
+            for idx, e in entries:
+              let dPos = findBySegId(st.datSizes, e.segId)
+              if dPos >= 0:
+                savedDats[idx] = Opt.some(st.datSizes[dPos])
+              let iPos = findBySegId(st.idxSizes, e.segId)
+              if iPos >= 0:
+                savedIdxs[idx] = Opt.some(st.idxSizes[iPos])
+              savedPoisoned[idx] = isSegPoisonedLocked(st, e.segId)
+              if st.writeFile.open and st.writeSegId == e.segId:
+                closeWriteUnderWriteLock(st)
+              discard closeReadForSegLocked(st, e.segId)
+              clearSegPoisonedLocked(st, e.segId)
+            removeSizeEntriesBatchLocked(st.idxSizes, st.trackedBytes, batchDropIds)
+            removeSizeEntriesBatchLocked(st.datSizes, st.trackedBytes, batchDropIds)
+            bumpSegChangeEpochLocked(st)
+            totalAfterBatch = st.trackedBytes
+
+          template restoreRemainingFrom(failIdx: int, restoreFailedIdx: bool) =
+            for rIdx in failIdx ..< entries.len:
+              let re = entries[rIdx]
+              restorePosixDatUnderWriteLock(st, re.segId, savedDats[rIdx], savedPoisoned[rIdx])
+              if (rIdx > failIdx or restoreFailedIdx) and savedIdxs[rIdx].isSome:
+                withLock st.lock:
+                  restoreSizeEntryLocked(st.idxSizes, st.trackedBytes, savedIdxs[rIdx].get())
+
+          for idx, e in entries:
+            let ui = unlinkFileSafe(e.paths.idxFilePath, syncDir = false)
+            if ui.isErr:
+              restoreRemainingFrom(idx, restoreFailedIdx = true)
+              batchRes = ui
+              break
+            let uit = unlinkFileSafe(idxTmpPath(dir, e.segId), syncDir = false)
+            if uit.isErr:
+              restoreRemainingFrom(idx, restoreFailedIdx = false)
+              batchRes = uit
+              break
+            let ud = unlinkFileSafe(e.paths.datFilePath, syncDir = false)
+            if ud.isErr:
+              restoreRemainingFrom(idx, restoreFailedIdx = false)
+              batchRes = ud
+              break
+            unlinkedEntries.add(e)
+            if e.hasFiles:
+              droppedEvents.add((e.segId, totalAfterBatch))
+        else:
+          for e in entries:
+            var didDrop = false
+            var totalAfter = 0'u64
+            let tombSuffix = SegTombInfix & $newRandomId64()
+            let idxTomb = e.paths.idxFilePath & tombSuffix
+            let datTomb = e.paths.datFilePath & tombSuffix
+            var movedIdx = false
+            var movedDat = false
+            var winErr = Opt.none(CowError)
+            block winBatchDrop:
+              beginWinReadDrainUnderWriteLock(st)
+              defer: endWinReadDrainLocked(st)
+              if st.writeFile.open and st.writeSegId == e.segId:
+                closeWriteUnderWriteLock(st)
+              discard closeReadForSegLocked(st, e.segId)
+              let idxMoved = winRenameToTombstone(e.paths.idxFilePath, idxTomb)
+              if idxMoved.isErr:
+                winErr = Opt.some(idxMoved.error)
+                break winBatchDrop
+              movedIdx = idxMoved.value
+              setIdxSizeLocked(st, e.segId, 0'u64)
+              let datMoved = winRenameToTombstone(e.paths.datFilePath, datTomb)
+              if datMoved.isErr:
+                winErr = Opt.some(datMoved.error)
+                break winBatchDrop
+              movedDat = datMoved.value
+              setDatSizeLocked(st, e.segId, 0'u64)
+              clearSegPoisonedLocked(st, e.segId)
+              didDrop = e.hasFiles
+              totalAfter = st.trackedBytes
+            if movedIdx: discard unlinkFileSafe(idxTomb, syncDir = false)
+            if movedDat: discard unlinkFileSafe(datTomb, syncDir = false)
+            if winErr.isSome:
+              batchRes = err(winErr.get())
+              break
+            let ut = unlinkFileSafe(idxTmpPath(dir, e.segId), syncDir = false)
+            if ut.isErr:
+              batchRes = ut
+              break
+            unlinkedEntries.add(e)
+            if didDrop:
+              droppedEvents.add((e.segId, totalAfter))
+
+        # Step C: ONE `fsyncDir` barrier for all unlinked entries, then unlink their `.drop` markers.
+        if unlinkedEntries.len > 0:
+          let barrierRes = fsyncDir(dir)
+          if barrierRes.isErr:
+            if batchRes.isOk:
+              batchRes = barrierRes
+          else:
+            markDirSyncedUnderWriteLock(st)
+            for e in unlinkedEntries:
+              let um = unlinkFileSafe(e.paths.markerFilePath, syncDir = false)
+              if um.isErr:
+                if batchRes.isOk:
+                  batchRes = um
+                break
+              withLock st.lock:
+                clearSegPendingDropLocked(st, e.segId)
+            if batchRes.isOk:
+              if syncDir:
+                let finalSync = fsyncDir(dir)
+                if finalSync.isOk:
+                  markDirSyncedUnderWriteLock(st)
+                else:
+                  st.hasUnsyncedDropUnlink = true
+                  batchRes = finalSync
+              else:
+                st.hasUnsyncedDropUnlink = true
+
+    # Reserve ONE hook slot covering all `onDrop` calls of this batch so an
+    # `onDrop` callback that calls `closeChecked()` never deadlocks waiting on
+    # subsequent unentered reservations on its own thread.
+    if droppedEvents.len > 0 and not st.hooks.onDrop.isNil:
+      withLock st.lock:
+        reservedDropHook = reserveHookLocked(st, allowDuringClosing = true)
+
+  if reservedDropHook:
+    withReservedSegHook(s.raw):
+      for ev in droppedEvents:
+        var closedByCallback = false
+        withLock s.raw.lock:
+          closedByCallback = s.raw.closeState == csClosed
+        if closedByCallback:
+          break
+        s.raw.hooks.onDrop(s.raw.hooks.ctx, s, ev.segId, ev.totalAfter)
+  batchRes

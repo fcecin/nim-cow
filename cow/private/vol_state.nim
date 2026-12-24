@@ -83,6 +83,8 @@ proc takeSnapshotLocked(
   retainNode(st.entries.rootNode)
   data.root = st.entries.rootNode
   data.count = st.entries.len
+  data.openedAtNs = getMonoTime().ticks
+  data.frameSeq = st.writtenFrameSeq
   data.releasedByUser = false
   data.activeCursors = 0
   data.memRefs.store(1, moRelaxed)
@@ -96,9 +98,87 @@ proc takeSnapshotLocked(
   inc st.liveSnapshotCount
   (snapId, slotIdx, data)
 
-proc reclaimSnapshotIfUnusedLocked(
-    st: ptr VolumeState, slotIdx: uint32, snapId: uint64
+proc collectDeadSlot(ctx: pointer, ent: LiveEntry) {.gcsafe, raises: [].} =
+  cast[ptr CVec[uint32]](ctx)[].add(ent.slot)
+
+const ArenaReleaseBatch = 64
+
+when defined(posix) and compileOption("threads"):
+  proc cowSchedYield(): cint {.importc: "sched_yield", header: "<sched.h>", gcsafe, raises: [].}
+
+proc yieldBetweenReleaseBatches() {.inline, gcsafe.} =
+  when defined(posix) and compileOption("threads"):
+    discard cowSchedYield()
+
+proc batchReleaseSlotsUnlocked(
+    st: ptr VolumeState, slots: var CVec[uint32], epoch: uint64
 ) {.gcsafe.} =
+  ## Releases `slots` in bounded 64-slot brief `st.lock` holds, deferring libc
+  ## `freeHeader` outside `st.lock` and yielding between batches so Linux NPTL
+  ## futex barging never starves concurrent readers during heavy teardown.
+  if slots.len == 0 or st.isNil:
+    return
+  var toFree: array[ArenaReleaseBatch, ptr BlockHeader]
+  var i = 0
+  while i < slots.len:
+    let stop = min(slots.len, i + ArenaReleaseBatch)
+    var nFree = 0
+    withLock st.lock:
+      if st.closed or st.stateEpoch != epoch:
+        return
+      for j in i ..< stop:
+        let hdr = st.arena.releaseSlotDeferred(slots[j])
+        if not hdr.isNil:
+          toFree[nFree] = hdr
+          inc nFree
+    for k in 0 ..< nFree:
+      freeHeader(toFree[k])
+    if stop < slots.len:
+      yieldBetweenReleaseBatches()
+    i = stop
+
+template collectDeadBlocks(
+    st: ptr VolumeState, dead: var CVec[ptr BlockHeader], body: untyped
+) =
+  ## Caller holds `st.lock`. Redirects large dead blocks (`>= DeferFreeBytes`)
+  ## freed by `releaseSlot`/`unpinReader` into `dead`; call `freeDeadBlocks(dead)`
+  ## after releasing `st.lock`.
+  st.arena.deadSink = addr dead
+  try:
+    body
+  finally:
+    st.arena.deadSink = nil
+
+proc freeDeadBlocks(dead: var CVec[ptr BlockHeader]) {.gcsafe.} =
+  for i in 0 ..< dead.len:
+    freeHeader(dead[i])
+  dead.freeVec()
+
+proc reclaimDetachedRootUnlocked(
+    st: ptr VolumeState, root: BTreeNode[string, LiveEntry], epoch: uint64
+) {.gcsafe.} =
+  ## Frees uniquely-owned CoW B-tree nodes and keys strictly OUTSIDE `st.lock`,
+  ## then releases dead arena slots in bounded batches per brief `st.lock` hold
+  ## so closing a snapshot after heavy churn never freezes concurrent readers.
+  if root.isNil:
+    return
+  var deadSlots: CVec[uint32]
+  defer:
+    deadSlots.freeVec()
+  releaseNodeCow(root, addr deadSlots, collectDeadSlot)
+  batchReleaseSlotsUnlocked(st, deadSlots, epoch)
+
+proc detachSnapshotIfUnusedLocked(
+    st: ptr VolumeState,
+    slotIdx: uint32,
+    snapId: uint64,
+    outRoot: var BTreeNode[string, LiveEntry],
+    outEpoch: var uint64,
+    outSd: var SnapData,
+) {.gcsafe.} =
+  ## Detaches a snapshot's B-tree root under `st.lock` when both user and
+  ## cursors are done, returning `(outRoot, outEpoch, outSd)` so node/key
+  ## deallocation runs strictly outside `st.lock`.
   let idx = int(slotIdx)
   if idx < 0 or idx >= st.snapshots.len or st.snapshots[idx].id != snapId:
     return
@@ -110,44 +190,40 @@ proc reclaimSnapshotIfUnusedLocked(
     st.snapshots[idx].data = nil
     st.freeSnapSlots.add(slotIdx)
     dec st.liveSnapshotCount
-    let root = sd.root
+    outRoot = sd.root
     sd.root = nil
-    releaseNodeCow(root, addr st.arena, arenaReleaseEntry)
-    releaseSnapMem(sd)
-
-proc releaseUserSnapshotLocked(st: ptr VolumeState, snap: SnapId) {.inline, gcsafe.} =
-  ## Marks `snap` released by its caller and reclaims its CoW B-tree root if unused.
-  let sd = findSnapLocked(st, snap.fSlot, snap.fSnap)
-  if not sd.isNil:
-    sd.releasedByUser = true
-    reclaimSnapshotIfUnusedLocked(st, snap.fSlot, snap.fSnap)
-
-proc unpinSnapshotLocked(
-    st: ptr VolumeState, slotIdx: uint32, snapId: uint64
-) {.inline, gcsafe.} =
-  if not st.closed:
-    let curSd = findSnapLocked(st, slotIdx, snapId)
-    if not curSd.isNil:
-      if curSd.activeCursors > 0:
-        dec curSd.activeCursors
-      reclaimSnapshotIfUnusedLocked(st, slotIdx, snapId)
+    outEpoch = st.stateEpoch
+    outSd = sd
 
 proc unpinSnapshot(
     st: ptr VolumeState, slotIdx: uint32, snapId: uint64, sd: SnapData
 ) {.gcsafe.} =
+  var deadRoot: BTreeNode[string, LiveEntry] = nil
+  var deadEpoch = 0'u64
+  var deadSd: SnapData = nil
   if not st.isNil:
     withLock st.lock:
-      unpinSnapshotLocked(st, slotIdx, snapId)
+      if not st.closed:
+        let curSd = findSnapLocked(st, slotIdx, snapId)
+        if not curSd.isNil:
+          if curSd.activeCursors > 0:
+            dec curSd.activeCursors
+          detachSnapshotIfUnusedLocked(st, slotIdx, snapId, deadRoot, deadEpoch, deadSd)
+  if not deadRoot.isNil:
+    reclaimDetachedRootUnlocked(st, deadRoot, deadEpoch)
+  if not deadSd.isNil:
+    releaseSnapMem(deadSd)
   releaseSnapMem(sd)
 
 type PinnedSnapshot = object
   ## An internal O(1) MVCC snapshot pinned for unlocked streaming (`compact`,
   ## `backupTo`, `exportSnapshot`, `verify`), together with its frame sequence,
-  ## lineage, and `stateEpoch` at pin time. Release with
+  ## lineage, `modRev`, and `stateEpoch` at pin time. Release with
   ## `unpinSnapshot(st, pin)` (or `unpinSnapshotLocked` +
   ## `releaseSnapMem(pin.sd)`).
   frameSeq: uint64
   lineageId: uint64
+  modRev: uint64
   startEpoch: uint64
   snapId: uint64
   snapSlot: uint32
@@ -163,6 +239,7 @@ proc pinSnapshotLocked(st: ptr VolumeState): PinnedSnapshot {.gcsafe.} =
   PinnedSnapshot(
     frameSeq: st.writtenFrameSeq,
     lineageId: st.lineageId,
+    modRev: st.nextModRev,
     startEpoch: st.stateEpoch,
     snapId: snapId,
     snapSlot: snapSlot,
@@ -213,6 +290,7 @@ proc pinReaderBatchLocked(
       failStatus = pbsInvalidated
       break
     inc sl.hdr.readerRefs
+    inc st.arena.activeReaderPins
     pinned[pinnedCount] = (item.slot, sl.hdr)
     inc pinnedCount
   if failStatus != pbsOk:
@@ -243,8 +321,80 @@ proc clearSnapshotsLocked(st: ptr VolumeState) {.gcsafe.} =
   st.freeSnapSlots.clear()
   st.liveSnapshotCount = 0
 
-proc getOrCreateNsLock*(v: Volume, namespace: string): Result[ptr Lock, CowError] {.gcsafe.} =
-  ## Internal: returns a libc-backed `ptr Lock` shared by all `Collection`
+proc acquireNsExclusive*(box: ptr NsLockBox) {.gcsafe.} =
+  ## Internal: acquires exclusive namespace ownership in strict FIFO ticket order
+  ## (waits for active shared writers and earlier exclusive callers).
+  acquire(box.lock)
+  inc box.exclusiveWaiters
+  let ticket = box.nextTicket
+  inc box.nextTicket
+  while box.exclusive or box.sharedCount > 0 or box.sharedGrants > 0 or
+      ticket != box.servingTicket:
+    wait(box.cond, box.lock)
+  dec box.exclusiveWaiters
+  box.exclusive = true
+  release(box.lock)
+
+proc releaseNsExclusive*(box: ptr NsLockBox) {.gcsafe.} =
+  ## Internal: releases exclusive namespace ownership, advances the FIFO ticket,
+  ## and grants waiting shared callers one turn before the next exclusive waiter.
+  acquire(box.lock)
+  box.exclusive = false
+  inc box.servingTicket
+  box.sharedGrants = box.sharedWaiters
+  broadcast(box.cond)
+  release(box.lock)
+
+proc acquireNsShared*(box: ptr NsLockBox) {.gcsafe.} =
+  ## Internal: acquires shared namespace ownership for optimistic `VolumeTx` writes.
+  acquire(box.lock)
+  inc box.sharedWaiters
+  while box.exclusive or (box.exclusiveWaiters > 0 and box.sharedGrants == 0):
+    wait(box.cond, box.lock)
+  dec box.sharedWaiters
+  if box.sharedGrants > 0:
+    dec box.sharedGrants
+  inc box.sharedCount
+  release(box.lock)
+
+proc releaseNsShared*(box: ptr NsLockBox) {.gcsafe.} =
+  ## Internal: releases shared namespace ownership.
+  acquire(box.lock)
+  dec box.sharedCount
+  if box.sharedCount == 0:
+    broadcast(box.cond)
+  release(box.lock)
+
+var gColWriteDepth {.threadvar.}: int
+  ## Collection write-lock nesting depth held by the current thread.
+
+proc colWriteDepth*(): int {.inline, gcsafe.} =
+  ## Internal: current thread's nested Collection write depth.
+  gColWriteDepth
+
+proc incColWriteDepth*() {.inline, gcsafe.} =
+  ## Internal: enters a Collection write scope on the current thread.
+  inc gColWriteDepth
+
+proc decColWriteDepth*() {.inline, gcsafe.} =
+  ## Internal: exits a Collection write scope on the current thread.
+  dec gColWriteDepth
+
+proc usesSyncCommit*(v: Volume, flushNow, sync: bool): bool {.inline, gcsafe.} =
+  ## Internal: returns `true` when commits on `v` perform synchronous disk WAL
+  ## flushes that benefit from multi-threaded group commit coalescing.
+  when compileOption("threads"):
+    if v.raw.isNil:
+      return false
+    withLock v.raw.lock:
+      if v.raw.closed or v.raw.dir.len == 0:
+        return false
+      return v.raw.durability == durSync or (flushNow and sync)
+  else:
+    false
+
+proc getOrCreateNsLock*(v: Volume, namespace: string): Result[ptr NsLockBox, CowError] {.gcsafe.} =
+  ## Internal: returns a libc-backed `ptr NsLockBox` shared by all `Collection`
   ## handles opened on `(v, namespace)`.
   if v.raw.isNil:
     return err(volNilErr())
@@ -253,11 +403,12 @@ proc getOrCreateNsLock*(v: Volume, namespace: string): Result[ptr Lock, CowError
       return err(volClosedErr())
     for i in 0 ..< v.raw.nsLocks.len:
       if eqCBytesStr(v.raw.nsLocks[i].ns, namespace):
-        return ok(v.raw.nsLocks[i].lock)
-    let lk = cast[ptr Lock](cCalloc(1, sizeof(Lock)))
-    initLock(lk[])
-    v.raw.nsLocks.add(NsLockSlot(ns: initCBytes(namespace), lock: lk))
-    return ok(lk)
+        return ok(v.raw.nsLocks[i].box)
+    let box = cast[ptr NsLockBox](cCalloc(1, sizeof(NsLockBox)))
+    initLock(box.lock)
+    initCond(box.cond)
+    v.raw.nsLocks.add(NsLockSlot(ns: initCBytes(namespace), box: box))
+    return ok(box)
 
 # --- Pending WAL op buffer helpers (zero Nim heap in VolumeState) ------------
 
@@ -335,6 +486,146 @@ proc makeCompactEventLocked(
     autoCompacted: autoCompacted,
   )
 
+# --- RAM estimation & `maxBytes` quota helpers -------------------------------
+
+func addSatRam(a, b: uint64): uint64 {.inline.} =
+  if b >= high(uint64) - a: high(uint64) else: a + b
+
+func btreeLeafRamBytes(): uint64 {.inline.} =
+  uint64(leafNodeSize[string, LiveEntry]()) + AllocOverheadBytes
+
+func btreeInternalRamBytes(): uint64 {.inline.} =
+  uint64(sizeof(BTreeNodeObj[string, LiveEntry])) + AllocOverheadBytes
+
+proc estimatedDataRamBytes(
+    arena: BlockArena, entries: BTree[string, LiveEntry]
+): uint64 {.gcsafe.} =
+  ## Active RAM bytes held by `(arena, entries)`: non-retired payload bytes,
+  ## block headers + allocator overhead, arena slot/free-slot tables, heap keys,
+  ## and live B-tree nodes.
+  result = arena.activeBytes()
+  result = addSatRam(result, uint64(arena.liveBlocks) * BlockMetaRamBytes)
+  result = addSatRam(result, uint64(arena.slots.cap) * uint64(sizeof(BlockSlot)))
+  result = addSatRam(result, uint64(arena.freeSlots.cap) * uint64(sizeof(uint32)))
+  result = addSatRam(
+    result, uint64(entries.heapKeyBytes) + uint64(entries.heapKeys) * AllocOverheadBytes
+  )
+  let leafNodes = uint64(entries.leafNodeCount)
+  let internalNodes = uint64(entries.internalNodeCount)
+  if leafNodes > 0'u64 or internalNodes > 0'u64:
+    result = addSatRam(
+      result, leafNodes * btreeLeafRamBytes() + internalNodes * btreeInternalRamBytes()
+    )
+
+proc quotaUsedRamLocked(st: ptr VolumeState): uint64 {.gcsafe.} =
+  ## Current `estimatedRamBytes` charged against `VolumeConfig.maxBytes`
+  ## (including blocks still pinned in RAM by in-flight unlocked readers).
+  result = estimatedDataRamBytes(st.arena, st.entries)
+  result = addSatRam(result, st.arena.retiredBytes)
+  result = addSatRam(
+    result, uint64(st.pendingOps.buf.cap) + uint64(st.ramWal.cap) + uint64(st.ramSnap.cap)
+  )
+  result = addSatRam(
+    result, uint64(st.walFrameIndex.cap) * uint64(sizeof(WalFrameIndexEntry))
+  )
+
+proc estimatedRamBytesLocked(st: ptr VolumeState): uint64 {.inline, gcsafe.} =
+  ## Computes `CowStats.estimatedRamBytes`. The caller holds `st.lock`.
+  quotaUsedRamLocked(st)
+
+func nextBufCapGrowth(curLen, curCap: int, addLen: uint64): uint64 {.inline.} =
+  ## Exact `CBuf.reserve` capacity increase when appending `addLen` bytes.
+  let curLen64 = uint64(max(0, curLen))
+  let curCap64 = uint64(max(0, curCap))
+  if addLen == 0'u64 or (addLen <= curCap64 and curLen64 <= curCap64 - addLen):
+    return 0'u64
+  if addLen > uint64(high(int)) - curLen64:
+    return high(uint64)
+  let need = curLen64 + addLen
+  var newCap = if curCap64 == 0'u64: 64'u64 else: curCap64
+  while newCap < need:
+    if newCap > uint64(high(int)) div 2'u64:
+      newCap = need
+      break
+    newCap = newCap * 2'u64
+  newCap - curCap64
+
+func nextWalFrameIndexGrowthLocked(st: ptr VolumeState, walFirst: bool): uint64 {.inline.} =
+  if not walFirst or st.walFrameIndex.len < st.walFrameIndex.cap:
+    return 0'u64
+  let addEntries = if st.walFrameIndex.cap == 0: 16 else: st.walFrameIndex.cap
+  uint64(addEntries) * uint64(sizeof(WalFrameIndexEntry))
+
+func nextPendingOrRamWalGrowthLocked(
+    st: ptr VolumeState, walFirst: bool, opWireBytes: uint64
+): uint64 {.inline.} =
+  if not st.trackWal:
+    return 0'u64
+  if not walFirst:
+    result = nextBufCapGrowth(st.pendingOps.buf.len, st.pendingOps.buf.cap, opWireBytes)
+    if st.dir.len == 0:
+      # On a `durManual` RAM volume, the next `flush` copies pending ops into
+      # `ramWal` and frees `pendingOps.buf`. Charge whichever state is larger.
+      let frameBytes = addSatRam(
+        uint64(WalHeaderSize) + WalOpCountPrefixBytes + uint64(st.pendingOps.buf.len),
+        opWireBytes,
+      )
+      let flushGrowth = addSatRam(
+        nextWalFrameIndexGrowthLocked(st, walFirst = true),
+        nextBufCapGrowth(st.ramWal.len, st.ramWal.cap, frameBytes),
+      )
+      let freed = uint64(st.pendingOps.buf.cap)
+      if flushGrowth > freed:
+        result = max(result, flushGrowth - freed)
+    return
+  result = nextWalFrameIndexGrowthLocked(st, walFirst = true)
+  if st.dir.len == 0:
+    let frameBytes = addSatRam(
+      uint64(WalHeaderSize) + WalOpCountPrefixBytes + uint64(st.pendingOps.buf.len),
+      opWireBytes,
+    )
+    result = addSatRam(result, nextBufCapGrowth(st.ramWal.len, st.ramWal.cap, frameBytes))
+
+proc singlePutRamDemandLocked(
+    st: ptr VolumeState, key: string, dataLen: uint64, existed: bool, walFirst: bool
+): uint64 {.gcsafe.} =
+  ## Exact worst-case `estimatedRamBytes` increase for a single `Put(key, data)`.
+  if dataLen > 0'u64 or not st.arena.hasReusableEmptySlot():
+    result = addSatRam(dataLen, BlockMetaRamBytes)
+    result = addSatRam(result, st.arena.nextSlotCapGrowth())
+  if not existed:
+    result = addSatRam(result, keyHeapRamBytes(key, AllocOverheadBytes))
+  result = addSatRam(result, st.entries.estimateInsertNodeRam(key, AllocOverheadBytes))
+  let opWire = addSatRam(PutOpWireOverhead + uint64(key.len), dataLen)
+  result = addSatRam(result, nextPendingOrRamWalGrowthLocked(st, walFirst, opWire))
+
+proc singleCloneRamDemandLocked(
+    st: ptr VolumeState, srcKey, dstKey: string, existed: bool, walFirst: bool
+): uint64 {.gcsafe.} =
+  ## Exact worst-case `estimatedRamBytes` increase for a single `Clone(src, dst)`.
+  if not existed:
+    result = keyHeapRamBytes(dstKey, AllocOverheadBytes)
+  result = addSatRam(result, st.entries.estimateInsertNodeRam(dstKey, AllocOverheadBytes))
+  let opWire = addSatRam(CloneOpWireOverhead + uint64(srcKey.len), uint64(dstKey.len))
+  result = addSatRam(result, nextPendingOrRamWalGrowthLocked(st, walFirst, opWire))
+
+proc checkRamQuotaLocked(st: ptr VolumeState, needRam: uint64): Result[void, CowError] {.inline, gcsafe.} =
+  let quota = st.arena.maxBytes
+  if quota > 0'u64:
+    let used = quotaUsedRamLocked(st)
+    if needRam > quota or used > quota - needRam:
+      return err(volFullWithSnapsErr(st.liveSnapshotCount))
+  ok()
+
+proc checkOfflineRamQuota(
+    arena: BlockArena, entries: BTree[string, LiveEntry], maxBytes: uint64, extraRam = 0'u64
+): Result[void, CowError] {.inline, gcsafe.} =
+  if maxBytes > 0'u64:
+    let used = estimatedDataRamBytes(arena, entries)
+    if extraRam > maxBytes or used > maxBytes - extraRam:
+      return err(volFullErr())
+  ok()
+
 # --- WAL durability markers --------------------------------------------------
 
 proc markWalSyncedLocked(st: ptr VolumeState) {.inline, gcsafe.} =
@@ -372,7 +663,6 @@ proc destroyVolumeState(st: ptr VolumeState) {.gcsafe.} =
     clearSnapshotsLocked(st)
     st.snapshots.freeVec()
     st.freeSnapSlots.freeVec()
-    st.scratchSlots.freeVec()
     st.pendingOps.free()
     st.ramSnap.freeBuf()
     st.ramWal.freeBuf()
@@ -380,9 +670,10 @@ proc destroyVolumeState(st: ptr VolumeState) {.gcsafe.} =
     st.arena.destroyArena()
     for i in 0 ..< st.nsLocks.len:
       freeCBytes(st.nsLocks[i].ns)
-      if not st.nsLocks[i].lock.isNil:
-        deinitLock(st.nsLocks[i].lock[])
-        cFree(st.nsLocks[i].lock)
+      if not st.nsLocks[i].box.isNil:
+        deinitCond(st.nsLocks[i].box.cond)
+        deinitLock(st.nsLocks[i].box.lock)
+        cFree(st.nsLocks[i].box)
     st.nsLocks.freeVec()
     st.closeErr.freeError()
     freeCBytes(st.dir)
@@ -403,7 +694,7 @@ proc retainVolumeRef(st: ptr VolumeState) {.inline, gcsafe.} =
   retainHandleRef(st)
 
 proc dropVolumeRef(st: ptr VolumeState) {.gcsafe.} =
-  dropHandleRef(st, closeVolumeRawFromDestroy, destroyVolumeState)
+  dropHandleRef(st, unregisterVolume, closeVolumeRawFromDestroy, destroyVolumeState)
 
 proc `=destroy`*(v: Volume) =
   dropVolumeRef(v.raw)
@@ -735,9 +1026,9 @@ proc checkWalFileIo(
     if not matchesWalHeader(hdrBytes, target.lastFrame):
       return err(cowErr(cowCorrupt, "last WAL frame changed at " & path))
     when defined(windows):
-      # Reading on a synchronous Windows handle changes its file position.
-      if forAppend:
-        return walFile.seekAppendEnd()
+      # Reading on a synchronous Windows handle changes its file position;
+      # always restore EOF so any later append lands at the tail.
+      return walFile.seekAppendEnd()
   ok()
 
 proc checkWalFileLocked(
@@ -886,11 +1177,14 @@ proc truncateWalZeroImpl(
   var fRes = openOsFile(walFilePath, omReadWrite)
   if fRes.isErr:
     if fRes.error.kind == cowNotFound:
+      var oldIndex: CVec[WalFrameIndexEntry]
       withStateLock:
         st.walSize = 0'i64
         st.walPoisoned = false
         markWalSyncedLocked(st)
-        st.walFrameIndex.clear()
+        oldIndex = st.walFrameIndex
+        st.walFrameIndex = default(CVec[WalFrameIndexEntry])
+      oldIndex.freeVec()
       return ok()
     return err(fRes.error)
   var f = fRes.value
@@ -898,9 +1192,12 @@ proc truncateWalZeroImpl(
   if tr.isErr:
     closeOsFile(f)
     return err(tr.error)
+  var oldIndex: CVec[WalFrameIndexEntry]
   withStateLock:
     st.walSize = 0'i64
-    st.walFrameIndex.clear()
+    oldIndex = st.walFrameIndex
+    st.walFrameIndex = default(CVec[WalFrameIndexEntry])
+  oldIndex.freeVec()
   if sync:
     let sr = osSync(f)
     closeOsFile(f)

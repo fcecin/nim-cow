@@ -48,9 +48,10 @@
       <p>
         <code>nim-cow</code> puts those pieces together as an embedded pure-Nim library with one small dependency
         (<code>results</code>), no separate daemon, and no async runtime requirement. It encodes record fields by
-        name so schemas can evolve over time, maintains secondary indexes atomically with ZigZag intersection,
-        defends against partial writes and failed <code>fsync()</code> calls, and ships checksummed WAL frames or
-        snapshots to a standby follower when needed.
+        name so schemas can evolve over time, composes multi-collection transactions with atomic secondary indexes,
+        O(log N) range counts, and ZigZag intersection, defends against partial writes and failed
+        <code>fsync()</code> calls, and ships checksummed WAL frames or snapshots to a standby follower when
+        needed.
       </p>
 
       <h2 id="when-another-tool-fits-better">When another tool fits better</h2>
@@ -129,7 +130,7 @@
       </div>
 
       <p class="colophon">
-        Version 0.1.0 · 2026-12-20 · <a href="versions.html">Version history</a>
+        Version 0.2.0 · 2026-12-24 · <a href="versions.html">Version history</a>
       </p>
       </div>
 

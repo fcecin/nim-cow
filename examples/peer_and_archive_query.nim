@@ -58,14 +58,12 @@ proc main() =
 
   # Open a disk Volume flushing one WAL frame every 64 ops or 64 KiB, with
   # automatic compaction into `snapshot.cow` once `wal.cow` reaches 256 KiB.
-  let volMux = newVolumeMux()
-  discard volMux.add(coalescedFlush(maxOps = 64, maxBytes = 64 * 1024), name = "flusher", priority = 0).get()
   let vol = openVolume(
     baseDir / "peers",
     VolumeConfig(
       durability: durManual,
       autoCompactWalBytes: 256 * 1024,
-      hooks: volMux.toHooks(),
+      hooks: coalescedFlush(maxOps = 64, maxBytes = 64 * 1024),
     ),
   ).get()
   defer: vol.close()
@@ -160,15 +158,9 @@ proc main() =
   echo fmt"[Index maintenance] rebuilt={rebuilt}, migrated v1->v2, remaining={migrated.count().get()}"
 
   # --- 2. Cold segment archive with zone maps and Bloom filters ---------------
-  let segs = openSegmentStore(
-    baseDir / "archive",
-    SegmentStoreConfig(
-      hooks: syncOnRotate(syncOnClose = true),
-    ),
-  ).get()
+  let segs = openSegmentStore(baseDir / "archive").get()
   defer: segs.close()
 
-  var maps: seq[SegmentZoneMap]
   for segId in 1'u64 .. 40'u64:
     var zm = initZoneMap(segId, @[(field: "topic", expectedItems: 25, fpRate: 0.01)])
     for j in 0 ..< 25:
@@ -178,15 +170,10 @@ proc main() =
       zm.observeLoc(loc)
       zm.observeInt(ts)
       zm.observeField("topic", topic)
-    maps.add(zm)
-    # Seal each full segment so reopens skip scanning historical `.dat` files.
-    if segId < 40'u64:
-      segs.sealSegment(segId).get()
+    # Seal each full segment's zone map directly into `seg_<id>.idx` in O(1).
+    segs.sealZoneMapIndex(zm, sync = true).get()
 
-  # Sync the active segment before saving zone maps.
-  segs.syncSegment(40'u64).get()
-  segs.saveZoneMaps(maps, sync = true).get()
-  let reloaded = segs.loadZoneMaps().get()
+  let reloaded = segs.loadZoneMapIndexes().get()
 
   var q = ZoneQuery(hasMinInt: true, minInt: 20_000, hasMaxInt: true, maxInt: 30_000)
   q.addFieldEq("topic", "/app/1/room-25/proto")

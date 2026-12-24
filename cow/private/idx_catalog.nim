@@ -26,6 +26,9 @@ func indexGenPrefix(idxBasePrefix, idxName: string, gen: uint64): string {.inlin
 func buildIndexKey(idxPrefix, val, pk: string): string {.inline.} =
   idxPrefix & encodeString(val) & encodeString(pk)
 
+func buildUniqueIndexKey(idxPrefix, val: string): string {.inline.} =
+  idxPrefix & encodeString(val)
+
 func corruptKeyErr(e: CowError): CowError {.inline.} =
   cowErr(cowCorrupt, "corrupt collection key: " & e.msg)
 
@@ -188,6 +191,8 @@ proc buildIndexPrefixes[T](
 proc cacheCatalogPrefixes[T](
     col: Collection[T], version: uint64, h: BlockRef, prefixes: seq[string]
 ) {.inline.} =
+  if col.catCacheValid and (h.slot != col.catCacheSlot or h.gen != col.catCacheGen):
+    col.seqHintValid = false
   col.catCacheValid = true
   col.catCacheVer = version
   col.catCacheSlot = h.slot
@@ -296,21 +301,43 @@ proc resolveIndexPrefixAt[T](
         col.cacheCatalogPrefixes(stLive.value.version, h, prefixes)
   ok(indexGenPrefix(col.idxBasePrefix, def.name, cat.entries[pos].gen))
 
-# --- Secondary index key extraction & unique constraint checks ---------------
+# --- Secondary index key extraction & unified VolumeTx staging ---------------
 
-proc collectIndexKeys[T](
+type IndexEntrySpec = tuple[idxPos: int, key: string, unique: bool]
+
+proc collectIndexEntriesSeq[T](
     col: Collection[T], prefixes: openArray[string], pk: string, val: T,
-    claims: ptr seq[UniqueClaim] = nil,
-): HashSet[string] =
-  ## Returns the index keys of record `pk -> val`. With `claims`, it also adds
-  ## each value of a unique index once (an extractor can give a value twice).
-  result = sets.initHashSet[string]()
+    outEntries: var seq[IndexEntrySpec],
+) =
+  ## Collects deduplicated index entries for `pk -> val` into `outEntries`
+  ## without allocating a 64-slot `HashSet` for small key sets (`<= 16`).
+  ## Unique indexes use point key `(prefix, val)` (storing `pk` as the value);
+  ## non-unique indexes use `(prefix, val, pk)` with an empty value.
+  outEntries.setLen(0)
+  var overflow: HashSet[string]
+  var useSet = false
   for i, d in col.indexes:
     let prefix = prefixes[i]
     for rawVal in d.extract(val):
-      let isNew = not sets.containsOrIncl(result, buildIndexKey(prefix, rawVal, pk))
-      if isNew and d.unique and not claims.isNil:
-        claims[].add((i, rawVal, pk))
+      let ik =
+        if d.unique: buildUniqueIndexKey(prefix, rawVal)
+        else: buildIndexKey(prefix, rawVal, pk)
+      var isNew = true
+      if useSet:
+        isNew = not sets.containsOrIncl(overflow, ik)
+      else:
+        for existing in outEntries:
+          if existing.key == ik:
+            isNew = false
+            break
+        if isNew and outEntries.len >= 16:
+          overflow = sets.initHashSet[string](32)
+          for existing in outEntries:
+            sets.incl(overflow, existing.key)
+          sets.incl(overflow, ik)
+          useSet = true
+      if isNew:
+        outEntries.add((i, ik, d.unique))
 
 func uniqueTakenErr[T](col: Collection[T], idxPos: int): CowError =
   cowErr(
@@ -319,50 +346,7 @@ func uniqueTakenErr[T](col: Collection[T], idxPos: int): CowError =
       "` already holds the value for another primary key",
   )
 
-proc checkUniqueClaimsLocked[T](
-    col: Collection[T],
-    prefixes: openArray[string],
-    claims: openArray[UniqueClaim],
-    rewritten = default(HashSet[string]),
-): Result[void, CowError] =
-  ## Caller holds `col.nsLock[]`. Rejects the write with `cowAlreadyExists`
-  ## if any claimed value would belong to two primary keys after commit:
-  ## 1. Two distinct primary keys in the same batch claim the same value.
-  ## 2. An existing index entry assigns the value to another primary key not
-  ##    being rewritten in this batch (`rewritten` plus each `claims[i].pk` have
-  ##    their old entries replaced atomically, permitting swaps within a batch).
-  if claims.len == 0:
-    return ok()
-  if rewritten.len > 1 and claims.len > 1:
-    var owner = initTable[(int, string), string]()
-    for c in claims:
-      let k = (c.idxPos, c.value)
-      let prev = owner.getOrDefault(k, c.pk)
-      if prev != c.pk:
-        return err(col.uniqueTakenErr(c.idxPos))
-      owner[k] = c.pk
-  for c in claims:
-    let valuePrefix = prefixes[c.idxPos] & encodeString(c.value)
-    let cnt = ?col.vol.countTuple(valuePrefix)
-    if cnt == 0:
-      continue
-    if cnt == 1 and col.vol.exists(valuePrefix & encodeString(c.pk)):
-      continue
-    let cur = ?col.vol.openTupleCursor(valuePrefix)
-    try:
-      while cur.valid():
-        let other = ?decodeLastString(cur.key(), valuePrefix.len)
-        if other != c.pk and not sets.contains(rewritten, other):
-          return err(col.uniqueTakenErr(c.idxPos))
-        discard cur.next()
-    finally:
-      cur.close()
-  ok()
-
 # --- Namespace write-lock guard & record codec dispatch ----------------------
-
-var gColWriteDepth {.threadvar.}: int
-  ## Collection write locks that this thread holds.
 
 func nestedColWriteErr(): CowError =
   cowErr(
@@ -371,35 +355,42 @@ func nestedColWriteErr(): CowError =
   )
 
 template withColWriteLock(col: untyped, body: untyped) =
-  ## Holds the namespace write lock of `col` for `body`, and records the
-  ## `replaceEpoch` of the volume for `commitLocked`. A thread that already
-  ## holds a Collection write lock (in the `modifier` of `update`, or in a
-  ## volume hook of a Collection write) gets `cowInvalidArg` at once. A wait
-  ## there deadlocks on the same namespace, and can deadlock (AB-BA) with
-  ## another thread on two namespaces.
-  if gColWriteDepth > 0:
+  ## Holds the exclusive namespace write lock of `col` for DDL (`openCollection`
+  ## migration, `rebuildIndex`, `dropCollection`, `clear`, `forceDelete`) and
+  ## for the contention fallback of standalone data writes. A thread that
+  ## already holds a Collection write scope gets `cowInvalidArg` at once.
+  if colWriteDepth() > 0:
     # Set only the error field, as `cowErrResult` does. `typeof(result).err`
     # does not compile if the value type of `result` needs initialization
     # (`{.requiresInit.}`, or `Opt` with a `range` that excludes 0).
     result.eResultPrivate = nestedColWriteErr()
     return
-  locks.acquire(col.nsLock[])
-  inc gColWriteDepth
+  acquireNsExclusive(col.nsLock)
+  incColWriteDepth()
+  col.needAutoCompact = false
+  var runDeferredCompact = false
   try:
     col.lockEpoch = col.vol.replaceEpoch()
     body
   finally:
-    dec gColWriteDepth
-    locks.release(col.nsLock[])
+    runDeferredCompact = col.needAutoCompact
+    col.needAutoCompact = false
+    decColWriteDepth()
+    releaseNsExclusive(col.nsLock)
+    if runDeferredCompact:
+      col.vol.runDeferredAutoCompact()
 
 proc commitLocked[T](
     col: Collection[T], batch: WriteBatch, flushNow = false, sync = true
 ): Result[void, CowError] {.inline.} =
-  ## Commits `batch` only if no `crash` or snapshot install replaced the volume
-  ## state after this handle took `col.nsLock[]` (else `cowVersionMismatch`).
-  ## Every batch of a Collection write comes from values read under the lock,
-  ## so a batch for a replaced state would damage the secondary indexes.
-  col.vol.commitAtEpoch(batch, col.lockEpoch, flushNow = flushNow, sync = sync)
+  ## Commits a DDL `WriteBatch` only if no `crash` or snapshot install replaced
+  ## the volume state after this handle took `col.nsLock[]` (else
+  ## `cowVersionMismatch`). Defers inline auto-compaction until
+  ## `withColWriteLock` releases `nsLock`.
+  col.vol.commitAtEpoch(
+    batch, col.lockEpoch, flushNow = flushNow, sync = sync,
+    outNeedAutoCompact = addr col.needAutoCompact,
+  )
 
 func colReadOnlyErr(ns: string): CowError {.inline.} =
   cowErr(cowReadOnly, "collection `" & ns & "` is open read-only")
@@ -433,55 +424,127 @@ proc decodeFromHandle[T](col: Collection[T], h: BlockRef): Result[T, CowError] =
     T, "codec: record was not decoded", cb, col.vol.readView(h, cb), bytes, col.decodeRecord(bytes)
   )
 
-# --- Per-record index diff & commit helpers ----------------------------------
+# --- Unified VolumeTx record & secondary-index staging -----------------------
 
-proc diffIndexBatch[T](
-    col: Collection[T], prefixes: openArray[string], pk: string, hasOld: bool, oldVal, newVal: T,
-    batch: var WriteBatch, claims: var seq[UniqueClaim],
-) =
-  ## Adds the index deletes and puts that turn the entries of `oldVal` (if
-  ## `hasOld`) into the entries of `newVal`, and adds the values that
-  ## `newVal` gives to `pk` in each unique index to `claims`.
-  let newIdxKeys = col.collectIndexKeys(prefixes, pk, newVal, addr claims)
-  var oldIdxKeys = initHashSet[string]()
-  if hasOld:
-    oldIdxKeys = col.collectIndexKeys(prefixes, pk, oldVal)
-  for k in sets.items(oldIdxKeys):
-    if not sets.contains(newIdxKeys, k):
-      batch.del(k)
-  for k in sets.items(newIdxKeys):
-    if not sets.contains(oldIdxKeys, k):
-      batch.put(k, newSeq[byte]())
-
-proc stageRecordLocked[T](
-    col: Collection[T], prefixes: openArray[string], pk: string, encoded: seq[byte], val: T,
-    batch: var WriteBatch, claims: var seq[UniqueClaim],
-): Result[void, CowError] =
-  ## Caller holds `col.nsLock[]`. Adds the write of `pk -> val` and its
-  ## index diff against the live record to `batch`.
-  let pKey = col.primaryKey(pk)
-  let existing = col.vol.readBytes(pKey)
-  batch.put(pKey, encoded)
-  if existing.isOk:
-    let oldRec = col.decodeRecord(existing.value)
-    if oldRec.isErr:
-      let e = oldRec.unsafeError
-      return err(decodePrevForDiffErr(e))
-    col.diffIndexBatch(prefixes, pk, hasOld = true, oldRec.value, val, batch, claims)
-  elif existing.error.kind == cowNotFound:
-    col.diffIndexBatch(prefixes, pk, hasOld = false, val, val, batch, claims)
-  else:
-    return err(existing.error)
+proc validateTxVol[T](col: Collection[T], tx: VolumeTx): Result[void, CowError] {.inline.} =
+  if tx.isNil:
+    return err(cowErr(cowClosed, "transaction is closed"))
+  if tx.txVolId() != col.vol.id():
+    return err(cowErr(cowInvalidArg, "transaction belongs to a different volume"))
   ok()
 
-proc stageDeleteLocked[T](
-    col: Collection[T], prefixes: openArray[string], pk: string, batch: var WriteBatch
-): Result[bool, CowError] =
-  ## Caller holds `col.nsLock[]`. If `pk` exists, decodes it and stages its
-  ## primary and secondary-index deletes into `batch`, returning `ok(true)`.
-  ## Returns `ok(false)` when `pk` is absent.
+func containsEntryKey(entries: openArray[IndexEntrySpec], key: string): bool {.inline.} =
+  for e in entries:
+    if e.key == key:
+      return true
+  false
+
+proc stageDiffTx[T](
+    col: Collection[T],
+    tx: VolumeTx,
+    prefixes: openArray[string],
+    pk: string,
+    hasOld: bool,
+    oldVal, newVal: T,
+): Result[void, CowError] =
+  ## Validates unique constraints first (before staging any writes into `tx`,
+  ## so a `cowAlreadyExists` leaves `tx` clean), then stages the secondary
+  ## index diff directly into `tx`.
+  if col.indexes.len == 0:
+    return ok()
+  var newEntries = newSeqOfCap[IndexEntrySpec](col.indexes.len)
+  var oldEntries = newSeqOfCap[IndexEntrySpec](if hasOld: col.indexes.len else: 0)
+  col.collectIndexEntriesSeq(prefixes, pk, newVal, newEntries)
+  if hasOld:
+    col.collectIndexEntriesSeq(prefixes, pk, oldVal, oldEntries)
+
+  let useSets = newEntries.len > 16 or oldEntries.len > 16
+  var oldSet, newSet: HashSet[string]
+  if useSets:
+    if hasOld:
+      oldSet = sets.initHashSet[string](oldEntries.len)
+      for e in oldEntries: sets.incl(oldSet, e.key)
+    newSet = sets.initHashSet[string](newEntries.len)
+    for e in newEntries: sets.incl(newSet, e.key)
+
+  template inOld(k: string): bool =
+    if not hasOld: false
+    elif useSets: sets.contains(oldSet, k)
+    else: containsEntryKey(oldEntries, k)
+
+  template inNew(k: string): bool =
+    if useSets: sets.contains(newSet, k)
+    else: containsEntryKey(newEntries, k)
+
+  # 1. Check every newly claimed unique key BEFORE staging any mutation.
+  for e in newEntries:
+    if e.unique and not inOld(e.key):
+      let ownerRes = tx.readBytes(e.key)
+      if ownerRes.isOk:
+        if cowString(ownerRes.value) != pk:
+          return err(col.uniqueTakenErr(e.idxPos))
+      elif ownerRes.error.kind != cowNotFound:
+        return err(ownerRes.error)
+
+  # 2. Delete removed index keys (recording unique keys in `tx.readSet` first).
+  if hasOld:
+    for e in oldEntries:
+      if not inNew(e.key):
+        if e.unique:
+          ?tx.txEnsureRead(e.key)
+        tx.del(e.key)
+
+  # 3. Insert newly added index keys (unique stores `pk` bytes; non-unique stores empty).
+  for e in newEntries:
+    if not inOld(e.key):
+      if e.unique:
+        tx.put(e.key, pk)
+      else:
+        tx.put(e.key, newSeq[byte]())
+  ok()
+
+proc stagePutRecordTx[T](
+    col: Collection[T],
+    tx: VolumeTx,
+    prefixes: openArray[string],
+    pk: string,
+    encoded: openArray[byte],
+    val: T,
+): Result[void, CowError] =
+  ## Stages `pk -> val` and its secondary-index diff into `tx`. Checks unique
+  ## constraints before mutating `tx`.
   let pKey = col.primaryKey(pk)
-  let existing = col.vol.readBytes(pKey)
+  if col.indexes.len > 0 or not col.codec.userDecode.isNil:
+    let existing = tx.readBytes(pKey)
+    if existing.isOk:
+      let oldRec = col.decodeRecord(existing.value)
+      if oldRec.isErr:
+        return err(decodePrevForDiffErr(oldRec.unsafeError))
+      ?col.stageDiffTx(tx, prefixes, pk, hasOld = true, oldRec.value, val)
+    elif existing.error.kind == cowNotFound:
+      ?col.stageDiffTx(tx, prefixes, pk, hasOld = false, val, val)
+    else:
+      return err(existing.error)
+  tx.put(pKey, encoded)
+  tx.txAddNsLock(col.nsLock)
+  ok()
+
+proc stageDelRecordTx[T](
+    col: Collection[T],
+    tx: VolumeTx,
+    prefixes: openArray[string],
+    pk: string,
+): Result[bool, CowError] =
+  ## If `pk` exists in `tx`, stages the delete of `pk` and all its secondary
+  ## index entries into `tx` and returns `ok(true)`.
+  let pKey = col.primaryKey(pk)
+  tx.txAddNsLock(col.nsLock)
+  if col.indexes.len == 0 and col.codec.userDecode.isNil:
+    if not ?tx.exists(pKey):
+      return ok(false)
+    tx.del(pKey)
+    return ok(true)
+  let existing = tx.readBytes(pKey)
   if existing.isErr:
     if existing.error.kind == cowNotFound:
       return ok(false)
@@ -489,34 +552,15 @@ proc stageDeleteLocked[T](
   let oldRec = col.decodeRecord(existing.value)
   if oldRec.isErr:
     return err(wrapErr(oldRec.unsafeError, "failed to decode record for index cleanup"))
-  let oldIdxKeys = col.collectIndexKeys(prefixes, pk, oldRec.value)
-  batch.del(pKey)
-  for k in sets.items(oldIdxKeys):
-    batch.del(k)
+  if col.indexes.len > 0:
+    var oldEntries = newSeqOfCap[IndexEntrySpec](col.indexes.len)
+    col.collectIndexEntriesSeq(prefixes, pk, oldRec.value, oldEntries)
+    for e in oldEntries:
+      if e.unique:
+        ?tx.txEnsureRead(e.key)
+      tx.del(e.key)
+  tx.del(pKey)
   ok(true)
-
-type
-  RecordWriteOpts = object
-    pk: string
-    flushNow: bool
-    sync: bool
-
-proc commitRecordDiffLocked[T](
-    col: Collection[T],
-    prefixes: openArray[string],
-    opts: RecordWriteOpts,
-    encoded: openArray[byte],
-    hasOld: bool,
-    oldVal, newVal: T,
-): Result[void, CowError] =
-  ## Caller holds `col.nsLock[]`. Stages `opts.pk -> encoded` and its
-  ## secondary index diff, enforces unique constraints, and commits at `col.lockEpoch`.
-  var batch: WriteBatch
-  var claims: seq[UniqueClaim]
-  batch.put(col.primaryKey(opts.pk), encoded)
-  col.diffIndexBatch(prefixes, opts.pk, hasOld, oldVal, newVal, batch, claims)
-  ?col.checkUniqueClaimsLocked(prefixes, claims)
-  col.commitLocked(batch, flushNow = opts.flushNow, sync = opts.sync)
 
 proc mapRecordReadErr(pk: string, e: CowError): CowError {.inline.} =
   ## Preserves codec, bit-rot, stale-snapshot, closed, and I/O errors; maps only
@@ -527,35 +571,6 @@ proc mapRecordReadErr(pk: string, e: CowError): CowError {.inline.} =
     e
 
 # --- Shadow-generation index rebuild & orphan cleanup ------------------------
-
-type UniqueValueTracker = object
-  prev: string
-  hasPrev: bool
-
-proc seenDuplicate(t: var UniqueValueTracker, value: string): bool {.inline.} =
-  if t.hasPrev and value == t.prev:
-    return true
-  t.prev = value
-  t.hasPrev = true
-  false
-
-proc firstDuplicateValue(cur: VolumeCursor, prefix: string): Result[bool, CowError] =
-  ## Walks the index entries of `cur` (all under the index prefix `prefix`, in
-  ## key order) and returns `true` at the first value that two entries hold.
-  ## The order of the keys puts the entries of one value next to each other.
-  var tracker: UniqueValueTracker
-  while cur.valid():
-    let e = ?decodeIndexEntry(cur.key(), prefix.len)
-    if tracker.seenDuplicate(e.value):
-      return ok(true)
-    discard cur.next()
-  ok(false)
-
-proc hasDuplicateIndexValue[T](col: Collection[T], prefix: string): Result[bool, CowError] =
-  let cur = ?col.vol.openTupleCursor(prefix)
-  defer:
-    cur.close()
-  firstDuplicateValue(cur, prefix)
 
 func uniqueBuildErr[T](col: Collection[T], idxPos: int): CowError =
   cowErr(
@@ -583,9 +598,12 @@ proc maxExistingIndexGenLocked[T](col: Collection[T]): uint64 =
       if g.gen > maxGen:
         maxGen = g.gen
       let prefix = indexGenPrefix(col.idxBasePrefix, g.name, g.gen)
-      if not cur.seek(tupleRange(prefix).stopKey):
-        break
-      continue
+      # A stray raw key `prefix & '\xFF'` lies outside `tupleRange(prefix)`,
+      # so seeking to `stopKey` would land on the same key forever.
+      if k.inTupleRange(prefix):
+        if not cur.seek(tupleRange(prefix).stopKey):
+          break
+        continue
     discard cur.next()
   maxGen
 
@@ -601,13 +619,15 @@ proc deletePrefixesBestEffortLocked[T](
   if prefixes.len == 0:
     return
   # A failing onWrite hook can report an error after the catalog swap has
-  # committed. Never scrub a generation the live catalog now points to.
+  # committed. Never scrub a generation the live catalog now points to. A
+  # missing catalog, or one that does not decode (`cowCorrupt`), points to no
+  # generation.
   let catalog = col.readLiveCatalog()
   var active = initHashSet[string]()
   if catalog.isOk:
     for e in catalog.value.entries:
       active.incl(indexGenPrefix(col.idxBasePrefix, e.name, e.gen))
-  elif catalog.error.kind != cowNotFound:
+  elif catalog.error.kind notin {cowNotFound, cowCorrupt}:
     return
   var batch: WriteBatch
   for p in prefixes:
@@ -616,29 +636,34 @@ proc deletePrefixesBestEffortLocked[T](
   if batch.len > 0:
     let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
     if cr.isErr and flushNow:
-      discard col.commitLocked(batch, flushNow = false, sync = false)
+      discard col.commitLocked(batch, flushNow = false, sync = true)
 
-proc buildShadowIndexLocked[T](
+const RebuildBatchBytes = 4 * 1024 * 1024
+  ## Byte cap per shadow-rebuild batch so multi-value extractors stay bounded.
+
+type ShadowBuildTarget = tuple[idxPos: int, newGen: uint64]
+
+proc buildShadowIndexesLocked[T](
     col: Collection[T],
-    idxPos: int,
-    newGen: uint64,
+    targets: openArray[ShadowBuildTarget],
     flushNow: bool,
     sync: bool,
 ): Result[int, CowError] =
-  ## Streams all primary records into a fresh shadow generation `newGen` in
-  ## bounded `RebuildBatchSize` chunks without modifying `catalogKey` or any
-  ## active index generation. On error, scrubs partial shadow keys so no orphan
-  ## entries or quota usage remain behind; on power loss, existing indexes stay intact.
+  ## Streams all primary records ONCE into fresh shadow generations for all
+  ## `targets` in record- and byte-bounded chunks (`RebuildBatchSize` or 4 MiB),
+  ## decoding each record only once regardless of index count. On error, scrubs
+  ## all partial shadow prefixes so no orphan entries or quota usage remain.
+  if targets.len == 0:
+    return ok(0)
   if flushNow and not col.vol.tracksWal():
     return err(walDisabledErr())
 
-  let def = col.indexes[idxPos]
-  let shadowPrefix = indexGenPrefix(col.idxBasePrefix, def.name, newGen)
-
-  # Scrub any orphan keys left at `shadowPrefix` from a previously crashed build
-  # (never touches any active generation prefix).
+  var shadowPrefixes = newSeqOfCap[string](targets.len)
   var scrubBatch: WriteBatch
-  scrubBatch.delTuple(shadowPrefix)
+  for t in targets:
+    let p = indexGenPrefix(col.idxBasePrefix, col.indexes[t.idxPos].name, t.newGen)
+    shadowPrefixes.add(p)
+    scrubBatch.delTuple(p)
   ?col.commitLocked(scrubBatch, flushNow = false, sync = sync)
 
   var countWritten = 0
@@ -647,41 +672,69 @@ proc buildShadowIndexLocked[T](
   defer:
     cur.close()
     if not builtOk:
-      col.deletePrefixesBestEffortLocked([shadowPrefix], flushNow = flushNow, sync = sync)
+      col.deletePrefixesBestEffortLocked(shadowPrefixes, flushNow = flushNow, sync = sync)
 
   var batch: WriteBatch
   var pendingRecs = 0
+  var pendingBytes = 0
+  var batchUniqueKeys = newSeq[HashSet[string]](targets.len)
+  var committedChunks = 0
   while cur.valid():
     let pk = ?decodeLastString(cur.key(), col.dataPrefix.len)
     let recRes = col.decodeFromHandle(cur.handle())
     if recRes.isErr:
       return err(wrapErr(recRes.unsafeError, "rebuildIndex failed decoding `" & pk & "`"))
-    var seen = sets.initHashSet[string]()
-    for rawVal in def.extract(recRes.value):
-      let ik = buildIndexKey(shadowPrefix, rawVal, pk)
-      if not sets.contains(seen, ik):
-        sets.incl(seen, ik)
-        batch.put(ik, newSeq[byte]())
-        inc countWritten
+    for ti, t in targets:
+      let def = col.indexes[t.idxPos]
+      let prefix = shadowPrefixes[ti]
+      var seen = sets.initHashSet[string]()
+      for rawVal in def.extract(recRes.value):
+        if def.unique:
+          let ik = buildUniqueIndexKey(prefix, rawVal)
+          if not sets.containsOrIncl(seen, ik):
+            if sets.containsOrIncl(batchUniqueKeys[ti], ik):
+              return err(col.uniqueBuildErr(t.idxPos))
+            if committedChunks > 0 and ?col.vol.exists(ik):
+              return err(col.uniqueBuildErr(t.idxPos))
+            batch.put(ik, pk)
+            inc countWritten
+            pendingBytes += ik.len + pk.len + 16
+        else:
+          let ik = buildIndexKey(prefix, rawVal, pk)
+          if not sets.containsOrIncl(seen, ik):
+            batch.put(ik, newSeq[byte]())
+            inc countWritten
+            pendingBytes += ik.len + 16
     inc pendingRecs
-    if pendingRecs >= RebuildBatchSize:
+    if pendingRecs >= RebuildBatchSize or pendingBytes >= RebuildBatchBytes:
       ?col.commitLocked(batch, flushNow = flushNow, sync = sync)
       batch.clear()
+      for ti in 0 ..< batchUniqueKeys.len:
+        batchUniqueKeys[ti].clear()
+      inc committedChunks
       pendingRecs = 0
+      pendingBytes = 0
+      # Keep `pendingOps` RAM strictly bounded on `durManual` disk volumes even
+      # when `flushNow = false` (matches `RebuildBatchSize` RAM bound).
+      if not flushNow and col.vol.tracksWal() and col.vol.dir().len > 0 and
+          col.vol.stats().pendingBytes >= 16'i64 * 1024 * 1024:
+        discard ?col.vol.flush(sync = false)
     discard cur.next()
 
   if batch.len > 0:
     ?col.commitLocked(batch, flushNow = flushNow, sync = sync)
-  # Unpin the primary cursor before scanning the shadow index for duplicates.
   cur.close()
-  if def.unique:
-    # Shadow generation is unpublished, so a duplicate leaves the active index
-    # and catalog untouched.
-    let dup = ?col.hasDuplicateIndexValue(shadowPrefix)
-    if dup:
-      return err(col.uniqueBuildErr(idxPos))
   builtOk = true
   ok(countWritten)
+
+proc buildShadowIndexLocked[T](
+    col: Collection[T],
+    idxPos: int,
+    newGen: uint64,
+    flushNow: bool,
+    sync: bool,
+): Result[int, CowError] {.inline.} =
+  col.buildShadowIndexesLocked([(idxPos, newGen)], flushNow = flushNow, sync = sync)
 
 proc shadowBuildAndSwapIndexLocked[T](
     col: Collection[T],
@@ -730,7 +783,7 @@ proc shadowBuildAndSwapIndexLocked[T](
   ok(builtCount)
 
 proc cleanupOrphanGenerationsLocked[T](
-    col: Collection[T], cat: IndexCatalog, flushNow = false, sync = false
+    col: Collection[T], cat: IndexCatalog, flushNow = false, sync = true
 ): Result[int, CowError] =
   ## O(K log N) removal of stale shadow-generation subtrees and stray keys
   ## under `col.idxBasePrefix` that do not match the active generations in
@@ -760,10 +813,13 @@ proc cleanupOrphanGenerationsLocked[T](
     if genOpt.isSome:
       let g = genOpt.get()
       let prefix = indexGenPrefix(col.idxBasePrefix, g.name, g.gen)
-      sets.incl(orphanPrefixes, prefix)
-      if not cur.seek(tupleRange(prefix).stopKey):
-        break
-      continue
+      # A stray raw key `prefix & '\xFF'` lies outside `tupleRange(prefix)` and
+      # `prefix` may be an active generation; delete only this stray key.
+      if k.inTupleRange(prefix):
+        sets.incl(orphanPrefixes, prefix)
+        if not cur.seek(tupleRange(prefix).stopKey):
+          break
+        continue
     orphanKeys.add(k)
     discard cur.next()
   if orphanPrefixes.len == 0 and orphanKeys.len == 0:
@@ -781,7 +837,7 @@ proc cleanupOrphanGenerationsLocked[T](
   let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
   if cr.isErr:
     if flushNow:
-      discard col.commitLocked(batch, flushNow = false, sync = false)
+      discard col.commitLocked(batch, flushNow = false, sync = true)
     return err(cr.error)
   ok(removed)
 
@@ -819,11 +875,17 @@ proc verifyReadOnlyCatalog[T](
     )
   ok()
 
+proc hasAnyRecordsLocked[T](col: Collection[T]): Result[bool, CowError] =
+  ## O(log N) emptiness check for `col`'s primary record range.
+  let cur = ?col.vol.openTupleCursor(col.dataPrefix)
+  defer: cur.close()
+  ok(cur.valid())
+
 proc initMissingCatalogLocked[T](
     col: Collection[T], autoSyncIndexes: bool
 ): Result[void, CowError] =
-  let recCount = ?col.vol.countTuple(col.dataPrefix)
-  if recCount > 0 and col.indexes.len > 0 and not autoSyncIndexes:
+  let hasRecs = ?col.hasAnyRecordsLocked()
+  if hasRecs and col.indexes.len > 0 and not autoSyncIndexes:
     return err(
       cowErr(
         cowSchemaMismatch,
@@ -836,21 +898,22 @@ proc initMissingCatalogLocked[T](
     nextGen: col.maxExistingIndexGenLocked(),
   )
   var createdShadowPrefixes: seq[string]
-  if recCount == 0:
+  if not hasRecs:
     for d in col.indexes:
       inc cat.nextGen
       cat.entries.add(newCatEntry(d, cat.nextGen))
   else:
-    # Build all shadow generations first; only write catalog once all succeed.
+    # Build all shadow generations in one primary scan; only write catalog once all succeed.
+    var targets = newSeqOfCap[ShadowBuildTarget](col.indexes.len)
     for i, d in col.indexes:
       inc cat.nextGen
       let newGen = cat.nextGen
-      let rr = col.buildShadowIndexLocked(i, newGen, flushNow = false, sync = true)
-      if rr.isErr:
-        col.deletePrefixesBestEffortLocked(createdShadowPrefixes, flushNow = false, sync = false)
-        return err(rr.error)
+      targets.add((i, newGen))
       createdShadowPrefixes.add(indexGenPrefix(col.idxBasePrefix, d.name, newGen))
       cat.entries.add(newCatEntry(d, newGen))
+    let rr = col.buildShadowIndexesLocked(targets, flushNow = false, sync = true)
+    if rr.isErr:
+      return err(rr.error)
   sortCatalogEntries(cat.entries)
   # Commit at the epoch of the lock, as every other catalog write does.
   var catBatch: WriteBatch
@@ -858,7 +921,7 @@ proc initMissingCatalogLocked[T](
   let pr = col.commitLocked(catBatch, flushNow = false, sync = true)
   if pr.isErr:
     if createdShadowPrefixes.len > 0:
-      col.deletePrefixesBestEffortLocked(createdShadowPrefixes, flushNow = false, sync = false)
+      col.deletePrefixesBestEffortLocked(createdShadowPrefixes, flushNow = false, sync = true)
     return err(pr.error)
   # This open created the catalog, so it already wrote: remove index
   # generations that a lost catalog left behind.
@@ -879,29 +942,25 @@ proc rebuildCatalogIndexesLocked[T](
     sync: bool,
 ): Result[int, CowError] =
   ## Crash-atomic multi-index shadow-generation rebuild + catalog swap:
-  ## 1. Builds every required shadow generation without touching `catalogKey` or old indexes.
+  ## 1. Builds every required shadow generation in ONE primary record scan.
   ## 2. Publishes `finalCat` and removes replaced/dropped prefixes in ONE `WriteBatch`.
   var nextGen = max(cat.nextGen, col.maxExistingIndexGenLocked())
   var finalCat = IndexCatalog(formatVer: CatalogFormatVersion, nextGen: nextGen)
   var oldPrefixesToDrop: seq[string]
   var createdShadowPrefixes: seq[string]
-  var total = 0
+  var targets: seq[ShadowBuildTarget]
   for i, d in col.indexes:
     let pos = if mode == crmMigrateFull: -1 else: findCatEntry(cat, d.name)
     if mode == crmMigrate and pos >= 0 and catEntryMatches(cat.entries[pos], d):
       finalCat.entries.add(cat.entries[pos])
     else:
       inc nextGen
-      let rr = col.buildShadowIndexLocked(i, nextGen, flushNow = flushNow, sync = sync)
-      if rr.isErr:
-        # Catalog and all old indexes remain untouched; scrub prior shadow builds too.
-        col.deletePrefixesBestEffortLocked(createdShadowPrefixes, flushNow = flushNow, sync = sync)
-        return err(rr.error)
+      targets.add((i, nextGen))
       createdShadowPrefixes.add(indexGenPrefix(col.idxBasePrefix, d.name, nextGen))
-      total += rr.value
       finalCat.entries.add(newCatEntry(d, nextGen))
       if pos >= 0:
         oldPrefixesToDrop.add(indexGenPrefix(col.idxBasePrefix, d.name, cat.entries[pos].gen))
+  let total = ?col.buildShadowIndexesLocked(targets, flushNow = flushNow, sync = sync)
   finalCat.nextGen = nextGen
   sortCatalogEntries(finalCat.entries)
 
@@ -1010,6 +1069,11 @@ proc openCollectionImpl[T](
 
   var normCodec = codec
   normCodec.maxRecordBytes = max(0, codec.maxRecordBytes)
+  var hasUnique = false
+  for d in defs:
+    if d.unique:
+      hasUnique = true
+      break
   let col = Collection[T](
     vol: vol,
     namespace: namespace,
@@ -1019,6 +1083,7 @@ proc openCollectionImpl[T](
     sequenceKey: nsEnc & encodeString(ColSequenceTag),
     codec: normCodec,
     indexes: defs,
+    hasUnique: hasUnique,
     nsLock: nsLock,
     readOnly: readOnly or vol.isReadOnly(),
   )
@@ -1127,6 +1192,7 @@ proc dropCollection*[T](col: Collection[T], flushNow = false, sync = true): Resu
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
+  ?col.vol.validateSyncFlag(sync)
   withColWriteLock(col):
     discard ?col.resolveActivePrefixesLocked()
     var batch: WriteBatch
@@ -1134,6 +1200,7 @@ proc dropCollection*[T](col: Collection[T], flushNow = false, sync = true): Resu
     let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
     col.catCacheValid = false
     col.catCachePrefixes.setLen(0)
+    col.seqHintValid = false
     if cr.isErr:
       return err(cr.error)
     return ok()
@@ -1148,6 +1215,7 @@ proc cleanupOrphanGenerations*[T](
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
+  ?col.vol.validateSyncFlag(sync)
   withColWriteLock(col):
     discard ?col.resolveActivePrefixesLocked()
     let cat = ?col.readLiveCatalog()

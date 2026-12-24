@@ -56,7 +56,7 @@ proc crash*(
 ): Result[void, CowError] =
   ## Deterministic power-loss fault injection: closes open handles and
   ## optionally appends a torn partial record frame to `corruptSegId` (or the
-  ## latest unsealed segment when `corruptSegId == 0`), so `iterRecords`
-  ## recovery runs. Fires `SegmentHooks.onCrash`. A read-only store returns
+  ## latest unsealed segment when `corruptSegId == 0`), so tests can run
+  ## `recoverSegment`. Fires `SegmentHooks.onCrash`. A read-only store returns
   ## `cowReadOnly`.
   crashImpl(s, corruptSegId, corruptTail)

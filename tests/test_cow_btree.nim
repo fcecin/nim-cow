@@ -1,6 +1,6 @@
 import std/[algorithm, os, random, tables, unittest]
 import ../cow
-import ../cow/btree
+import ../cow/private/btree
 import ../cow/testing
 
 suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
@@ -97,6 +97,11 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
           expRev.reverse()
           check rev == expRev
           check bt.countRange(hasStart = true, startKey = lo, hasStop = true, stopKey = hi) == expected.len
+          check bt.countRange(hasStart = true, startKey = lo) ==
+            bt.scanRange(hasStart = true, startKey = lo).len
+          check bt.countRange(hasStop = true, stopKey = hi) ==
+            bt.scanRange(hasStop = true, stopKey = hi).len
+          check bt.verifySubtreeCounts()
 
           var streamed: seq[(string, int)]
           bt.forEachRange(
@@ -113,6 +118,8 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
           check streamed == expRev[0 ..< wantLim]
 
         check bt.len == refMap.len
+        if (step and 31) == 0:
+          check bt.verifySubtreeCounts()
 
       var allKeys: seq[string]
       for k in refMap.keys:
@@ -121,6 +128,7 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
       for k in allKeys:
         check bt.del(k)
       check bt.len == 0
+      check bt.verifySubtreeCounts()
       var mk: string
       var mv: int
       check not bt.minEntry(mk, mv)
@@ -139,7 +147,7 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
     defer:
       v.close()
 
-    check not v.exists("sds/ch1/001")
+    check not v.exists("sds/ch1/001").get()
     v.put("sds/ch1/001", cowBytes("m1")).get()
     check v.stat("sds/ch1/001").get().version == 1
     v.put("sds/ch1/001", cowBytes("m1-v2")).get()
@@ -170,7 +178,7 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
 
     check v.countPrefix("sds/ch1/").get() == 1
     check v.readString(v.lookup("sds/ch1/fresh").get()).get() == "after-clear"
-    check v.exists("sds/ch2/001")
+    check v.exists("sds/ch2/001").get()
 
     # Auto-compaction keeps WAL bounded on disk!
     for i in 0 ..< 40:
@@ -201,9 +209,9 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
     vr.put("unflushed", "drop-me").get()
     let cr = vr.crash(corruptTail = true).get()
     check cr.truncatedTail
-    check not vr.exists("k/1")
-    check not vr.exists("k/2")
-    check not vr.exists("unflushed")
+    check not vr.exists("k/1").get()
+    check not vr.exists("k/2").get()
+    check not vr.exists("unflushed").get()
     check vr.readString(vr.lookup("keep").get()).get() == "z"
 
   test "Persistent CoW BTree snapshot isolation, exact refcount conservation, and cursor safety after clear":
@@ -279,14 +287,17 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
         else:
           if snaps.len > 0:
             let idx = rng.rand(0 ..< snaps.len)
-            # Verify snapshot contents match its exact frozen oracle!
+            # Verify snapshot contents and subtree counts match its exact frozen oracle!
             check snaps[idx].tree.len == snaps[idx].oracle.len
+            check snaps[idx].tree.verifySubtreeCounts()
             for okKey, okVal in snaps[idx].oracle.pairs:
               var got = 0
               check snaps[idx].tree.tryGet(okKey, got)
               check got == okVal
             snaps[idx].tree.clearCow(ctx, onRelease)
             snaps.del(idx)
+        if (step and 63) == 0:
+          check live.verifySubtreeCounts()
 
       # Release all remaining snapshots and live tree -> refcounts must hit exact 0!
       for i in 0 ..< snaps.len:
@@ -318,3 +329,124 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
       orphanCur.close()
       check not orphanCur.valid
     runCowBTreeTest()
+
+  test "Right-biased ascending splits (~97% fill), exact node counters, and mutating forEachRange (P03-08, A01-02)":
+    proc runRightBiasedTest() =
+      var t = initBTree[string, int]()
+      const N = 10_000
+      for i in 0 ..< N:
+        var key = "k" & $i
+        while key.len < 8:
+          key.insert("0", 1)
+        discard t.put(key, i)
+      check t.len == N
+      # Right-biased splits pack ~30/31 keys per leaf (~334 leaves vs ~650 at 50% fill).
+      check t.leafNodeCount > 0 and t.leafNodeCount < 400
+      check t.internalNodeCount > 0 and t.internalNodeCount < 30
+      # Delete 5,000 keys and verify exact live len & non-negative counters.
+      for i in 0 ..< N:
+        if (i and 1) == 0:
+          var key = "k" & $i
+          while key.len < 8:
+            key.insert("0", 1)
+          check t.del(key)
+      check t.len == N div 2
+      check t.leafNodeCount > 0
+      # Mutating the tree inside forEachRange must iterate a pinned snapshot safely.
+      var seen = 0
+      let tp = addr t
+      let sp = addr seen
+      t.forEachRange(
+        proc(k: string, v: int): bool {.gcsafe, raises: [].} =
+          inc sp[]
+          discard tp[].del(k)
+          true,
+        hasStart = true,
+        startKey = "k0000000",
+        hasStop = true,
+        stopKey = "k0000100",
+      )
+      check seen == 50
+      check t.len == (N div 2) - 50
+      t.clear()
+      check t.len == 0 and t.leafNodeCount == 0 and t.internalNodeCount == 0
+    runRightBiasedTest()
+
+  test "B01-01: descending groups of ascending keys do not make one leaf per group":
+    proc runDescendingGroups() =
+      const
+        Lows = 30
+        Groups = 1_000
+      var t = initBTree[string, int]()
+      for i in 0 ..< Lows:
+        check not t.put("a" & $(10 + i), i)
+      for g in 0 ..< Groups:
+        let group = "s" & $(99_999 - g)
+        check not t.put(group & "/a", g)
+        check not t.put(group & "/b", g)
+      check t.len == Lows + 2 * Groups
+      check t.leafNodeCount < 200
+
+      var prev = ""
+      var seen = 0
+      for k in t.keys:
+        check prev < k
+        prev = k
+        inc seen
+      check seen == t.len
+
+      for g in 0 ..< Groups:
+        check t.del("s" & $(99_999 - g) & "/a")
+        check t.del("s" & $(99_999 - g) & "/b")
+      for i in 0 ..< Lows:
+        check t.del("a" & $(10 + i))
+      check t.len == 0 and t.leafNodeCount == 0 and t.internalNodeCount == 0
+      check t.verifySubtreeCounts()
+    runDescendingGroups()
+
+  test "P03-18: O(log N) subtree count boundaries across multi-level tree (internal keys, missing keys, snapshots)":
+    proc runSubtreeRankBoundaries() =
+      var t = initBTree[string, int]()
+      const N = 4_000
+      for i in 0 ..< N:
+        var k = "k" & $i
+        while k.len < 6:
+          k.insert("0", 1)
+        check not t.put(k, i)
+      check t.verifySubtreeCounts()
+      let snap = t.cloneShallow()
+
+      # Exact matches at every index (exercises both leaf keys and internal separator keys!),
+      # keys strictly between existing keys, and out-of-range bounds.
+      for i in [0, 1, 15, 16, 30, 31, 32, 255, 512, 1024, 2000, 3999]:
+        var k = "k" & $i
+        while k.len < 6:
+          k.insert("0", 1)
+        check t.countRange(hasStop = true, stopKey = k) == i
+        check t.countRange(hasStart = true, startKey = k) == N - i
+        check t.countRange(hasStart = true, startKey = k, hasStop = true, stopKey = k) == 0
+        check t.countRange(hasStart = true, startKey = k, hasStop = true, stopKey = k & "\x00") == 1
+        check t.countRange(hasStart = true, startKey = k & "\x00", hasStop = true, stopKey = "k99999") == N - i - 1
+
+      check t.countRange(hasStop = true, stopKey = "k00000") == 0
+      check t.countRange(hasStart = true, startKey = "k03999") == 1
+      check t.countRange(hasStart = true, startKey = "k04000") == 0
+      check t.countRange(hasStart = true, startKey = "k01000", hasStop = true, stopKey = "k03000") == 2000
+      check t.countRange(hasStart = true, startKey = "k03000", hasStop = true, stopKey = "k01000") == 0
+
+      # Overwrites and deletes must keep live and snapshot subtree counts independent and exact.
+      for i in 0 ..< N:
+        var k = "k" & $i
+        while k.len < 6:
+          k.insert("0", 1)
+        if (i mod 3) == 0:
+          check t.del(k)
+        else:
+          check t.put(k, i * 10) # overwrite must NOT change subtreeCount
+      check t.verifySubtreeCounts()
+      check snap.verifySubtreeCounts()
+      check snap.countRange(hasStart = true, startKey = "k01000", hasStop = true, stopKey = "k03000") == 2000
+      check t.countRange(hasStart = true, startKey = "k01000", hasStop = true, stopKey = "k03000") == 1334
+      check t.countRange(hasStart = true, startKey = "k01000", hasStop = true, stopKey = "k03000") ==
+        t.scanRange(hasStart = true, startKey = "k01000", hasStop = true, stopKey = "k03000").len
+    runSubtreeRankBoundaries()

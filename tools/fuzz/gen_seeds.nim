@@ -103,9 +103,9 @@ proc main() =
     let d = base / "work_seg" / "seed_seg"
     if dirExists(d): removeDir(d)
     createDir(d)
-    let s = openSegmentStore(d).get()
-    discard s.append(1'u64, cowBytes("first-record-payload"), sync = true).get()
-    discard s.append(1'u64, cowBytes("second-record"), sync = true).get()
+    let s = openSegmentStore(d, SegmentStoreConfig(durability: durSync)).get()
+    discard s.append(1'u64, cowBytes("first-record-payload")).get()
+    discard s.append(1'u64, cowBytes("second-record")).get()
     s.sealIndex(1'u64, cowBytes("my-sealed-index-bytes"), sync = true).get()
     s.writeMeta("m", cowBytes("meta-payload"), sync = true).get()
     s.close()

@@ -54,14 +54,21 @@ type VolumeConfig* = object
     ## the exclusive `<dir>/.lock`, the frame checksums and the checks at open
     ## and export.
   maxBytes*: uint64 = 0'u64
-    ## Limit of live block payload bytes in RAM (`cowFull`). `0` means no limit.
+    ## Hard RAM quota enforced against `CowStats.estimatedRamBytes` (`cowFull`
+    ## when a write, batch, transaction, or recovery would exceed it). Includes
+    ## block payloads, block headers, arena slot tables, heap keys, B-tree
+    ## nodes, and pending/RAM-WAL buffers. `0` means no limit.
   maxKeys*: uint64 = 0'u64
     ## Limit of live keys, also for 0-byte values and `Collection[T]` index
     ## entries (`cowFull`). `0` means no limit.
   autoCompactWalBytes*: int64 = 16 * 1024 * 1024
     ## After a flush, runs a non-blocking `compact()` when `walBytes` reaches
-    ## `max(autoCompactWalBytes, liveBytes * autoCompactRatio)`. `0` turns it
-    ## off. A read-only open ignores it.
+    ## `max(autoCompactWalBytes, estimatedSnapshotBytes * autoCompactRatio)`.
+    ## The compaction runs on the thread whose write reached the limit, and that
+    ## call returns after the snapshot is on disk; other threads continue
+    ## unblocked. On a single-threaded event loop, set `0`, poll
+    ## `needsCompact()`, and call `compact()` on a worker thread. A read-only
+    ## open ignores it.
   autoCompactRatio*: int = 2
     ## See `autoCompactWalBytes`. `0` makes `autoCompactWalBytes` the only
     ## threshold.
@@ -71,23 +78,24 @@ type VolumeConfig* = object
     ## only the leader. Woken writers can then join the next `fsync`. `0`
     ## turns the wait off.
   hooks*: VolumeHooks
-    ## Layer 0 callback table (or `VolumeMux.toHooks()`). The open takes
+    ## Layer 0 callback table (or `chainVolumeHooks(...)`). The open takes
     ## ownership at the call. If the open or `onAttach` fails, it runs
     ## `hooks.onDestroy(hooks.ctx)`. Thus do not give one hook table to two
     ## opens.
 
 func defaultVolumeConfig*(): VolumeConfig =
   ## Returns the defaults of a disk volume. They set `durSync`, `createDir`,
-  ## `verifyOnRead`, auto-compaction at 16 MiB of WAL, and no hooks.
+  ## `verifyOnRead`, auto-compaction at `max(16 MiB, 2 * estimated snapshot size)`,
+  ## and no hooks.
   VolumeConfig()
 
 func defaultMemoryVolumeConfig*(): VolumeConfig =
   ## Returns the defaults of a RAM volume. They are the defaults of
   ## `defaultVolumeConfig` with `durMemory`, so the volume keeps no WAL. Set
   ## `durability = durManual` for a WAL in RAM, which `crash()`,
-  ## `exportFrames` and `applyFrames` use. The 16 MiB auto-compaction then
-  ## moves the WAL into a snapshot in RAM, so the WAL does not grow without
-  ## limit.
+  ## `exportFrames` and `applyFrames` use. Auto-compaction at
+  ## `max(16 MiB, 2 * estimated snapshot size)` then moves the WAL into a
+  ## snapshot in RAM, so the WAL does not grow without limit.
   VolumeConfig(durability: durMemory)
 
 proc volumeConfigError(dir: string, cfg: VolumeConfig, recovering: bool): string =
@@ -113,7 +121,6 @@ proc destroyVolumeResourcesLocked(st: ptr VolumeState) {.gcsafe.} =
   releaseDirLock(st.dirLock)
   st.entries.clear()
   clearSnapshotsLocked(st)
-  st.scratchSlots.clear()
   st.pendingOps.clear()
   st.walFrameIndex.clear()
   st.arena.resetAll()
@@ -236,8 +243,10 @@ proc openVolume*(dir: string, cfg = defaultVolumeConfig()): Result[Volume, CowEr
   ## any use.
   ##
   ## With the default `cfg`, each write is durable when it returns (`durSync`),
-  ## the WAL is compacted into `snapshot.cow` at 16 MiB, and `close()` flushes
-  ## and syncs. See `VolumeConfig` for each option.
+  ## the WAL auto-compacts into `snapshot.cow` at
+  ## `max(16 MiB, 2 * estimated snapshot size)` (set `autoCompactRatio = 0` for
+  ## a strict 16 MiB limit), and `close()` flushes and syncs. See `VolumeConfig`
+  ## for each option.
   ##
   ## An empty `dir` gives `cowInvalidArg`. Use `openMemoryVolume` for a RAM
   ## volume. A damaged WAL frame with an intact frame after it gives
@@ -292,7 +301,7 @@ proc wipeVolumeDir*(dir: string): Result[void, CowError] =
   if dir.len == 0:
     return err(volEmptyDirErr())
   let absDir = ?resolveAbsPath(dir)
-  if not dirExists(absDir):
+  if not ?dirExistsStrict(absDir):
     return ok()
   let walFiles = [walPath(absDir), walTmpPath(absDir), snapTmpPath(absDir), rollbackTmpPath(absDir)]
   let snapFiles = [snapPath(absDir), rollbackPath(absDir)]
@@ -318,18 +327,6 @@ proc wipeVolumeDir*(dir: string): Result[void, CowError] =
     ?unlinkFileSafe(path, syncDir = false)
   ?fsyncDir(absDir)
   ok()
-
-proc enterExternalHookScope*(v: Volume) {.inline, gcsafe.} =
-  ## Internal helper used by `VolumeMux` around live `onAttach`/`onClose` so
-  ## callbacks invoking `v.close()` concurrently with another closer are
-  ## recognized as re-entrant without skewing `activeHookCalls` drain counts.
-  if not v.raw.isNil:
-    tlsPushHookRaw(v.raw, counted = false)
-
-proc leaveExternalHookScope*(v: Volume) {.inline, gcsafe.} =
-  ## Pairs with `enterExternalHookScope`.
-  if not v.raw.isNil:
-    tlsPopHookRaw()
 
 func needsCloseFlushLocked(st: ptr VolumeState): bool {.inline.} =
   not st.readOnly and st.trackWal and (st.pendingOps.count > 0 or st.walPoisoned or
@@ -393,16 +390,30 @@ proc finalizeVolumeClose(
       release(st.writeLock)
     var doFinalFlush = false
     withLock st.lock:
-      doFinalFlush = (flushFirst or st.closeFlushRequested) and needsCloseFlushLocked(st)
+      let needsFlush = needsCloseFlushLocked(st)
+      doFinalFlush = (flushFirst or st.closeFlushRequested) and needsFlush
+      if not needsFlush:
+        # An `onClose` hook made every write durable (`flush` or `compact`),
+        # repairing any earlier flush error of this close.
+        flushErr = Opt.none(CowError)
     if doFinalFlush:
-      let fr = flushUnderWriteLock(st, sync = true)
-      if fr.isErr and flushErr.isNone:
+      let fr = sealForCloseUnderWriteLock(st)
+      if fr.isOk:
+        # Every write is now durable on disk, repairing any earlier flush error.
+        flushErr = Opt.none(CowError)
+      elif flushErr.isNone:
         flushErr = Opt.some(fr.error)
     withLock st.lock:
       # Never let a hook close error mask a real WAL durability flushFirst error.
       finalErr = if flushErr.isSome: flushErr else: closeErr
       if finalErr.isSome:
         st.closeErr.setError(finalErr.get())
+      if not st.readOnly and st.dir.len > 0 and st.trackWal and finalErr.isNone and
+          not st.walPoisoned and st.walSynced and st.walDirSynced and
+          st.pendingOps.count == 0 and st.durableFrameSeq == st.writtenFrameSeq:
+        # Proven clean, synced close: record `(walSize, writtenFrameSeq)` in
+        # `.lock` so the next exclusive open can skip the full WAL rewrite.
+        writeDirLockCleanMarker(st.dirLock, st.walSize, st.writtenFrameSeq)
       st.closed = true
       # A `verify` disk scrub sees `closed` and closes its files, so no handle
       # of this volume stays open on disk (including Windows).
@@ -432,13 +443,28 @@ proc closeImpl(v: Volume, flushFirst: bool): Result[void, CowError] {.gcsafe.} =
     dropVolumeRef(st)
   if not ?claimVolumeCloseSlot(st, flushFirst):
     return ok()
-  withLock st.lock:
-    drainOtherHooksLocked(st)
 
   var runOnClose = false
   var preFlushEvents: VolumeHookEvents
   var reservedPreHooks = false
   var flushErr = Opt.none(CowError)
+  if flushFirst:
+    # Flush buffered writes before waiting for any in-flight compaction or hook
+    # drain so a shutdown under a tight SIGTERM grace period never drops data.
+    withLock st.writeLock:
+      var early = false
+      withLock st.lock:
+        early = not st.readOnly and st.trackWal and st.dir.len > 0 and
+          not st.walPoisoned and st.pendingOps.count > 0 and canPreFlushLocked(st)
+      if early:
+        let fr = flushUnderWriteLock(
+          st, sync = true, allowAutoCompact = false, outEvents = addr preFlushEvents
+        )
+        if fr.isErr:
+          flushErr = Opt.some(fr.error)
+  withLock st.lock:
+    drainOtherHooksLocked(st)
+
   if flushFirst:
     acquireWriteLockWaitCompact(st)
     block preFlushBlock:
@@ -448,8 +474,11 @@ proc closeImpl(v: Volume, flushFirst: bool): Result[void, CowError] {.gcsafe.} =
       withLock st.lock:
         doPreFlush = needsCloseFlushLocked(st)
       if doPreFlush:
-        let fr = flushUnderWriteLock(st, sync = true, outEvents = addr preFlushEvents)
-        if fr.isErr:
+        let fr = sealForCloseUnderWriteLock(st, addr preFlushEvents)
+        if fr.isOk:
+          # Every write is now durable on disk, repairing any early flush error.
+          flushErr = Opt.none(CowError)
+        elif flushErr.isNone:
           flushErr = Opt.some(fr.error)
       withLock st.lock:
         if (preFlushEvents.flush.isSome and not st.hooks.onFlush.isNil) or
@@ -477,9 +506,22 @@ proc closeImpl(v: Volume, flushFirst: bool): Result[void, CowError] {.gcsafe.} =
 
   finalizeVolumeClose(st, flushFirst, flushErr, closeErr)
 
+proc isDiscardClosing*(v: Volume): bool {.gcsafe.} =
+  ## Internal for `cow/hooks`: returns `true` when `v` is executing a discard
+  ## close (`closeDiscard`, `closeDiscardChecked`, or handle destruction with
+  ## `flushFirst = false`) so built-in flush policies do not persist writes the
+  ## caller explicitly discarded.
+  if v.raw.isNil:
+    return true
+  withLock v.raw.lock:
+    result = v.raw.closeState == csClosed or
+      (v.raw.closeState == csClosing and not v.raw.closeFlushRequested)
+
 proc closeChecked*(v: Volume, flushFirst = true): Result[void, CowError] {.gcsafe.} =
   ## Closes `v` and returns the first flush or `onClose` error (a flush error
-  ## takes precedence because it may indicate unpersisted writes).
+  ## takes precedence because it may indicate unpersisted writes). A transient
+  ## early-flush error is cleared if a later flush or compaction during the
+  ## same close makes every write durable.
   ##
   ## With `flushFirst = true`, writes any buffered `durManual` mutations into a
   ## WAL frame and syncs any unsynced frames (`durBuffered` or
@@ -518,26 +560,6 @@ proc closeVolumeRawFromDestroy(st: ptr VolumeState) {.gcsafe.} =
 
 # --- Telemetry & memory estimation (`stats`) ---------------------------------
 
-const AllocOverheadBytes = 16'u64
-  ## Estimated per-allocation libc header overhead on 64-bit platforms.
-
-proc estimatedRamBytesLocked(st: ptr VolumeState): uint64 {.gcsafe.} =
-  ## Computes `CowStats.estimatedRamBytes`. The caller holds `st.lock`.
-  result = st.arena.liveBytes
-  result += uint64(st.arena.liveBlocks) * (uint64(sizeof(BlockHeader)) + AllocOverheadBytes)
-  result += uint64(st.arena.slots.cap) * uint64(sizeof(BlockSlot))
-  result += uint64(st.arena.freeSlots.cap) * uint64(sizeof(uint32))
-  # Each key has its own heap allocation. Every non-root B-tree node holds at
-  # least `BTreeOrder - 1` keys, so `keys div (BTreeOrder - 1) + 1` upper-bounds
-  # the live node count when no snapshot retains old nodes.
-  let keys = uint64(st.entries.len)
-  result += uint64(st.entries.keyBytes) + keys * AllocOverheadBytes
-  if keys > 0'u64:
-    let nodes = keys div uint64(BTreeOrder - 1) + 1'u64
-    result += nodes * (uint64(sizeof(BTreeNodeObj[string, LiveEntry])) + AllocOverheadBytes)
-  result += uint64(st.pendingOps.buf.cap) + uint64(st.ramWal.cap) + uint64(st.ramSnap.cap)
-  result += uint64(st.walFrameIndex.cap) * uint64(sizeof(WalFrameIndexEntry))
-
 proc stats*(v: Volume): CowStats =
   ## Returns the metrics and the counters of `v` (see `CowStats`), read
   ## under one lock.
@@ -545,6 +567,21 @@ proc stats*(v: Volume): CowStats =
     return
   withLock v.raw.lock:
     let isDisk = v.raw.dir.len > 0
+    var oldestAgeMs = 0'i64
+    var oldestSeq = 0'u64
+    if v.raw.liveSnapshotCount > 0:
+      let nowNs = getMonoTime().ticks
+      var foundOldest = false
+      var minTicks = 0'i64
+      for i in 0 ..< v.raw.snapshots.len:
+        let sd = v.raw.snapshots[i].data
+        if not sd.isNil and not sd.releasedByUser:
+          if not foundOldest or sd.openedAtNs < minTicks:
+            foundOldest = true
+            minTicks = sd.openedAtNs
+            oldestSeq = sd.frameSeq
+      if foundOldest and nowNs >= minTicks:
+        oldestAgeMs = (nowNs - minTicks) div 1_000_000'i64
     result = CowStats(
       liveKeys: v.raw.entries.len,
       liveBlocks: v.raw.arena.liveBlocks,
@@ -552,7 +589,8 @@ proc stats*(v: Volume): CowStats =
       maxBytes: v.raw.arena.maxBytes,
       maxKeys: v.raw.maxKeys,
       liveSnapshots: v.raw.liveSnapshotCount,
-      pinnedScratch: v.raw.scratchSlots.len,
+      oldestSnapshotAgeMs: oldestAgeMs,
+      oldestSnapshotSeq: oldestSeq,
       pendingOps: v.raw.pendingOps.count,
       pendingBytes: int64(v.raw.pendingOps.buf.len),
       writtenFrameSeq: v.raw.writtenFrameSeq,
@@ -576,6 +614,7 @@ proc stats*(v: Volume): CowStats =
   result.flushCount = c.flushes.load(moRelaxed)
   result.fsyncCount = c.fsyncs.load(moRelaxed)
   result.compactCount = c.compactions.load(moRelaxed)
+  result.autoCompactFailures = c.autoCompactFailures.load(moRelaxed)
   result.txCommits = c.txCommits.load(moRelaxed)
   result.txConflicts = c.txConflicts.load(moRelaxed)
   result.groupCommitBatches = c.groupCommitBatches.load(moRelaxed)

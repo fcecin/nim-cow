@@ -154,7 +154,7 @@ func crc32cHasHardware*(): bool =
   else:
     cHasHwCrc32c() != 0
 
-func crc32SoftwareUpdate*(crc: uint32, data: ptr UncheckedArray[byte], len: int): uint32 =
+func crc32cSoftwareUpdate*(crc: uint32, data: ptr UncheckedArray[byte], len: int): uint32 =
   ## Pure-Nim slicing-by-8 Castagnoli CRC32C accumulator update over `len` bytes.
   if len <= 0:
     return crc
@@ -186,61 +186,41 @@ func crc32SoftwareUpdate*(crc: uint32, data: ptr UncheckedArray[byte], len: int)
     inc i
   c
 
-func crc32SoftwareUpdate*(crc: uint32, data: openArray[byte]): uint32 {.inline.} =
+func crc32cSoftwareUpdate*(crc: uint32, data: openArray[byte]): uint32 {.inline.} =
   ## Pure-Nim slicing-by-8 Castagnoli CRC32C accumulator update over `data`.
   if data.len == 0:
     return crc
-  crc32SoftwareUpdate(crc, cast[ptr UncheckedArray[byte]](unsafeAddr data[0]), data.len)
+  crc32cSoftwareUpdate(crc, cast[ptr UncheckedArray[byte]](unsafeAddr data[0]), data.len)
 
-func crc32Update*(crc: uint32, data: ptr UncheckedArray[byte], len: int): uint32 =
+func crc32cUpdate*(crc: uint32, data: ptr UncheckedArray[byte], len: int): uint32 =
   ## Updates a running inverted Castagnoli CRC32C accumulator over `len` raw bytes.
   if len <= 0:
     return crc
   when nimvm:
-    return crc32SoftwareUpdate(crc, data, len)
+    return crc32cSoftwareUpdate(crc, data, len)
   else:
     var c = crc
     if cTryHwCrc32c(addr c, data, csize_t(len)) != 0:
       return c
-    crc32SoftwareUpdate(crc, data, len)
+    crc32cSoftwareUpdate(crc, data, len)
 
-func crc32Update*(crc: uint32, data: openArray[byte]): uint32 {.inline.} =
+func crc32cUpdate*(crc: uint32, data: openArray[byte]): uint32 {.inline.} =
   ## Updates a running inverted Castagnoli CRC32C accumulator (start from
   ## `0xFFFFFFFF'u32`, finalize with `not crc`) over `data`.
   if data.len == 0:
     return crc
-  crc32Update(crc, cast[ptr UncheckedArray[byte]](unsafeAddr data[0]), data.len)
+  crc32cUpdate(crc, cast[ptr UncheckedArray[byte]](unsafeAddr data[0]), data.len)
 
-func crc32*(data: openArray[byte]): uint32 {.inline.} =
+func crc32c*(data: openArray[byte]): uint32 {.inline.} =
   ## Computes the Castagnoli CRC32C (RFC 3720) checksum of `data`.
-  not crc32Update(Crc32Init, data)
+  not crc32cUpdate(Crc32Init, data)
 
-func crc32*(data: ptr UncheckedArray[byte], len: int): uint32 {.inline.} =
+func crc32c*(data: ptr UncheckedArray[byte], len: int): uint32 {.inline.} =
   ## Computes the Castagnoli CRC32C (RFC 3720) checksum of `len` raw bytes at `data`.
-  not crc32Update(Crc32Init, data, len)
+  not crc32cUpdate(Crc32Init, data, len)
 
-func crc32*(s: string): uint32 {.inline.} =
+func crc32c*(s: string): uint32 {.inline.} =
   ## Computes the Castagnoli CRC32C (RFC 3720) checksum of raw string bytes `s`.
   if s.len == 0:
     return 0'u32
-  not crc32Update(Crc32Init, cast[ptr UncheckedArray[byte]](unsafeAddr s[0]), s.len)
-
-func crc32cUpdate*(crc: uint32, data: ptr UncheckedArray[byte], len: int): uint32 {.inline.} =
-  ## Alias for `crc32Update` (Castagnoli CRC32C).
-  crc32Update(crc, data, len)
-
-func crc32cUpdate*(crc: uint32, data: openArray[byte]): uint32 {.inline.} =
-  ## Alias for `crc32Update` (Castagnoli CRC32C).
-  crc32Update(crc, data)
-
-func crc32c*(data: openArray[byte]): uint32 {.inline.} =
-  ## Alias for `crc32` (Castagnoli CRC32C).
-  crc32(data)
-
-func crc32c*(data: ptr UncheckedArray[byte], len: int): uint32 {.inline.} =
-  ## Alias for `crc32` (Castagnoli CRC32C).
-  crc32(data, len)
-
-func crc32c*(s: string): uint32 {.inline.} =
-  ## Alias for `crc32` (Castagnoli CRC32C).
-  crc32(s)
+  not crc32cUpdate(Crc32Init, cast[ptr UncheckedArray[byte]](unsafeAddr s[0]), s.len)

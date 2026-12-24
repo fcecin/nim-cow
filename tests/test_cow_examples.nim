@@ -236,14 +236,12 @@ suite "example workflows behavioral regressions":
     defer:
       if dirExists(baseDir): removeDir(baseDir)
 
-    let volMux = newVolumeMux()
-    check volMux.add(coalescedFlush(maxOps = 64, maxBytes = 64 * 1024), name = "flusher", priority = 0).isOk
     let vol = openVolume(
       baseDir / "peers",
       VolumeConfig(
         durability: durManual,
         autoCompactWalBytes: 256 * 1024,
-        hooks: volMux.toHooks(),
+        hooks: coalescedFlush(maxOps = 64, maxBytes = 64 * 1024),
       ),
     ).get()
     defer: vol.close()
@@ -331,10 +329,7 @@ suite "example workflows behavioral regressions":
     check migrated.count().get() == 299
     check migrated.verifyCollection().isOk
 
-    let segs = openSegmentStore(
-      baseDir / "archive",
-      SegmentStoreConfig(hooks: syncOnRotate(syncOnClose = true)),
-    ).get()
+    let segs = openSegmentStore(baseDir / "archive").get()
     defer: segs.close()
 
     var maps: seq[SegmentZoneMap]

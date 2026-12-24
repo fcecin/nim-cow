@@ -13,7 +13,7 @@ import ./private/endian
 
 export results
 
-const CowVersion* = "0.1.0"
+const CowVersion* = "0.2.0"
   ## Version of the `nim-cow` package and of its on-disk format family.
 
 when not (defined(gcArc) or defined(gcOrc) or defined(gcAtomicArc)):
@@ -100,18 +100,30 @@ type
     fSlot: uint32
     fSnap: uint64
 
+  OpenSnapshotInfo* = object
+    ## Diagnostic summary of one live user `SnapId` returned by `openSnapshots()`.
+    ## Pass `snapId` to `releaseSnapshot(snapId)` to reclaim a leaked snapshot.
+    snapId*: SnapId
+    ageMs*: int64
+    frameSeq*: uint64
+    activeCursors*: int
+
   EntryMeta* = object
     ## Metadata for a live binary key in a `Volume`.
     handle*: BlockRef
     version*: uint64
+      ## Persisted, volume-wide monotonic modification revision assigned on
+      ## every key mutation (`put`, `patch`, `clone`, `inc`). Never resets
+      ## across deletes, compactions, or restarts, so `putIfVersion` and
+      ## `VolumeTx` are ABA-free even across delete-and-reclone.
     size*: uint32
     crc*: uint32
-    bindSeq*: uint64
-      ## Monotonic per-volume write tag assigned on every key mutation (`put`,
-      ## `patch`, `clone`, `link`, and on reload via open, `crash()`, or
-      ## snapshot install). Never repeats within an open volume, so it detects
-      ## delete-and-reclone ABA even if the block and version match. Transient
-      ## (not persisted on disk); compared by `putIfEntry` and `VolumeTx`.
+
+  CowKey* = string | uint64
+    ## Direct key type accepted by `Volume`, `WriteBatch`, `VolumeTx`, and
+    ## `Collection[T]` operations (`uint64` keys are encoded via big-endian
+    ## `cowKey(k)` so numeric order matches lexicographic byte order; use
+    ## explicit `cowKey(i)` for signed `int64` keys or fixed byte arrays).
 
   CowStats* = object
     ## Point-in-time `Volume` metrics captured atomically under one lock by
@@ -119,11 +131,14 @@ type
     ## at `0` on open and increase monotonically.
     liveKeys*: int
     liveBlocks*: int
-    liveBytes*: uint64 ## Payload bytes of the live blocks in RAM (the `maxBytes` quota counts them).
-    maxBytes*: uint64
+    liveBytes*: uint64 ## Payload bytes of the live blocks in RAM.
+    maxBytes*: uint64 ## Hard quota on `estimatedRamBytes` (`0` = unlimited).
     maxKeys*: uint64
     liveSnapshots*: int
-    pinnedScratch*: int
+    oldestSnapshotAgeMs*: int64
+      ## Age in milliseconds of the oldest open user snapshot (`0` when none).
+    oldestSnapshotSeq*: uint64
+      ## `writtenFrameSeq` at which the oldest open user snapshot was taken (`0` when none).
     pendingOps*: int
     pendingBytes*: int64
     writtenFrameSeq*: uint64 ## Last WAL frame written to `wal.cow` (synced or not).
@@ -152,6 +167,8 @@ type
       ## `fsync` calls on `wal.cow` that made frames durable; with group commit,
       ## a single call covers concurrent writes from multiple threads.
     compactCount*: uint64 ## Completed `compact()` and auto-compaction runs.
+    autoCompactFailures*: uint64
+      ## Failed automatic WAL compactions (e.g., `ENOSPC` / `EIO` / `cowBitRot`).
     txCommits*: uint64 ## Successful `VolumeTx` commits (including `transact`).
     txConflicts*: uint64 ## Aborted `VolumeTx` commits that failed with `cowVersionMismatch`.
     groupCommitBatches*: uint64
@@ -464,95 +481,46 @@ proc clear*(b: var WriteBatch) {.inline.} =
   ## Removes every staged operation from `b`, so that `b` can be reused.
   b.ops.setLen(0)
 
-proc put*(b: var WriteBatch, key: string, data: openArray[byte]) =
+template toRawKey*(key: CowKey): string =
+  ## Zero-copy key normalization for generic `CowKey` procs.
+  when key is string:
+    key
+  else:
+    cowKey(key)
+
+proc put*(b: var WriteBatch, key: CowKey, data: openArray[byte]) =
   ## Stages a `Put` operation inside `b`.
-  b.ops.add(WalOp(kind: CowOpKind.Put, key: key, data: @data))
+  b.ops.add(WalOp(kind: CowOpKind.Put, key: toRawKey(key), data: @data))
 
-proc put*(b: var WriteBatch, key: uint64, data: openArray[byte]) =
-  ## Stages a `Put` operation under big-endian binary key `cowKey(key)`.
-  b.put(cowKey(key), data)
-
-proc put*(b: var WriteBatch, key: int64, data: openArray[byte]) =
-  ## Stages a `Put` operation under signed order-preserving key `cowKey(key)`.
-  b.put(cowKey(key), data)
-
-proc put*(b: var WriteBatch, key: string, text: string) =
+proc put*(b: var WriteBatch, key: CowKey, text: string) =
   ## Stages a `Put` operation with raw string bytes.
-  b.ops.add(WalOp(kind: CowOpKind.Put, key: key, data: cowBytes(text)))
+  b.ops.add(WalOp(kind: CowOpKind.Put, key: toRawKey(key), data: cowBytes(text)))
 
-proc put*(b: var WriteBatch, key: uint64, text: string) =
-  ## Stages a `Put` operation with raw string bytes under big-endian `uint64` key.
-  b.ops.add(WalOp(kind: CowOpKind.Put, key: cowKey(key), data: cowBytes(text)))
-
-proc put*(b: var WriteBatch, key: int64, text: string) =
-  ## Stages a `Put` operation with raw string bytes under signed `int64` key.
-  b.ops.add(WalOp(kind: CowOpKind.Put, key: cowKey(key), data: cowBytes(text)))
-
-proc putVal*[T](b: var WriteBatch, key: string, val: T) =
+proc putVal*[T](b: var WriteBatch, key: CowKey, val: T) =
   ## Stages a `Put` of the raw bytes of POD value `val` (see `validatePodType`).
   requirePodType(T)
   withPodBytes(val, buf):
-    b.put(key, buf)
+    b.put(toRawKey(key), buf)
 
-proc putVal*[T](b: var WriteBatch, key: uint64, val: T) =
-  ## Stages a POD `Put` under big-endian `uint64` key `cowKey(key)`.
-  b.putVal(cowKey(key), val)
-
-proc putVal*[T](b: var WriteBatch, key: int64, val: T) =
-  ## Stages a POD `Put` under signed `int64` key `cowKey(key)`.
-  b.putVal(cowKey(key), val)
-
-proc patch*(b: var WriteBatch, key: string, offset: int, delta: openArray[byte]) =
+proc patch*(b: var WriteBatch, key: CowKey, offset: int, delta: openArray[byte]) =
   ## Stages a `Patch` operation at byte `offset` (validated atomically by `commit`).
   b.ops.add(
-    WalOp(kind: CowOpKind.Patch, key: key, offset: int64(offset), data: @delta)
+    WalOp(kind: CowOpKind.Patch, key: toRawKey(key), offset: int64(offset), data: @delta)
   )
 
-proc patch*(b: var WriteBatch, key: uint64, offset: int, delta: openArray[byte]) =
-  ## Stages a `Patch` operation under big-endian binary key `cowKey(key)`.
-  b.patch(cowKey(key), offset, delta)
-
-proc patch*(b: var WriteBatch, key: int64, offset: int, delta: openArray[byte]) =
-  ## Stages a `Patch` operation under signed `int64` key `cowKey(key)`.
-  b.patch(cowKey(key), offset, delta)
-
-proc patch*(b: var WriteBatch, key: string, offset: int, delta: string) =
+proc patch*(b: var WriteBatch, key: CowKey, offset: int, delta: string) =
   ## String convenience overload for staging a `Patch` operation inside `b`.
   b.ops.add(
-    WalOp(kind: CowOpKind.Patch, key: key, offset: int64(offset), data: cowBytes(delta))
+    WalOp(kind: CowOpKind.Patch, key: toRawKey(key), offset: int64(offset), data: cowBytes(delta))
   )
 
-proc patch*(b: var WriteBatch, key: uint64, offset: int, delta: string) =
-  ## String convenience overload for staging a `uint64`-keyed `Patch` operation.
-  b.patch(cowKey(key), offset, cowBytes(delta))
-
-proc patch*(b: var WriteBatch, key: int64, offset: int, delta: string) =
-  ## String convenience overload for staging an `int64`-keyed `Patch` operation.
-  b.patch(cowKey(key), offset, cowBytes(delta))
-
-proc clone*(b: var WriteBatch, srcKey, dstKey: string) =
+proc clone*(b: var WriteBatch, srcKey, dstKey: CowKey) =
   ## Stages an O(1) Copy-on-Write `reflink` clone from `srcKey` to `dstKey`.
-  b.ops.add(WalOp(kind: CowOpKind.Clone, key: srcKey, data: cowBytes(dstKey)))
+  b.ops.add(WalOp(kind: CowOpKind.Clone, key: toRawKey(srcKey), data: cowBytes(toRawKey(dstKey))))
 
-proc clone*(b: var WriteBatch, srcKey, dstKey: uint64) =
-  ## Stages an O(1) `reflink` clone between big-endian `uint64` keys.
-  b.clone(cowKey(srcKey), cowKey(dstKey))
-
-proc clone*(b: var WriteBatch, srcKey, dstKey: int64) =
-  ## Stages an O(1) `reflink` clone between signed `int64` keys.
-  b.clone(cowKey(srcKey), cowKey(dstKey))
-
-proc del*(b: var WriteBatch, key: string) =
+proc del*(b: var WriteBatch, key: CowKey) =
   ## Stages a `Del` operation inside `b`.
-  b.ops.add(WalOp(kind: CowOpKind.Del, key: key))
-
-proc del*(b: var WriteBatch, key: uint64) =
-  ## Stages a `Del` operation under big-endian binary key `cowKey(key)`.
-  b.del(cowKey(key))
-
-proc del*(b: var WriteBatch, key: int64) =
-  ## Stages a `Del` operation under signed `int64` key `cowKey(key)`.
-  b.del(cowKey(key))
+  b.ops.add(WalOp(kind: CowOpKind.Del, key: toRawKey(key)))
 
 proc delRange*(b: var WriteBatch, startKey, stopKey: string, hasStop = true) =
   ## Atomically deletes all keys in half-open byte range `[startKey, stopKey)`
@@ -577,11 +545,6 @@ proc delRange*(
 
 proc delRange*(b: var WriteBatch, startKey, stopKey: uint64) =
   ## Stages deletion of `uint64` keys in `[startKey, stopKey)` (byte range
-  ## `[cowKey(startKey), cowKey(stopKey))`).
-  b.delRange(cowKey(startKey), cowKey(stopKey))
-
-proc delRange*(b: var WriteBatch, startKey, stopKey: int64) =
-  ## Stages deletion of `int64` keys in `[startKey, stopKey)` (byte range
   ## `[cowKey(startKey), cowKey(stopKey))`).
   b.delRange(cowKey(startKey), cowKey(stopKey))
 

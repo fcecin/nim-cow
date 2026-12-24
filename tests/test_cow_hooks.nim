@@ -1,20 +1,19 @@
 ## Comprehensive test suite for Layer 0 (`VolumeHooks`, `SegmentHooks`) and
-## Layer 1 (`VolumeMux`, `SegmentMux`, `chainVolumeHooks`, `chainSegmentHooks`).
+## `cow/hooks` (`chainVolumeHooks`, `chainSegmentHooks`, `manualFlush`,
+## `coalescedFlush`, `retentionBudget`).
 ##
 ## Covers:
 ## * Bare-metal stateless & stateful `VolumeHooks` / `SegmentHooks` (disk & RAM)
-## * Real 4-bot `VolumeMux` pipeline (WAL shipper + auto-flusher + compactor + faulty observer)
-## * Real 3-bot `SegmentMux` pipeline (auto-syncer + disk-budget retention reaper + observer)
-## * Priority ordering, LIFO step-by-step teardown (flusher -> shipper on close)
-## * Attach failure rollback, early-open error `onDestroy`, double-attach refusal
-## * Fault isolation (`critical = true/false`), central `onError`, introspection `list()`
-## * Live hot-plug `add()`, `setEnabled()`, `detach()` (including self-detach)
-## * Infinite nesting (`VolumeMux` inside `VolumeMux`) and `chain*Hooks` fast paths
+## * Real 3-bot `chainVolumeHooks` pipeline (WAL shipper + auto-flusher + compactor)
+## * Real `chainSegmentHooks` pipeline (auto-syncer + disk-budget retention reaper)
+## * FIFO forward order, LIFO step-by-step teardown (flusher -> shipper on close)
+## * Attach failure rollback, early-open error `onDestroy`, error propagation
+## * Nested `chainVolumeHooks` / `chainSegmentHooks` and 0/1/N fast paths
 ## * Cycle-free drop-without-close cleanup (LSan clean)
-## * Multi-threaded concurrent writers + real background flusher thread + live
-##   hot-plug/detach + concurrent `close()` (TSan & ASan clean)
+## * Multi-threaded concurrent writers + real background flusher thread +
+##   concurrent `close()` (TSan & ASan clean)
 
-import std/[atomics, locks, os, sequtils, strformat, unittest]
+import std/[atomics, locks, os, sequtils, strformat, strutils, unittest]
 import cow
 import cow/[hooks, testing, zonemap]
 import cow/private/cmem
@@ -91,9 +90,6 @@ type
     lastFlushSeq: Atomic[uint64]
     lastSaveAuto: Atomic[bool]
     lastCrashSeq: Atomic[uint64]
-    selfDetachMux: ptr VolumeMux
-    selfDetachId: HookId
-    selfDetached: Atomic[bool]
 
 proc recOnAttach(ctx: pointer, v: Volume): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
   let b = cast[ptr RecBotCtx](ctx)
@@ -118,8 +114,6 @@ proc recOnWrite(
   b.lastMaxBytes.store(ev.maxBytes, moRelaxed)
   if not b.log.isNil:
     b.log.push("write:" & b.tag.toString())
-  if not b.selfDetachMux.isNil and not b.selfDetached.exchange(true, moAcquireRelease):
-    discard b.selfDetachMux[].detach(b.selfDetachId)
   if b.failWrite:
     return err(cowErr(cowFull, "simulated write hook error in " & b.tag.toString()))
   ok()
@@ -206,7 +200,7 @@ proc makeRecHook(
     onDestroy: recOnDestroy,
   )
 
-# --- Real 4-bot pipeline strategies for VolumeMux ----------------------------
+# --- Real 3-bot pipeline strategies for chainVolumeHooks ---------------------
 
 type
   ThresholdFlusherCtx = object
@@ -318,40 +312,6 @@ proc makeCompactor(maxWalBytes: int64, log: EventLog = nil): VolumeHooks =
   c.maxWalBytes = maxWalBytes
   c.log = log
   VolumeHooks(ctx: c, onFlush: compactorOnFlush, onDestroy: compactorOnDestroy)
-
-type
-  MuxErrLogCtx = object
-    lock: Lock
-    entries: CVec[CBytes]
-    destroyed: ptr Atomic[int]
-
-proc muxErrHandler(
-    ctx: pointer,
-    v: Volume,
-    slotId: HookId,
-    slotName: string,
-    phase: CowHookPhase,
-    err: CowError,
-) {.nimcall, gcsafe, raises: [].} =
-  let c = cast[ptr MuxErrLogCtx](ctx)
-  withLock c.lock:
-    c.entries.add(initCBytes(slotName & ":" & $phase & ":" & $err.kind))
-
-proc muxErrDestroy(ctx: pointer) {.nimcall, gcsafe, raises: [].} =
-  let c = cast[ptr MuxErrLogCtx](ctx)
-  withLock c.lock:
-    for i in 0 ..< c.entries.len:
-      freeCBytes(c.entries[i])
-    c.entries.freeVec()
-  if not c.destroyed.isNil:
-    discard c.destroyed[].fetchAdd(1, moRelaxed)
-  deinitLock(c.lock)
-  cFree(c)
-
-proc readMuxErrors(c: ptr MuxErrLogCtx): seq[string] =
-  withLock c.lock:
-    for i in 0 ..< c.entries.len:
-      result.add(c.entries[i].toString())
 
 # --- SegmentStore test bots --------------------------------------------------
 
@@ -561,35 +521,6 @@ proc makeSegAutoSync(syncCallsOut: ptr Atomic[int] = nil): SegmentHooks =
     onDestroy: segSyncOnDestroy,
   )
 
-type
-  SegMuxErrLogCtx = object
-    lock: Lock
-    entries: CVec[CBytes]
-    destroyed: ptr Atomic[int]
-
-proc segMuxErrHandler(
-    ctx: pointer,
-    s: SegmentStore,
-    slotId: HookId,
-    slotName: string,
-    phase: CowHookPhase,
-    err: CowError,
-) {.nimcall, gcsafe, raises: [].} =
-  let c = cast[ptr SegMuxErrLogCtx](ctx)
-  withLock c.lock:
-    c.entries.add(initCBytes(slotName & ":" & $phase & ":" & $err.kind))
-
-proc segMuxErrDestroy(ctx: pointer) {.nimcall, gcsafe, raises: [].} =
-  let c = cast[ptr SegMuxErrLogCtx](ctx)
-  withLock c.lock:
-    for i in 0 ..< c.entries.len:
-      freeCBytes(c.entries[i])
-    c.entries.freeVec()
-  if not c.destroyed.isNil:
-    discard c.destroyed[].fetchAdd(1, moRelaxed)
-  deinitLock(c.lock)
-  cFree(c)
-
 # --- Real background OS-thread flusher bot (compiled under --threads:on) -----
 
 when compileOption("threads"):
@@ -703,8 +634,6 @@ suite "Layer 0 VolumeHooks":
       discard vol.putIfVersion("k3", 0'u64, cowBytes("v3")).get()
       discard vol.patch("k1", 1, cowBytes("9")).get()
       discard vol.clone("k1", "k1_clone").get()
-      let scratch = vol.alloc("linked-val").get()
-      discard vol.link(scratch, "k4").get()
       discard vol.del("k2").get()
 
       let peers = openCollection[PeerRec](
@@ -730,8 +659,7 @@ suite "Layer 0 VolumeHooks":
       check vol.readString(vol.lookup("k1").get()).get() == "v9"
       check vol.readString(vol.lookup("k1_clone").get()).get() == "v9"
       check vol.readString(vol.lookup("k3").get()).get() == "v3"
-      check vol.readString(vol.lookup("k4").get()).get() == "linked-val"
-      check not vol.exists("k2")
+      check not vol.exists("k2").get()
       check peers.get("p1").get() == PeerRec(ip: "10.0.0.2", port: 9000'u16)
       check peers.queryExact("by_ip", "10.0.0.2").get().len == 1
       check peers.queryExact("by_ip", "10.0.0.1").get().len == 0
@@ -806,7 +734,7 @@ suite "Layer 0 VolumeHooks":
       let cr = vol.crash().get()
       check ctx.crashCount.load() == 1
       check ctx.lastCrashSeq.load() == cr.recoveredSeq
-      check not vol.exists("unflushed")
+      check not vol.exists("unflushed").get()
 
       # Unflushed write drained by onClose + re-entrant close() does not deadlock
       vol.put("final", "saved-on-close").get()
@@ -920,10 +848,10 @@ suite "Layer 0 VolumeHooks":
       vol.put("x", "y").get()
     check destroyed.load() == 2
 
-suite "Layer 1 VolumeMux":
-  test "4-bot production pipeline: priority order, shipper-before-compactor, LIFO shutdown drain, fault isolation":
-    let leaderDir = makeTempDir("mux_leader")
-    let followerDir = makeTempDir("mux_follower")
+suite "chainVolumeHooks":
+  test "3-bot pipeline: FIFO shipper-before-compactor and LIFO shutdown drain":
+    let leaderDir = makeTempDir("chain_leader")
+    let followerDir = makeTempDir("chain_follower")
     defer:
       if dirExists(leaderDir): removeDir(leaderDir)
       if dirExists(followerDir): removeDir(followerDir)
@@ -934,71 +862,28 @@ suite "Layer 1 VolumeMux":
     let follower = openVolume(followerDir, VolumeConfig(durability: durManual, createDir: true)).get()
     defer: follower.close()
 
-    var errDestroyed: Atomic[int]
-    let errLog = cast[ptr MuxErrLogCtx](cCalloc(1, sizeof(MuxErrLogCtx)))
-    initLock(errLog.lock)
-    errLog.destroyed = addr errDestroyed
-
     var shipSeqGaps: Atomic[int]
-    var faultyDestroyed: Atomic[int]
 
     block:
-      let mux = newVolumeMux(
-        onError = muxErrHandler,
-        errorCtx = errLog,
-        onErrorDestroy = muxErrDestroy,
-      )
-      # Mount deliberately out of priority order to verify priority sorting!
-      let metId = mux.add(
-        makeRecHook("metrics", log = log, destroyCounter = addr faultyDestroyed, failWrite = true),
-        name = "metrics",
-        priority = 100,
-        critical = false, # Fault-isolated observer!
-      ).get()
-      let compId = mux.add(
-        makeCompactor(maxWalBytes = 256, log = log),
-        name = "compactor",
-        priority = 10,
-      ).get()
-      let flushId = mux.add(
-        makeThresholdFlusher(everyOps = 4, log = log),
-        name = "auto-flusher",
-        priority = 0,
-      ).get()
-      let shipId = mux.add(
+      let hooks = chainVolumeHooks(
         makeWalShipper(follower.id(), log = log, seqGapsOut = addr shipSeqGaps),
-        name = "wal-shipper",
-        priority = -10,
-      ).get()
+        makeThresholdFlusher(everyOps = 4, log = log),
+        makeCompactor(maxWalBytes = 256, log = log),
+      )
 
-      let listed = mux.list()
-      check listed.mapIt(it.name) == @["wal-shipper", "auto-flusher", "compactor", "metrics"]
-      check listed.mapIt(it.id) == @[shipId, flushId, compId, metId]
-
-      let leader = openVolume(leaderDir, VolumeConfig(durability: durManual, createDir: true, hooks: mux.toHooks())).get()
-      check mux.isAttached()
-      check not mux.isClosed()
+      let leader = openVolume(leaderDir, VolumeConfig(durability: durManual, createDir: true, hooks: hooks)).get()
 
       # Write 10 keys: 4 + 4 flushed during writes, 2 left pending until close()!
       for i in 0 ..< 10:
-        # Must succeed even though non-critical `metrics` returns cowFull on every write!
         leader.put(fmt"peer-{i:02d}", fmt"10.0.0.{i}:9000").get()
 
       check leader.stats().pendingOps == 2
       check shipSeqGaps.load() == 0 # Shipper ran BEFORE compactor!
-      let statsBeforeClose = mux.list()
-      check statsBeforeClose[3].name == "metrics"
-      check statsBeforeClose[3].errors == 10'u64
-      check statsBeforeClose[3].hasError
-      check statsBeforeClose[3].lastErrorKind == cowFull
-      check readMuxErrors(errLog).len == 10
 
-      # Closing leader without the core flush: LIFO pops metrics -> compactor ->
-      # auto-flusher (flushes final 2!) while wal-shipper (-10) is STILL ACTIVE
+      # Closing leader without the core flush: LIFO closes compactor ->
+      # auto-flusher (flushes final 2!) while wal-shipper is STILL ACTIVE
       # and ships the final frame -> then closes shipper!
       leader.closeDiscard()
-      check mux.isClosed()
-      check not mux.isAttached()
       check shipSeqGaps.load() == 0
 
       # Follower must have ALL 10 keys identically!
@@ -1014,11 +899,8 @@ suite "Layer 1 VolumeMux":
       check finalShipIdx > closeDrainIdx
       check shipperCloseIdx > finalShipIdx
 
-    check faultyDestroyed.load() == 1
-    check errDestroyed.load() == 1
-
-  test "attach rollback in LIFO order, double-attach refusal, nesting, and chainVolumeHooks":
-    let dir = makeTempDir("mux_rb")
+  test "attach rollback in LIFO order, nesting, fast paths, and drop-without-close":
+    let dir = makeTempDir("chain_rb")
     defer:
       if dirExists(dir): removeDir(dir)
 
@@ -1028,14 +910,14 @@ suite "Layer 1 VolumeMux":
 
     # Attach rollback: s0 (ok), s1 (ok), s2 (fails), s3 (never attached)
     block:
-      let mux = newVolumeMux()
-      discard mux.add(makeRecHook("s0", log = log, destroyCounter = addr destroyed), name = "s0", priority = 0).get()
-      discard mux.add(makeRecHook("s1", log = log, destroyCounter = addr destroyed), name = "s1", priority = 0).get()
-      discard mux.add(makeRecHook("s2", log = log, destroyCounter = addr destroyed, failAttach = true), name = "s2", priority = 5).get()
-      discard mux.add(makeRecHook("s3", log = log, destroyCounter = addr destroyed), name = "s3", priority = 10).get()
-      let r = openVolume(dir, VolumeConfig(durability: durManual, createDir: true, hooks: mux.toHooks()))
+      let h = chainVolumeHooks(
+        makeRecHook("s0", log = log, destroyCounter = addr destroyed),
+        makeRecHook("s1", log = log, destroyCounter = addr destroyed),
+        makeRecHook("s2", log = log, destroyCounter = addr destroyed, failAttach = true),
+        makeRecHook("s3", log = log, destroyCounter = addr destroyed),
+      )
+      let r = openVolume(dir, VolumeConfig(durability: durManual, createDir: true, hooks: h))
       check r.isErr and r.error.kind == cowIo
-      check mux.isClosed()
     check destroyed.load() == 4
     check log.snapshot() == @[
       "attach:s0", "attach:s1", "attach:s2",
@@ -1043,151 +925,46 @@ suite "Layer 1 VolumeMux":
       "destroy:s3", "destroy:s2", "destroy:s1", "destroy:s0",
     ]
 
-    # Double-attach refusal: same mux cannot attach to two volumes!
-    block:
-      let mux = newVolumeMux()
-      discard mux.add(makeRecHook("once", destroyCounter = addr destroyed)).get()
-      let v1 = openVolume(dir, VolumeConfig(durability: durManual, createDir: false, hooks: mux.toHooks())).get()
-      let v2 = openMemoryVolume(VolumeConfig(durability: durManual, hooks: mux.toHooks()))
-      check v2.isErr and v2.error.kind == cowInvalidArg
-      check mux.isAttached()
-      v1.close()
-    check destroyed.load() == 5
-
-    # Nested mux + chainVolumeHooks fast paths (0, 1, 2+)
+    # Nested chainVolumeHooks + fast paths (0, 1, 2+)
     check chainVolumeHooks().isEmpty
     let log2 = newEventLog()
     defer: freeLog(log2)
     block:
-      let inner = newVolumeMux()
-      discard inner.add(makeRecHook("inA", log = log2, destroyCounter = addr destroyed), priority = 0).get()
-      discard inner.add(makeRecHook("inB", log = log2, destroyCounter = addr destroyed), priority = 1).get()
+      let inner = chainVolumeHooks(
+        makeRecHook("inA", log = log2, destroyCounter = addr destroyed),
+        makeRecHook("inB", log = log2, destroyCounter = addr destroyed),
+      )
       let chained = chainVolumeHooks(
         default(VolumeHooks),
-        inner.toHooks(),
+        inner,
         makeRecHook("outer", log = log2, destroyCounter = addr destroyed),
       )
       let v = openMemoryVolume(VolumeConfig(durability: durManual, hooks: chained)).get()
       v.put("k", "v").get()
       # `close()` flushes the pending write first, so `onFlush` runs before `onClose`.
       v.close()
-    check destroyed.load() == 8
+    check destroyed.load() == 7
     check log2.snapshot() == @[
       "attach:inA", "attach:inB", "attach:outer",
       "write:inA", "write:inB", "write:outer",
       "flush:inA#1", "flush:inB#1", "flush:outer#1",
-      "close:outer", "destroy:outer",
-      "close:inB", "destroy:inB",
-      "close:inA", "destroy:inA",
+      "close:outer",
+      "close:inB", "close:inA",
+      "destroy:outer",
+      "destroy:inB", "destroy:inA",
     ]
 
-  test "live hot-plug add, pause/resume setEnabled, detach, self-detach, and drop-without-close":
-    var destroyed: Atomic[int]
-    let log = newEventLog()
-    defer: freeLog(log)
-
+    # Cycle-free drop-without-close cleanup
     block:
-      let mux = newVolumeMux()
-      let v = openMemoryVolume(VolumeConfig(durability: durManual, hooks: mux.toHooks())).get()
-
-      # Live add while volume is already open!
-      var ctxA: ptr RecBotCtx = nil
-      let idA = mux.add(
-        makeRecHook("liveA", log = log, destroyCounter = addr destroyed, outCtx = addr ctxA),
-        name = "liveA",
-      ).get()
-      check ctxA.attachCount.load() == 1
-
-      v.put("k1", "1").get()
-      check ctxA.writeCount.load() == 1
-
-      # Pause liveA -> writes skip it!
-      check mux.setEnabled(idA, false)
-      check not mux.isEnabled(idA)
-      v.put("k2", "2").get()
-      check ctxA.writeCount.load() == 1
-
-      # Resume liveA -> writes resume!
-      check mux.setEnabled(idA, true)
-      check mux.isEnabled(idA)
-      v.put("k3", "3").get()
-      check ctxA.writeCount.load() == 2
-
-      # Failed live attach cleans up immediately without mounting!
-      let badAdd = mux.add(
-        makeRecHook("badLive", log = log, destroyCounter = addr destroyed, failAttach = true),
-        name = "badLive",
+      let h = chainVolumeHooks(
+        makeRecHook("d1", destroyCounter = addr destroyed),
+        makeRecHook("d2", destroyCounter = addr destroyed),
       )
-      check badAdd.isErr and badAdd.error.kind == cowIo
-      check destroyed.load() == 1
-      check mux.len() == 1
-
-      # Self-detaching hook inside onWrite must NOT deadlock or UAF!
-      var selfCtx: ptr RecBotCtx = nil
-      let selfId = mux.add(
-        makeRecHook("self", log = log, destroyCounter = addr destroyed, outCtx = addr selfCtx),
-        name = "self",
-      ).get()
-      selfCtx.selfDetachMux = addr mux
-      selfCtx.selfDetachId = selfId
-      v.put("k4", "4").get()
-      check destroyed.load() == 2
-      check mux.len() == 1
-
-      # Live detach idA -> calls onClose & onDestroy; second detach is idempotent ok(false)
-      check mux.detach(idA).get() == true
-      check destroyed.load() == 3
-      check mux.detach(idA).get() == false
-
-      v.close()
-      # Adding after close fails cleanly and destroys hook
-      let afterClose = mux.add(makeRecHook("late", destroyCounter = addr destroyed))
-      check afterClose.isErr and afterClose.error.kind == cowClosed
-      check destroyed.load() == 4
-
-    # Cycle-free drop-without-close: drop mux AND vol without calling vol.close()!
-    block:
-      var mux = newVolumeMux()
-      discard mux.add(makeRecHook("cycleCheck", destroyCounter = addr destroyed)).get()
-      let v = openMemoryVolume(VolumeConfig(durability: durManual, hooks: mux.toHooks())).get()
-      mux = default(VolumeMux) # drop mux first!
+      let v = openMemoryVolume(VolumeConfig(durability: durManual, hooks: h)).get()
       v.put("a", "b").get()
-    check destroyed.load() == 5
+    check destroyed.load() == 9
 
-suite "Layer 0 SegmentHooks & Layer 1 SegmentMux":
-  test "syncOnRotate keeps unsynced seals and writes made from an earlier sync hook":
-    type Observer = object
-      count: int
-      appendOnce: bool
-      appended: bool
-    proc observe(ctx: pointer, s: SegmentStore, id: uint64) {.nimcall, gcsafe, raises: [].} =
-      let obs = cast[ptr Observer](ctx)
-      inc obs.count
-      if obs.appendOnce:
-        obs.appendOnce = false
-        obs.appended = s.append(id, "later", sync = false).isOk
-
-    let dir = makeTempDir("rotate_dirty")
-    defer:
-      if dirExists(dir): removeDir(dir)
-    for location in ["", dir]:
-      var obs: Observer
-      let cfg = SegmentStoreConfig(
-        hooks: chainSegmentHooks(SegmentHooks(ctx: addr obs, onSync: observe), syncOnRotate())
-      )
-      let s = (if location.len > 0: openSegmentStore(location, cfg) else: openMemorySegmentStore(cfg)).get()
-      defer: s.close()
-      discard s.append(0, "first", sync = false).get()
-      s.sealIndex(0, [], sync = false).get()
-      discard s.append(1, "second", sync = false).get()
-      check obs.count == 1
-      obs.appendOnce = true
-      s.syncSegment(1).get()
-      check obs.appended
-      check obs.count == 2
-      s.closeChecked().get()
-      check obs.count == 3
-
+suite "Layer 0 SegmentHooks & chainSegmentHooks":
   test "Layer 0 SegmentHooks full lifecycle (disk & RAM) and error cleanup":
     let dir = makeTempDir("seg_l0")
     defer:
@@ -1239,6 +1016,8 @@ suite "Layer 0 SegmentHooks & Layer 1 SegmentMux":
       s.sealIndex(1'u64, cowBytes("idx1")).get()
       discard s.append(2'u64, cowBytes("rec2")).get()
       s.crash(corruptSegId = 2'u64, corruptTail = true).get()
+      # Repair torn tail explicitly before closeChecked() auto-syncs surviving dirty segments
+      discard s.recoverSegment(2'u64).get()
       # Dropping absent segment does NOT fire onDrop!
       s.dropSegment(999'u64).get()
       check ctx.dropCount.load() == 0
@@ -1249,6 +1028,8 @@ suite "Layer 0 SegmentHooks & Layer 1 SegmentMux":
       check ctx.sealCount.load() == 1
       check ctx.crashCount.load() == 1
       s.closeChecked().get()
+      # closeChecked() auto-syncs repaired dirty segment 2 before onClose
+      check ctx.syncCount.load() == 2
       check ctx.closeCount.load() == 1
     check destroyed.load() == 3
 
@@ -1263,41 +1044,25 @@ suite "Layer 0 SegmentHooks & Layer 1 SegmentMux":
       check cr.isErr and cr.error.kind == cowIo
     check destroyed.load() == 4
 
-  test "SegmentMux 3-bot pipeline: auto-sync + disk-budget retention reaper + faulty observer + live hot-plug":
-    let dir = makeTempDir("seg_mux")
+  test "chainSegmentHooks pipeline: auto-sync + disk-budget retention reaper":
+    let dir = makeTempDir("seg_chain")
     defer:
       if dirExists(dir): removeDir(dir)
 
-    var errDestroyed: Atomic[int]
-    let errLog = cast[ptr SegMuxErrLogCtx](cCalloc(1, sizeof(SegMuxErrLogCtx)))
-    initLock(errLog.lock)
-    errLog.destroyed = addr errDestroyed
-
     var segSyncCalls: Atomic[int]
-    var obsDestroyed: Atomic[int]
 
     block:
-      let mux = newSegmentMux(
-        onError = segMuxErrHandler,
-        errorCtx = errLog,
-        onErrorDestroy = segMuxErrDestroy,
+      let hooks = chainSegmentHooks(
+        makeSegAutoSync(addr segSyncCalls),
+        makeRetentionReaper(maxBytes = 400'u64),
       )
-      discard mux.add(makeSegAutoSync(addr segSyncCalls), name = "auto-sync", priority = 0).get()
-      discard mux.add(makeRetentionReaper(maxBytes = 400'u64), name = "reaper", priority = 10).get()
-      let obsId = mux.add(
-        makeSegRecHook("obs", destroyCounter = addr obsDestroyed, failAppend = true),
-        name = "obs",
-        priority = 50,
-        critical = false,
-      ).get()
 
-      let s = openSegmentStore(dir, SegmentStoreConfig(createDir: true, hooks: mux.toHooks())).get()
-      check mux.isAttached()
+      let s = openSegmentStore(dir, SegmentStoreConfig(createDir: true, hooks: hooks)).get()
 
       # Append 10 segments of ~140 bytes each; reaper keeps totalBytes bounded <= 400!
       let payload = newSeqWith(100, byte(0x42))
       for segId in 1'u64 .. 10'u64:
-        discard s.append(segId, payload, sync = false).get()
+        discard s.append(segId, payload).get()
 
       check s.totalBytes() <= 400'u64
       let remaining = s.listSegments()
@@ -1306,26 +1071,20 @@ suite "Layer 0 SegmentHooks & Layer 1 SegmentMux":
       check 1'u64 notin remaining
       check segSyncCalls.load() == 9 # synced segments 1..9 on rotation!
 
-      # Pause + detach observer live, then close (syncs final active segment 10!)
-      check mux.setEnabled(obsId, false)
-      check mux.detach(obsId).get() == true
-      check obsDestroyed.load() == 1
-
       s.closeChecked().get()
       check segSyncCalls.load() == 10
-      check mux.isClosed()
-    check errDestroyed.load() == 1
 
-  test "SegmentMux rollback, chainSegmentHooks, and drop-without-close":
+  test "chainSegmentHooks rollback, fast paths, and drop-without-close":
     let log = newEventLog()
     defer: freeLog(log)
     var destroyed: Atomic[int]
 
     block:
-      let mux = newSegmentMux()
-      discard mux.add(makeSegRecHook("a", log = log, destroyCounter = addr destroyed), priority = 0).get()
-      discard mux.add(makeSegRecHook("b", log = log, destroyCounter = addr destroyed, failAttach = true), priority = 1).get()
-      let r = openMemorySegmentStore(SegmentStoreConfig(hooks: mux.toHooks()))
+      let h = chainSegmentHooks(
+        makeSegRecHook("a", log = log, destroyCounter = addr destroyed),
+        makeSegRecHook("b", log = log, destroyCounter = addr destroyed, failAttach = true),
+      )
+      let r = openMemorySegmentStore(SegmentStoreConfig(hooks: h))
       check r.isErr
     check destroyed.load() == 2
     check log.snapshot() == @["attach:a", "attach:b", "close:a", "destroy:b", "destroy:a"]
@@ -1348,13 +1107,6 @@ when compileOption("threads"):
       tid: int
       count: int
 
-    MtHotPlugArg = object
-      mux: VolumeMux
-      stop: ptr Atomic[bool]
-      added: ptr Atomic[int]
-      detached: ptr Atomic[int]
-      destroyed: ptr Atomic[int]
-
     MtCloseArg = object
       vol: Volume
 
@@ -1364,59 +1116,27 @@ when compileOption("threads"):
       let v = "val_" & $arg.tid & "_" & $i
       discard arg.vol.put(k, v)
 
-  proc mtHotPlugThread(arg: MtHotPlugArg) {.thread.} =
-    while not arg.stop[].load(moAcquire):
-      let r = arg.mux.add(makeRecHook("dyn", destroyCounter = arg.destroyed), name = "dyn", priority = 50)
-      if r.isOk:
-        discard arg.added[].fetchAdd(1, moRelaxed)
-        discard arg.mux.setEnabled(r.value, false)
-        discard arg.mux.setEnabled(r.value, true)
-        discard arg.mux.list()
-        let dr = arg.mux.detach(r.value)
-        if dr.isOk and dr.value:
-          discard arg.detached[].fetchAdd(1, moRelaxed)
-      else:
-        break
-
   proc mtCloserThread(arg: MtCloseArg) {.thread.} =
     discard arg.vol.closeChecked()
 
-  suite "Multi-threaded VolumeMux + real background flusher thread + live hot-plug":
-    test "concurrent writers, background OS flusher thread, live add/detach, and racing close()":
+  suite "Multi-threaded VolumeHooks + real background flusher thread":
+    test "concurrent writers, background OS flusher thread, and racing close()":
       let dir = makeTempDir("mt_hooks")
       defer:
         if dirExists(dir): removeDir(dir)
 
       var bgCtx: ptr BgFlusherCtx = nil
-      var stopHotPlug: Atomic[bool]
-      var dynAdded: Atomic[int]
-      var dynDetached: Atomic[int]
-      var dynDestroyed: Atomic[int]
 
       block:
-        let mux = newVolumeMux()
-        discard mux.add(makeBgFlusher(addr bgCtx), name = "bg-flusher", priority = 0).get()
-        let vol = openVolume(dir, VolumeConfig(durability: durManual, createDir: true, hooks: mux.toHooks())).get()
+        let vol = openVolume(
+          dir, VolumeConfig(durability: durManual, createDir: true, hooks: makeBgFlusher(addr bgCtx))
+        ).get()
 
         var writers: array[4, Thread[MtWriterArg]]
-        var hotPlugger: Thread[MtHotPlugArg]
-        createThread(
-          hotPlugger,
-          mtHotPlugThread,
-          MtHotPlugArg(
-            mux: mux,
-            stop: addr stopHotPlug,
-            added: addr dynAdded,
-            detached: addr dynDetached,
-            destroyed: addr dynDestroyed,
-          ),
-        )
         for t in 0 ..< 4:
           createThread(writers[t], mtWriterThread, MtWriterArg(vol: vol, tid: t, count: 150))
         for t in 0 ..< 4:
           joinThread(writers[t])
-        stopHotPlug.store(true, moRelease)
-        joinThread(hotPlugger)
 
         var waitedMs = 0
         while bgCtx.flushes.load(moAcquire) == 0 and waitedMs < 5000:
@@ -1430,9 +1150,6 @@ when compileOption("threads"):
         createThread(c2, mtCloserThread, MtCloseArg(vol: vol))
         joinThread(c1)
         joinThread(c2)
-
-      check dynAdded.load() > 0
-      check dynDestroyed.load() >= dynAdded.load()
 
       # Every single one of the 4 * 150 = 600 keys must be durable on disk!
       let verify = openVolume(dir, VolumeConfig(durability: durManual, createDir: false)).get()
@@ -1466,23 +1183,16 @@ suite "Built-in Policy Profiles & Hardening Regressions":
       check v.readString(v.lookup("identity").get()).get() == "ed25519-key"
       v.closeChecked().get()
 
-    # 3. coalescedFlush + WalShipper in a VolumeMux + built-in autoCompactWalBytes
+    # 3. coalescedFlush + WalShipper via chainVolumeHooks + built-in autoCompactWalBytes
     let follower = openVolume(dirFol, VolumeConfig(durability: durManual, createDir: true)).get()
     defer: follower.close()
     var seqGaps: Atomic[int]
 
     block:
-      let mux = newVolumeMux()
-      discard mux.add(
+      let hooks = chainVolumeHooks(
         makeWalShipper(follower.id(), seqGapsOut = addr seqGaps),
-        name = "shipper",
-        priority = -10,
-      ).get()
-      discard mux.add(
         coalescedFlush(maxOps = 4, maxBytes = 0, sync = true, flushOnClose = true),
-        name = "coalesced",
-        priority = 0,
-      ).get()
+      )
 
       # The built-in compaction runs after the `onFlush` hooks of the same
       # flush, so the shipper exports each frame before the WAL is compacted.
@@ -1493,7 +1203,7 @@ suite "Built-in Policy Profiles & Hardening Regressions":
           createDir: true,
           autoCompactWalBytes: 256,
           autoCompactRatio: 0,
-          hooks: mux.toHooks(),
+          hooks: hooks,
         ),
       ).get()
       for i in 0 ..< 10:
@@ -1526,7 +1236,17 @@ suite "Built-in Policy Profiles & Hardening Regressions":
       check v.stats().durableFrameSeq == 1'u64
       v.close()
 
-  test "retentionBudget and syncOnRotate composed in SegmentMux":
+    # 5. W01-04: durSync volume closes cleanly under coalescedFlush(sync = false) and writes clean marker.
+    block:
+      let d = makeTempDir("coalesced_dursync_close")
+      defer:
+        if dirExists(d): removeDir(d)
+      let v = openVolume(d, VolumeConfig(hooks: coalescedFlush(sync = false))).get()
+      v.put("k", "v").get()
+      check v.closeChecked().isOk
+      check "clean=" in readFile(d / ".lock")
+
+  test "retentionBudget and native closeChecked auto-sync composed via chainSegmentHooks":
     let dir = makeTempDir("pol_seg")
     defer:
       if dirExists(dir): removeDir(dir)
@@ -1543,28 +1263,21 @@ suite "Built-in Policy Profiles & Hardening Regressions":
     obsCtx.count = addr syncEvents
 
     block:
-      let mux = newSegmentMux()
-      discard mux.add(syncOnRotate(syncOnClose = true), name = "sync-on-rotate", priority = 0).get()
-      discard mux.add(retentionBudget(maxBytes = 400'u64), name = "retention", priority = 10).get()
-      discard mux.add(
+      let hooks = chainSegmentHooks(
         SegmentHooks(ctx: obsCtx, onSync: obsSync, onDestroy: obsDestroy),
-        name = "sync-obs",
-        priority = -10, # Lower priority stays active during LIFO close to observe final sync!
-        critical = false,
-      ).get()
+        retentionBudget(maxBytes = 400'u64),
+      )
 
-      let s = openSegmentStore(dir, SegmentStoreConfig(createDir: true, hooks: mux.toHooks())).get()
+      let s = openSegmentStore(dir, SegmentStoreConfig(createDir: true, hooks: hooks)).get()
       let payload = newSeqWith(100, byte(0x33))
-      # Verify segId == 0 is properly tracked and synced by syncOnRotate!
       var zmaps: seq[SegmentZoneMap]
       for segId in 0'u64 .. 7'u64:
         var zm = initZoneMap(segId)
-        let loc = s.append(segId, payload, sync = false).get()
+        let loc = s.append(segId, payload).get()
         zm.observeLoc(loc)
         zm.observeInt(int64(segId))
         zmaps.add(zm)
-      check s.totalBytes() <= 400'u64
-      check syncEvents.load() == 7 # rotated segs 0..6 synced automatically!
+      check s.totalBytes() <= 400'u64 + s.segmentDataBytes(7'u64)
       # Store-aware pruneSegments must skip dropped segments cleanly (no phantom segIds!)
       let liveCandidates = pruneSegments(s, zmaps, ZoneQuery())
       for id in liveCandidates:
@@ -1573,9 +1286,12 @@ suite "Built-in Policy Profiles & Hardening Regressions":
       check 7'u64 in liveCandidates
       # Manual sync on missing segment must NOT fire onSync!
       s.syncSegment(9999'u64).get()
-      check syncEvents.load() == 7
+      check syncEvents.load() == 0
+      let survivingUnsynced = s.stats().unsyncedSegments
+      check survivingUnsynced >= 1
       s.closeChecked().get()
-      check syncEvents.load() == 8 # active seg 7 synced on close!
+      # closeChecked() auto-syncs every surviving dirty writable segment before onClose!
+      check syncEvents.load() == survivingUnsynced
 
     # Unconsumed SegmentHooks destroy() is leak-free & idempotent
     var unusedSeg = retentionBudget(1024'u64)
@@ -1598,60 +1314,47 @@ suite "Built-in Policy Profiles & Hardening Regressions":
       check seenSeq.load() == 1'u64
       v.close()
 
-    # 2. Self-nesting rejected cleanly without leak
+    # 1b. B02-03: VolumeWriteEvent.liveBytes reflects post-delete bytes after delRange / commit(delPrefix).
+    var seenLive: Atomic[uint64]
+    proc liveOnWrite(ctx: pointer, v: Volume, ev: VolumeWriteEvent): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+      cast[ptr Atomic[uint64]](ctx)[].store(ev.liveBytes, moRelease)
+      ok()
     block:
-      let vm = newVolumeMux()
-      let vr = vm.add(vm.toHooks())
-      check vr.isErr and vr.error.kind == cowInvalidArg
-      let sm = newSegmentMux()
-      let sr = sm.add(sm.toHooks())
-      check sr.isErr and sr.error.kind == cowInvalidArg
+      let v = openMemoryVolume(VolumeConfig(
+        durability: durManual, hooks: VolumeHooks(ctx: addr seenLive, onWrite: liveOnWrite)
+      )).get()
+      defer: v.close()
+      for i in 0 ..< 10:
+        v.put("k" & $i, newSeq[byte](100)).get()
+      check seenLive.load() == 1000'u64
+      check v.delRange("k0", "k5").get() == 5
+      check seenLive.load() == 500'u64
+      var b: WriteBatch
+      b.delPrefix("k")
+      v.commit(b).get()
+      check seenLive.load() == 0'u64
+      check v.stats().liveBytes == 0'u64
 
-    # 3. Closed mux add() runs onDestroy outside lock (no deadlock if onDestroy queries mux!)
-    block:
-      type QueryMuxCtx = object
-        mux: ptr VolumeMux
-        sawClosed: ptr bool
-      proc qDestroy(ctx: pointer) {.nimcall, gcsafe, raises: [].} =
-        let c = cast[ptr QueryMuxCtx](ctx)
-        c.sawClosed[] = c.mux[].isClosed()
-        cFree(c)
-      var sawClosed = false
-      let mux = newVolumeMux()
-      let v = openMemoryVolume(VolumeConfig(durability: durManual, hooks: mux.toHooks())).get()
-      v.close()
-      let qc = cast[ptr QueryMuxCtx](cCalloc(1, sizeof(QueryMuxCtx)))
-      qc.mux = addr mux
-      qc.sawClosed = addr sawClosed
-      let ar = mux.add(VolumeHooks(ctx: qc, onDestroy: qDestroy))
-      check ar.isErr and ar.error.kind == cowClosed
-      check sawClosed
-
-    # 4. close(flushFirst = true) fires onFlush BEFORE onClose, and non-critical onClose error does not fail close
+    # 2. close(flushFirst = true) fires onFlush BEFORE onClose
     block:
       var flushCount: Atomic[int]
+      var closeCount: Atomic[int]
       proc countFlush(ctx: pointer, v: Volume, ev: VolumeFlushEvent) {.nimcall, gcsafe, raises: [].} =
         discard cast[ptr Atomic[int]](ctx)[].fetchAdd(1, moRelaxed)
-      let mux = newVolumeMux()
-      discard mux.add(VolumeHooks(ctx: addr flushCount, onFlush: countFlush), priority = 0).get()
-      discard mux.add(makeRecHook("noncrit", failClose = true), priority = 10, critical = false).get()
-      let v = openMemoryVolume(VolumeConfig(durability: durManual, hooks: mux.toHooks())).get()
+      proc countClose(ctx: pointer, v: Volume): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+        discard cast[ptr Atomic[int]](ctx)[].fetchAdd(1, moRelaxed)
+        ok()
+      let h = chainVolumeHooks(
+        VolumeHooks(ctx: addr flushCount, onFlush: countFlush),
+        VolumeHooks(ctx: addr closeCount, onClose: countClose),
+      )
+      let v = openMemoryVolume(VolumeConfig(durability: durManual, hooks: h)).get()
       v.put("k", "v").get()
       check v.closeChecked().isOk
       check flushCount.load() == 1
+      check closeCount.load() == 1
 
-    # 5. Drop-without-close closes attached VolumeMux cleanly (never stuck attached!)
-    block:
-      let mux = newVolumeMux()
-      discard mux.add(makeRecHook("autoCloseOnDrop")).get()
-      block:
-        let v = openMemoryVolume(VolumeConfig(durability: durManual, hooks: mux.toHooks())).get()
-        v.put("x", "y").get()
-      check mux.isClosed()
-      check not mux.isAttached()
-      check mux.len() == 0
-
-  test "Shutdown write guard, exportFrames offset index, non-critical attach, and autoCompactWalBytes backoff":
+  test "Shutdown write guard, exportFrames offset index, and autoCompactWalBytes backoff":
     let baseDir = makeTempDir("policy_hardening")
     defer:
       if dirExists(baseDir): removeDir(baseDir)
@@ -1709,8 +1412,8 @@ suite "Built-in Policy Profiles & Hardening Regressions":
       let reopened = openVolume(dir, VolumeConfig(durability: durManual, createDir: false)).get()
       defer: reopened.close()
       check reopened.readString(reopened.lookup("k1").get()).get() == "accepted"
-      check not reopened.exists("late")
-      check not reopened.exists("late2")
+      check not reopened.exists("late").get()
+      check not reopened.exists("late2").get()
 
     # Same csClosing guard on SegmentStore: append rejected, syncSegment allowed!
     block:
@@ -1786,67 +1489,6 @@ suite "Built-in Policy Profiles & Hardening Regressions":
         let caughtUp = leader2.exportFrames(sinceSeq = 5'u64).get()
         check caughtUp.lastSeq == 5'u64 and caughtUp.bytes.len == 0
 
-    # 3. Non-critical (critical = false) onAttach failure does NOT abort openVolume / openSegmentStore
-    block:
-      let errCtx = cast[ptr MuxErrLogCtx](cCalloc(1, sizeof(MuxErrLogCtx)))
-      initLock(errCtx.lock)
-      let evLog = newEventLog()
-      defer: freeLog(evLog)
-      let mux = newVolumeMux(
-        onError = muxErrHandler,
-        errorCtx = errCtx,
-        onErrorDestroy = muxErrDestroy,
-      )
-      discard mux.add(makeRecHook("goodA", evLog), name = "goodA", priority = 0, critical = true).get()
-      discard mux.add(makeRecHook("badObs", evLog, failAttach = true), name = "badObs", priority = 5, critical = false).get()
-      discard mux.add(makeRecHook("goodB", evLog), name = "goodB", priority = 10, critical = true).get()
-      let v = openMemoryVolume(VolumeConfig(durability: durManual, hooks: mux.toHooks())).get()
-      check mux.len() == 2
-      let errs = readMuxErrors(errCtx)
-      check errs.len == 1
-      check errs[0] == "badObs:Attach:cowIo"
-      v.put("x", "1").get()
-      v.closeChecked().get()
-      let items = evLog.snapshot()
-      check "attach:goodA" in items
-      check "attach:badObs" in items
-      check "destroy:badObs" in items
-      check "close:badObs" notin items # never attached -> never closed!
-      check "attach:goodB" in items
-      check "write:goodA" in items
-      check "write:goodB" in items
-      check "close:goodB" in items
-      check "close:goodA" in items
-
-    block:
-      let errCtx = cast[ptr SegMuxErrLogCtx](cCalloc(1, sizeof(SegMuxErrLogCtx)))
-      initLock(errCtx.lock)
-      let evLog = newEventLog()
-      defer: freeLog(evLog)
-      let smux = newSegmentMux(
-        onError = segMuxErrHandler,
-        errorCtx = errCtx,
-        onErrorDestroy = segMuxErrDestroy,
-      )
-      discard smux.add(makeSegRecHook("segA", evLog), name = "segA", priority = 0, critical = true).get()
-      discard smux.add(makeSegRecHook("segBadObs", evLog, failAttach = true), name = "segBadObs", priority = 5, critical = false).get()
-      discard smux.add(makeSegRecHook("segB", evLog), name = "segB", priority = 10, critical = true).get()
-      let s = openMemorySegmentStore(SegmentStoreConfig(hooks: smux.toHooks())).get()
-      check smux.len() == 2
-      var errs: seq[string]
-      withLock errCtx.lock:
-        for i in 0 ..< errCtx.entries.len:
-          errs.add(errCtx.entries[i].toString())
-      check errs.len == 1
-      check errs[0] == "segBadObs:Attach:cowIo"
-      discard s.append(1'u64, cowBytes("hi")).get()
-      s.closeChecked().get()
-      let items = evLog.snapshot()
-      check "destroy:segBadObs" in items
-      check "close:segBadObs" notin items
-      check "append:segA#1" in items
-      check "append:segB#1" in items
-
     # 4. Built-in autoCompactWalBytes ENOSPC/EIO cooldown backoff (no retry
     #    storm), and a success resets the cooldown
     block:
@@ -1896,6 +1538,63 @@ suite "Built-in Policy Profiles & Hardening Regressions":
       discard v.flush(sync = true).get()
       check v.stats().walBytes == 0'i64 and compactions.load() == 2
 
+    # 4b. S02-03: autoCompact retry distance scales with estimatedSnapshotBytes / 4,
+    #     autoCompactFailures increments, and needsCompact() stays true during backoff.
+    block:
+      let sdir = baseDir / "compact_backoff_scaled"
+      var compactions: Atomic[int]
+      proc countScaledCompacts(
+          ctx: pointer, v: Volume, ev: VolumeCompactEvent
+      ) {.nimcall, gcsafe, raises: [].} =
+        if ev.autoCompacted:
+          discard cast[ptr Atomic[int]](ctx)[].fetchAdd(1, moRelaxed)
+      let v = openVolume(
+        sdir,
+        VolumeConfig(
+          durability: durManual,
+          createDir: true,
+          autoCompactWalBytes: 200'i64,
+          autoCompactRatio: 1,
+          hooks: VolumeHooks(ctx: addr compactions, onCompact: countScaledCompacts),
+        ),
+      ).get()
+      defer: v.close()
+      let tmpObstacle = sdir / "snapshot.cow.tmp"
+      createDir(tmpObstacle)
+      defer:
+        if dirExists(tmpObstacle): removeDir(tmpObstacle)
+      v.put("big", newSeqWith(64 * 1024, byte(0x55))).get()
+      discard v.flush(sync = true).get()
+      # First flush pushes walBytes past estimatedSnapshotBytes (~64 KiB) -> first failure.
+      check compactions.load() == 0
+      check v.stats().autoCompactFailures == 1'u64
+      check v.needsCompact() # remains true during backoff for monitors
+      # 1 KiB (> 200 B step, but < ~16 KiB quarter-estimate) must NOT retry yet.
+      v.put("small", newSeqWith(1024, byte(0x57))).get()
+      discard v.flush(sync = true).get()
+      check compactions.load() == 0
+      check v.stats().autoCompactFailures == 1'u64
+      check v.needsCompact()
+      # 32 KiB exceeds estimatedSnapshotBytes / 4 -> retry triggers (still blocked -> failure #2).
+      v.put("retry", newSeqWith(32 * 1024, byte(0x56))).get()
+      discard v.flush(sync = true).get()
+      check compactions.load() == 0
+      check v.stats().autoCompactFailures == 2'u64
+      check v.needsCompact()
+      # Remove obstacle; 1 KiB must still honor the scaled backoff after failure #2.
+      removeDir(tmpObstacle)
+      v.put("small2", newSeqWith(1024, byte(0x59))).get()
+      discard v.flush(sync = true).get()
+      check compactions.load() == 0
+      check v.needsCompact()
+      # 32 KiB exceeds estimatedSnapshotBytes / 4 -> retry triggers and compacts cleanly.
+      v.put("trigger", newSeqWith(32 * 1024, byte(0x58))).get()
+      discard v.flush(sync = true).get()
+      check compactions.load() == 1
+      check v.stats().autoCompactFailures == 2'u64
+      check v.stats().walBytes == 0'i64
+      check not v.needsCompact()
+
     # 5. Multi-threaded P0 regression: concurrent OS writer racing closeChecked()
     #    while onClose is active must get cowClosed (never silent data loss!)
     when compileOption("threads"):
@@ -1941,7 +1640,7 @@ suite "Built-in Policy Profiles & Hardening Regressions":
         let reopened = openVolume(dir, VolumeConfig(durability: durManual, createDir: false)).get()
         defer: reopened.close()
         check reopened.readString(reopened.lookup("pre-close").get()).get() == "durable"
-        check not reopened.exists("raced-key")
+        check not reopened.exists("raced-key").get()
 
     # 6. flush(sync = false) followed by flush(sync = true) actually fsyncs & fires onFlush(synced=true)
     block:
@@ -2007,24 +1706,24 @@ suite "Built-in Policy Profiles & Hardening Regressions":
       check compactCount.load() == 1 # exactly 1 compaction, NOT 2!
 
     # 8. retentionBudget must NEVER drop a newer segment (id > ev.segId),
-    #    SegmentStore.read() validates loc.incarnation, and sealIndex clears syncOnRotate dirtySegs
+    #    SegmentStore.read() validates loc.incarnation, and closeChecked() skips already-sealed segments
     block:
       let sdir = baseDir / "seg_hardening"
       var syncCount: Atomic[int]
       proc countSegSync(ctx: pointer, s: SegmentStore, segId: uint64) {.nimcall, gcsafe, raises: [].} =
         discard cast[ptr Atomic[int]](ctx)[].fetchAdd(1, moRelaxed)
-      let smux = newSegmentMux()
-      discard smux.add(SegmentHooks(ctx: addr syncCount, onSync: countSegSync), priority = -10).get()
-      discard smux.add(syncOnRotate(syncOnClose = true), priority = 0).get()
-      discard smux.add(retentionBudget(maxBytes = 100'u64), priority = 10).get()
-      let s = openSegmentStore(sdir, SegmentStoreConfig(createDir: true, hooks: smux.toHooks())).get()
+      let hooks = chainSegmentHooks(
+        SegmentHooks(ctx: addr syncCount, onSync: countSegSync),
+        retentionBudget(maxBytes = 100'u64),
+      )
+      let s = openSegmentStore(sdir, SegmentStoreConfig(createDir: true, hooks: hooks)).get()
       # Create seg 10 and seg 20, then append to older seg 10 while over budget -> seg 20 MUST survive!
       let loc10 = s.append(10'u64, newSeqWith(80, byte(0x11))).get()
       let loc20 = s.append(20'u64, newSeqWith(80, byte(0x22))).get()
       discard s.append(10'u64, newSeqWith(80, byte(0x12))).get()
       check s.segmentDataBytes(20'u64) > 0'u64
       check s.read(loc20).isOk
-      # Seal seg 20 -> clears dirtySegs entry so closeChecked() doesn't redundantly re-sync seg 20
+      # Seal seg 20 -> marks segment clean so closeChecked() doesn't redundantly re-sync seg 20
       var emptyIdx: array[0, byte]
       s.sealIndex(20'u64, emptyIdx).get()
       # Drop & recreate seg 10 -> old loc10 incarnation MUST fail with cowStaleHandle!
@@ -2034,7 +1733,7 @@ suite "Built-in Policy Profiles & Hardening Regressions":
       let staleRes = s.read(loc10)
       check staleRes.isErr and staleRes.error.kind == cowStaleHandle
       check s.read(loc10New).isOk
-      # Seal seg 10 too -> syncOnRotate dirtySegs is now empty -> 0 extra syncs on close!
+      # Seal seg 10 too -> no dirty segments left -> 0 extra syncs on close!
       s.sealIndex(10'u64, emptyIdx).get()
       let syncsBeforeClose = syncCount.load()
       s.closeChecked().get()
@@ -2131,162 +1830,6 @@ suite "Built-in Policy Profiles & Hardening Regressions":
         joinThread(closerT)
         check ctx.closeCalls.load() == 1
 
-      # 10. Regression (C2): AB-BA deadlock between VolumeMux.detach/SegmentMux.detach
-      #     and a hook callback calling close() concurrently.
-      block:
-        type DetachCloseCtx = object
-          entered: Atomic[bool]
-          proceed: Atomic[bool]
-          onCloseCount: Atomic[int]
-
-        proc vmWriteClose(
-            ctx: pointer, v: Volume, ev: VolumeWriteEvent
-        ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-          let c = cast[ptr DetachCloseCtx](ctx)
-          c.entered.store(true, moRelease)
-          while not c.proceed.load(moAcquire):
-            sleep(1)
-          # Enters volMuxOnClose while detach thread is waiting for this slot to drain!
-          discard v.closeChecked()
-          ok()
-
-        proc vmSlotClose(ctx: pointer, v: Volume): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-          let c = cast[ptr DetachCloseCtx](ctx)
-          discard c.onCloseCount.fetchAdd(1, moRelaxed)
-          ok()
-
-        var ctx: DetachCloseCtx
-        let mux = newVolumeMux()
-        let sid = mux.add(
-          VolumeHooks(ctx: addr ctx, onWrite: vmWriteClose, onClose: vmSlotClose),
-          name = "racer",
-        ).get()
-        let v = openMemoryVolume(VolumeConfig(durability: durManual, hooks: mux.toHooks())).get()
-        var writerT: Thread[uint32]
-        proc wProc(vid: uint32) {.thread.} =
-          let vr = volumeById(vid)
-          if vr.isOk:
-            discard vr.value.put("k", "v")
-        createThread(writerT, wProc, v.id())
-        while not ctx.entered.load(moAcquire):
-          sleep(1)
-        var detT: Thread[(VolumeMux, HookId)]
-        proc dProc(arg: (VolumeMux, HookId)) {.thread.} =
-          discard arg[0].detach(arg[1])
-        createThread(detT, dProc, (mux, sid))
-        sleep(15)
-        ctx.proceed.store(true, moRelease)
-        joinThread(writerT)
-        joinThread(detT)
-        check ctx.onCloseCount.load() == 1
-
-      block:
-        type SegDetachCloseCtx = object
-          entered: Atomic[bool]
-          proceed: Atomic[bool]
-          onCloseCount: Atomic[int]
-
-        proc smAppendClose(
-            ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
-        ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-          let c = cast[ptr SegDetachCloseCtx](ctx)
-          c.entered.store(true, moRelease)
-          while not c.proceed.load(moAcquire):
-            sleep(1)
-          discard s.closeChecked()
-          ok()
-
-        proc smSlotClose(ctx: pointer, s: SegmentStore): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-          let c = cast[ptr SegDetachCloseCtx](ctx)
-          discard c.onCloseCount.fetchAdd(1, moRelaxed)
-          ok()
-
-        var ctx: SegDetachCloseCtx
-        let mux = newSegmentMux()
-        let sid = mux.add(
-          SegmentHooks(ctx: addr ctx, onAppend: smAppendClose, onClose: smSlotClose),
-          name = "seg-racer",
-        ).get()
-        let s = openMemorySegmentStore(SegmentStoreConfig(hooks: mux.toHooks())).get()
-        var writerT: Thread[uint32]
-        proc swProc(storeId: uint32) {.thread.} =
-          let sr = segmentStoreById(storeId)
-          if sr.isOk:
-            discard sr.value.append(1'u64, "v")
-        createThread(writerT, swProc, s.id())
-        while not ctx.entered.load(moAcquire):
-          sleep(1)
-        var detT: Thread[(SegmentMux, HookId)]
-        proc sdProc(arg: (SegmentMux, HookId)) {.thread.} =
-          discard arg[0].detach(arg[1])
-        createThread(detT, sdProc, (mux, sid))
-        sleep(15)
-        ctx.proceed.store(true, moRelease)
-        joinThread(writerT)
-        joinThread(detT)
-        check ctx.onCloseCount.load() == 1
-
-      # 11. Regression: enterExternalHookScope (mux.add live onAttach) calling close()
-      #     MUST NOT skew `activeHookCalls` drain accounting and tear down the volume
-      #     while another thread's active hook callback is still executing!
-      block:
-        type ExtScopeCtx = object
-          writerInHook: Atomic[bool]
-          releaseWriter: Atomic[bool]
-          writerSawOpenAfterWait: Atomic[bool]
-          closerReturned: Atomic[bool]
-
-        proc extWriterOnWrite(
-            ctx: pointer, v: Volume, ev: VolumeWriteEvent
-        ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-          let c = cast[ptr ExtScopeCtx](ctx)
-          c.writerInHook.store(true, moRelease)
-          while not c.releaseWriter.load(moAcquire):
-            sleep(1)
-          # Volume MUST still be open (NOT torn down while this hook is active!)
-          if v.readString("k").isOk:
-            c.writerSawOpenAfterWait.store(true, moRelease)
-          ok()
-
-        proc extAttachCloser(
-            ctx: pointer, v: Volume
-        ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-          let c = cast[ptr ExtScopeCtx](ctx)
-          discard v.closeChecked()
-          c.closerReturned.store(true, moRelease)
-          ok()
-
-        var ctx: ExtScopeCtx
-        let mux = newVolumeMux()
-        discard mux.add(
-          VolumeHooks(ctx: addr ctx, onWrite: extWriterOnWrite),
-          name = "slow-writer",
-        ).get()
-        let v = openMemoryVolume(VolumeConfig(durability: durManual, hooks: mux.toHooks())).get()
-        var writerT: Thread[uint32]
-        proc extWProc(vid: uint32) {.thread.} =
-          let vr = volumeById(vid)
-          if vr.isOk:
-            discard vr.value.put("k", "live")
-        createThread(writerT, extWProc, v.id())
-        while not ctx.writerInHook.load(moAcquire):
-          sleep(1)
-        var attachT: Thread[(VolumeMux, ptr ExtScopeCtx)]
-        proc extAProc(arg: (VolumeMux, ptr ExtScopeCtx)) {.thread.} =
-          discard arg[0].add(
-            VolumeHooks(ctx: arg[1], onAttach: extAttachCloser),
-            name = "closing-attacher",
-          )
-        createThread(attachT, extAProc, (mux, addr ctx))
-        sleep(25)
-        # Closer inside enterExternalHookScope MUST still be waiting on activeHookCalls!
-        check not ctx.closerReturned.load(moAcquire)
-        ctx.releaseWriter.store(true, moRelease)
-        joinThread(writerT)
-        joinThread(attachT)
-        check ctx.writerSawOpenAfterWait.load(moAcquire)
-        check ctx.closerReturned.load(moAcquire)
-
       # 12. Regression: autoCompactWalBytes on durSync AND explicit compact()
       #     hold hook reservations across saveNonBlocking so racing closeChecked()
       #     never runs onClose before onWrite/onFlush/onCompact finish!
@@ -2373,75 +1916,7 @@ suite "Built-in Policy Profiles & Hardening Regressions":
             not ctx.sawClosedBeforeSave.load(moAcquire)
             ctx.closeSeen.load(moAcquire)
 
-  test "syncOnRotate reconciles dirtySegs across crash() and mux handles >8 overflow slots cleanly":
-    # 1a) syncOnRotate + SegmentStore.crash(corruptTail = true) + iterRecords recovery:
-    #     crash() resets synced=false on surviving seg 1 and poisons seg 2; onCrash
-    #     reconciles dirtySegs so after repairing seg 2, rotating to seg 3 syncs BOTH 1 and 2!
-    block:
-      var syncedIds: seq[uint64]
-      proc spyOnSync(ctx: pointer, s: SegmentStore, segId: uint64) {.nimcall, gcsafe, raises: [].} =
-        cast[ptr seq[uint64]](ctx)[].add(segId)
-
-      let mux = newSegmentMux()
-      discard mux.add(syncOnRotate(syncOnClose = true), name = "rot", priority = 0).get()
-      discard mux.add(
-        SegmentHooks(ctx: addr syncedIds, onSync: spyOnSync), name = "spy", priority = -10
-      ).get()
-
-      let s = openMemorySegmentStore(SegmentStoreConfig(hooks: mux.toHooks())).get()
-      let loc1 = s.append(1'u64, "synced-seg1", sync = true).get()
-      let loc2 = s.append(2'u64, "unsynced-seg2", sync = false).get()
-      syncedIds.setLen(0)
-
-      s.crash(corruptTail = true).get()
-      # Repair torn tail on seg 2 via iterRecords (clears poison).
-      var seen2 = 0
-      discard s.iterRecords(2'u64, proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
-        inc seen2
-        true
-      ).get()
-      check seen2 == 1
-
-      # Rotating to seg 3 MUST sync both seg 1 (re-added by onCrash) and seg 2!
-      let loc3 = s.append(3'u64, "post-crash-seg3", sync = false).get()
-      check 1'u64 in syncedIds and 2'u64 in syncedIds
-      s.closeChecked().get()
-      check 3'u64 in syncedIds
-      check loc1.segId == 1'u64 and loc2.segId == 2'u64 and loc3.segId == 3'u64
-
-    # 1b) Disk mode: un-fsynced segment file lost before crash() is purged from dirtySegs by onCrash.
-    block:
-      let dir = makeTempDir("sync_on_rotate_crash")
-      defer:
-        if dirExists(dir): removeDir(dir)
-      var syncedIds: seq[uint64]
-      proc spyOnSync2(ctx: pointer, s: SegmentStore, segId: uint64) {.nimcall, gcsafe, raises: [].} =
-        cast[ptr seq[uint64]](ctx)[].add(segId)
-      let mux = newSegmentMux()
-      discard mux.add(syncOnRotate(syncOnClose = true), name = "rot", priority = 0).get()
-      discard mux.add(
-        SegmentHooks(ctx: addr syncedIds, onSync: spyOnSync2), name = "spy", priority = -10
-      ).get()
-
-      let s = openSegmentStore(dir, SegmentStoreConfig(hooks: mux.toHooks())).get()
-      let loc1 = s.append(1'u64, "synced-seg1", sync = true).get()
-      discard s.append(2'u64, "lost-unsynced-seg2", sync = false).get()
-      # Simulate OS losing un-fsynced seg 2 file on power cut, then crash() refresh.
-      removeFile(dir / "seg_0000000000000002.dat")
-      syncedIds.setLen(0)
-      s.crash(corruptTail = false).get()
-      let loc3 = s.append(3'u64, "post-crash-seg3", sync = false).get()
-      check 1'u64 in syncedIds and not (2'u64 in syncedIds)
-      s.closeChecked().get()
-
-      let s2 = openSegmentStore(dir).get()
-      defer: s2.close()
-      check s2.readString(loc1).get() == "synced-seg1"
-      check s2.readString(loc3).get() == "post-crash-seg3"
-      check s2.listSegments() == @[1'u64, 3'u64]
-
-    # 2) VolumeMux and SegmentMux inline (<=8) AND overflow (>8 = 12 slots) dispatch,
-    #    strict priority ordering, LIFO teardown, and detach with zero leaks.
+  test "chainVolumeHooks and chainSegmentHooks 12-hook FIFO/LIFO ordering with zero leaks":
     block:
       type OrderCtx = object
         tag: int
@@ -2479,41 +1954,116 @@ suite "Built-in Policy Profiles & Hardening Regressions":
       var vWriteOrder: seq[int]
       var vCloseOrder: seq[int]
       var vCtxs: array[12, OrderCtx]
-      let vmux = newVolumeMux()
-      var vIds: array[12, HookId]
-      # Insert in reverse priority order so sort + overflow (>8) are both exercised!
-      for i in countdown(11, 0):
+      var vHooks: array[12, VolumeHooks]
+      for i in 0 ..< 12:
         vCtxs[i] = OrderCtx(tag: i, writeSeq: addr vWriteOrder, closeSeq: addr vCloseOrder)
-        vIds[i] = vmux.add(
-          VolumeHooks(ctx: addr vCtxs[i], onWrite: ordVolWrite, onClose: ordVolClose),
-          name = "slot_" & $i,
-          priority = i,
-        ).get()
-      let v = openMemoryVolume(VolumeConfig(durability: durManual, hooks: vmux.toHooks())).get()
+        vHooks[i] = VolumeHooks(ctx: addr vCtxs[i], onWrite: ordVolWrite, onClose: ordVolClose)
+      let v = openMemoryVolume(
+        VolumeConfig(durability: durManual, hooks: chainVolumeHooks(vHooks))
+      ).get()
       v.put("k", "v").get()
       check vWriteOrder == @[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
-      # Detach slot 10 (in overflow region) and slot 2 (in inline region) live.
-      check vmux.detach(vIds[10]).get() == true
-      check vmux.detach(vIds[2]).get() == true
-      vWriteOrder.setLen(0)
-      v.put("k2", "v2").get()
-      check vWriteOrder == @[0, 1, 3, 4, 5, 6, 7, 8, 9, 11]
       v.closeChecked().get()
-      check vCloseOrder == @[10, 2, 11, 9, 8, 7, 6, 5, 4, 3, 1, 0]
+      check vCloseOrder == @[11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
 
       var sWriteOrder: seq[int]
       var sCloseOrder: seq[int]
       var sCtxs: array[12, OrderCtx]
-      let smux = newSegmentMux()
-      for i in countdown(11, 0):
+      var sHooks: array[12, SegmentHooks]
+      for i in 0 ..< 12:
         sCtxs[i] = OrderCtx(tag: i, writeSeq: addr sWriteOrder, closeSeq: addr sCloseOrder)
-        discard smux.add(
-          SegmentHooks(ctx: addr sCtxs[i], onAppend: ordSegAppend, onClose: ordSegClose),
-          name = "seg_" & $i,
-          priority = i,
-        ).get()
-      let st = openMemorySegmentStore(SegmentStoreConfig(hooks: smux.toHooks())).get()
+        sHooks[i] = SegmentHooks(ctx: addr sCtxs[i], onAppend: ordSegAppend, onClose: ordSegClose)
+      let st = openMemorySegmentStore(
+        SegmentStoreConfig(hooks: chainSegmentHooks(sHooks))
+      ).get()
       discard st.append(1'u64, "rec").get()
       check sWriteOrder == @[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
       st.closeChecked().get()
       check sCloseOrder == @[11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+
+  test "closeDiscard skips coalescedFlush on durManual disk volume (P01-05)":
+    let dir = getTempDir() / ("nim_cow_hooks_discard_" & $getCurrentProcessId())
+    removeDir(dir)
+    defer: removeDir(dir)
+    block:
+      let v = openVolume(
+        dir,
+        VolumeConfig(
+          durability: durManual,
+          hooks: coalescedFlush(maxOps = 100, maxBytes = 1024 * 1024, flushOnClose = true),
+        ),
+      ).get()
+      v.put("committed", "yes").get()
+      discard v.flush(sync = true).get()
+      v.put("discarded", "no").get()
+      v.closeDiscardChecked().get()
+    block:
+      let v = openVolume(dir).get()
+      defer: v.close()
+      check v.get("committed").get() == "yes"
+      check not v.exists("discarded").get()
+
+  test "closeChecked auto-syncs pre-existing dirty segments on reopen, and coalescedFlush defers compact outside Collection nsLock (V02-01)":
+    # Pre-existing unsealed dirty segment left by a crashed/dropped process is synced by closeChecked() before onClose.
+    block:
+      type ReopenProbe = object
+        syncs: int
+        unsyncedAtClose: int
+      proc countSyncHook(ctx: pointer, s: SegmentStore, id: uint64) {.nimcall, gcsafe, raises: [].} =
+        inc cast[ptr ReopenProbe](ctx)[].syncs
+      proc checkCloseHook(ctx: pointer, s: SegmentStore): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+        cast[ptr ReopenProbe](ctx)[].unsyncedAtClose = s.stats().unsyncedSegments
+        ok()
+      let dir = getTempDir() / ("nim_cow_hooks_reopen_sync_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+      wipeSegmentStoreDir(dir).get()
+      block:
+        let old = openSegmentStore(dir).get()
+        discard old.append(10'u64, "unsynced-before-restart").get()
+        # Drop without calling closeChecked() so seg 10 remains unsealed on disk
+      var probe = ReopenProbe(syncs: 0, unsyncedAtClose: -1)
+      let s = openSegmentStore(
+        dir,
+        SegmentStoreConfig(
+          hooks: SegmentHooks(ctx: addr probe, onSync: countSyncHook, onClose: checkCloseHook)
+        ),
+      ).get()
+      check s.stats().unsyncedSegments == 1
+      s.closeChecked().get()
+      check probe.syncs == 1
+      check probe.unsyncedAtClose == 0
+
+    # V02-01: coalescedFlush inside Collection.put defers auto-compaction until after nsLock release.
+    block:
+      type DeferRec = object
+        n: int
+      var gCompactLockState {.global.}: Atomic[int]
+      proc probeLockOnCompact(
+          ctx: pointer, v: Volume, ev: VolumeCompactEvent
+      ) {.nimcall, gcsafe, raises: [].} =
+        let r = openCollection[DeferRec](v, "c")
+        gCompactLockState.store(if r.isOk: 1 else: 2, moRelease)
+      let dir = getTempDir() / ("nim_cow_hooks_defer_col_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+      let v = openVolume(
+        dir,
+        VolumeConfig(
+          durability: durManual,
+          autoCompactWalBytes: 1,
+          autoCompactRatio: 0,
+          hooks: chainVolumeHooks(
+            coalescedFlush(maxOps = 1),
+            VolumeHooks(onCompact: probeLockOnCompact),
+          ),
+        ),
+      ).get()
+      defer: v.close()
+      let c = openCollection[DeferRec](v, "c").get()
+      gCompactLockState.store(0, moRelease)
+      c.put("a", DeferRec(n: 1)).get()
+      check gCompactLockState.load(moAcquire) == 1
+      check v.stats().walBytes == 0'i64

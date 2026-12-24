@@ -441,13 +441,14 @@
       return;
     }
     let fx = 18;
-    const fw = frames.length <= 2 ? 156 : frames.length <= 4 ? 76 : 50;
+    const fw = frames.length <= 2 ? 156 : frames.length <= 4 ? 76 : 48;
+    const gap = frames.length > 4 ? 7 : 8;
     for (const label of frames) {
       svg.append(
         svgEl("rect", { x: fx, y: 176, width: fw, height: 50, rx: 3, fill: "#ffffff", stroke: "#a9d5bc", "stroke-width": 1.2 }),
         svgEl("text", { x: fx + fw / 2, y: 205, "text-anchor": "middle", class: "svg-mono", "font-size": fw < 70 ? 9.5 : 10.5, fill: "#216e49" }, label),
       );
-      fx += fw + 8;
+      fx += fw + gap;
     }
   }
 
@@ -488,7 +489,7 @@
         const flowing = isDurSync || b >= 1;
         const chText =
           b === 3
-            ? "autoCompactWalBytes → snapshot.cow + truncate wal.cow"
+            ? "autoCompact → snapshot.cow + empty wal.cow"
             : isDurSync
               ? "sync after every write ↓"
               : b === 1
@@ -833,7 +834,7 @@
           svgEl(
             "text",
             { x: 330, y: 47, class: "svg-mono", "font-size": 10.5, fill: wActive ? "#1a1a1a" : "#8c8c84" },
-            b === 0 ? "(not spawned yet)" : b === 1 ? "job.vol (own handle copy)" : b === 2 ? 'vol[job.snap, "eggs"] → "6"' : "(joined · snap released)",
+            b === 0 ? "(not spawned yet)" : b === 1 ? "job.vol (own handle copy)" : b === 2 ? 'job.vol[job.snap, "eggs"] → "6"' : "(joined · snap released)",
           ),
           svgEl("text", { x: 330, y: 67, class: "svg-mono", "font-size": 9.5, fill: wActive ? "#1f4e8c" : "#8c8c84" }, wActive ? "reads frozen snap concurrently" : "separate thread-local GC heap"),
           svgEl("line", { x1: 148, y1: 82, x2: 148, y2: 112, stroke: "#216e49", "stroke-width": 1.4 }),
@@ -928,8 +929,8 @@
         const states = [
           { a: 0, b: 0, skipA: [], skipB: [], matchA: [0], matchB: [0], note: "Both cursors align on p1 → emit p1" },
           { a: 1, b: 1, skipA: [], skipB: [], matchA: [0], matchB: [0], note: "Cursor 1 at p3 > Cursor 2 at p2 → seek Cursor 2 to >= p3" },
-          { a: 2, b: 2, skipA: [1], skipB: [1], matchA: [0], matchB: [0], note: "Cursor 2 lands on p4 → seek Cursor 1 to >= p4 (p2, p3 never decoded)" },
-          { a: 2, b: 2, skipA: [1], skipB: [1], matchA: [0, 2], matchB: [0, 2], note: "Both cursors align on p4 → emit p4 and stop" },
+          { a: 1, b: 2, skipA: [], skipB: [1], matchA: [0], matchB: [0], note: "Cursor 2 lands on p4 (> p3) → seek Cursor 1 to >= p4 (p2 skipped)" },
+          { a: 2, b: 2, skipA: [1], skipB: [1], matchA: [0, 2], matchB: [0, 2], note: "Both cursors align on p4 → emit p4 (p2, p3 never decoded)" },
         ];
         const st = states[b];
         drawRow(svg, 6, 'INDEX 1 · by_valley = "north"', rowA, st.a, st.skipA, st.matchA);
@@ -938,8 +939,8 @@
         const caps = [
           "Both sorted cursors start on <code>p1</code>. Equal keys match immediately: emit <code>p1</code>.",
           "Both cursors advance: Index 1 lands on <code>p3</code> and Index 2 on <code>p2</code>, so Index 2 seeks to <code>&gt;= p3</code>.",
-          "Index 2 lands on <code>p4</code> and Index 1 seeks to <code>p4</code>; neither <code>p2</code> nor <code>p3</code> is decoded.",
-          "Both cursors meet on <code>p4</code> and emit <code>p4</code>. On larger indexes, whole runs between keys are jumped in O(log N) seeks.",
+          "Index 2 skips <code>p2</code> and lands on <code>p4</code> (<code>&gt; p3</code>), so Index 1 now seeks to <code>&gt;= p4</code>.",
+          "Index 1 skips <code>p3</code> and meets Index 2 on <code>p4</code>; emit <code>p4</code>. Neither <code>p2</code> nor <code>p3</code> is ever decoded.",
         ];
         cap.innerHTML = caps[b];
       },
@@ -1037,99 +1038,11 @@
         });
 
         const caps = [
-          `Query asks for year <code>${targetYear}</code> and crop <code>"${targetCrop}"</code>. All three segment files stay closed on disk.`,
+          `Query asks for year <code>${targetYear}</code> and crop <code>"${targetCrop}"</code>. None of the three segment files is read yet.`,
           `<code>pruneSegments</code> checks min/max ranges and Bloom filters in RAM, pruning the other two shelves and returning <code>@[${targetYear}]</code>.`,
           `Only <code>${targetHex}</code> receives an OS <code>pread</code> call at the record's exact byte offset.`,
           `Returns <code>"${targetRow}"</code>; the two pruned segments never caused a single disk read.`,
         ];
-        cap.innerHTML = caps[b];
-      },
-    });
-  }
-
-  // --- Chapter 8: Zero-Copy Staged Writes TV (alloc -> link vs release) ------
-
-  function initStagingDiagram() {
-    mountStoryDiagram("staging-tv", {
-      svgId: "staging-svg",
-      captionId: "staging-caption",
-      toggleId: "staging-mode",
-      durations: [5400, 5800, 6000, 6000],
-      render(b, { svg, cap, toggle }) {
-        const bad = toggle.checked;
-        clearSvg(svg);
-        const freed = bad && b >= 2;
-        const promoted = !bad && b >= 2;
-
-        svg.append(
-          svgEl("rect", { x: 4, y: 6, width: 274, height: 196, rx: 4, fill: "#ffffff", stroke: "#d0d0c8", "stroke-width": 1.2 }),
-          svgEl("text", { x: 18, y: 26, class: "svg-mono", "font-size": 10, fill: "#8c8c84" }, "SCRATCH AREA · vol.alloc()"),
-        );
-
-        if (freed) {
-          svg.append(
-            svgEl("rect", { x: 18, y: 54, width: 246, height: 68, rx: 3, fill: "#fdf0ee", stroke: "#e2a59f", "stroke-width": 1.2, "stroke-dasharray": "4 3" }),
-            svgEl("text", { x: 30, y: 80, class: "svg-mono", "font-size": 11, fill: "#a63228" }, "vol.release(bad)"),
-            svgEl("text", { x: 30, y: 102, class: "svg-mono", "font-size": 9.5, fill: "#a63228" }, "slot freed cleanly · 0 leaks"),
-          );
-        } else {
-          svg.append(
-            svgEl("rect", {
-              x: 18,
-              y: 54,
-              width: 246,
-              height: 68,
-              rx: 3,
-              fill: promoted ? "#eef7f1" : bad && b === 1 ? "#fdf0ee" : "#fdf5e6",
-              stroke: promoted ? "#a9d5bc" : bad && b === 1 ? "#e2a59f" : "#e7c98f",
-              "stroke-width": 1.3,
-            }),
-            svgEl("text", { x: 30, y: 76, class: "svg-mono", "font-size": 10, fill: promoted ? "#216e49" : bad && b === 1 ? "#a63228" : "#8f5600" }, bad ? "handle: bad (BlockRef)" : "handle: good (BlockRef)"),
-            svgEl("text", { x: 30, y: 98, class: "svg-mono", "font-size": 11.5, "font-weight": 600, fill: "#1a1a1a" }, bad ? '"milk: 400C"' : '"milk: 4C"'),
-            svgEl(
-              "text",
-              { x: 30, y: 114, class: "svg-mono", "font-size": 9, fill: "#8c8c84" },
-              b === 0 ? "allocated in C memory" : b === 1 ? (bad ? "readView check failed ✗" : "readView check passed ✓") : "owned by key (0 bytes copied)",
-            ),
-          );
-        }
-
-        svg.append(
-          svgEl("text", { x: 18, y: 158, class: "svg-mono", "font-size": 9.5, fill: "#8c8c84" }, promoted ? "scratch pin released by link()" : "invisible to readers & WAL"),
-          svgEl("rect", { x: 330, y: 6, width: 274, height: 196, rx: 4, fill: "#f6f6f3", stroke: "#d0d0c8", "stroke-width": 1.2 }),
-          svgEl("text", { x: 344, y: 26, class: "svg-mono", "font-size": 10, fill: "#8c8c84" }, "LIVE VOLUME MAP & WAL"),
-        );
-
-        if (promoted) {
-          svg.append(
-            svgEl("line", { x1: 278, y1: 88, x2: 344, y2: 88, stroke: "#216e49", "stroke-width": 1.6 }),
-            svgEl("text", { x: 304, y: 78, "text-anchor": "middle", class: "svg-mono", "font-size": 9.5, fill: "#216e49" }, "link()"),
-            svgEl("rect", { x: 344, y: 54, width: 246, height: 68, rx: 3, fill: "#eef7f1", stroke: "#a9d5bc", "stroke-width": 1.3 }),
-            svgEl("text", { x: 356, y: 78, class: "svg-mono", "font-size": 11, "font-weight": 600, fill: "#1a1a1a" }, "delivery:1 → good"),
-            svgEl("text", { x: 356, y: 98, class: "svg-mono", "font-size": 9.5, fill: "#216e49" }, "pointer promoted · 0 copy"),
-            svgEl("text", { x: 356, y: 114, class: "svg-mono", "font-size": 9, fill: "#5a5a5a" }, "WAL Put queued for next sync"),
-            svgEl("text", { x: 344, y: 158, class: "svg-mono", "font-size": 10, fill: "#216e49" }, "live keys: 1"),
-          );
-        } else {
-          svg.append(
-            svgEl("text", { x: 467, y: 92, "text-anchor": "middle", class: "svg-mono", "font-size": 11, fill: "#8c8c84" }, "(empty · 0 live keys)"),
-            svgEl("text", { x: 344, y: 158, class: "svg-mono", "font-size": 10, fill: "#8c8c84" }, "WAL untouched"),
-          );
-        }
-
-        const caps = bad
-          ? [
-              '<code>vol.alloc("milk: 400C")</code> writes incoming bytes into a private C-memory scratch slot.',
-              "<code>readView</code> inspects the bytes in place and rejects the impossible reading before any reader sees it.",
-              "<code>vol.release(bad)</code> frees the scratch slot immediately.",
-              "The live map still has <code>0</code> keys and <code>wal.cow</code> was never touched.",
-            ]
-          : [
-              '<code>vol.alloc("milk: 4C")</code> allocates a scratch block directly in C memory with zero WAL writes.',
-              "<code>readView</code> inspects and validates the bytes in place while the live map stays untouched.",
-              '<code>vol.link(good, "delivery:1")</code> promotes the block into the live map with zero byte copy.',
-              "<code>delivery:1</code> is now visible to readers, the scratch pin is released, and the WAL entry is queued.",
-            ];
         cap.innerHTML = caps[b];
       },
     });
@@ -1140,34 +1053,34 @@
   function renderReplScene(svg, cap, scene) {
     clearSvg(svg);
     svg.append(
-      svgEl("rect", { x: 4, y: 12, width: 244, height: 184, rx: 4, fill: "#ffffff", stroke: "#d0d0c8", "stroke-width": 1.2 }),
+      svgEl("rect", { x: 4, y: 12, width: 230, height: 184, rx: 4, fill: "#ffffff", stroke: "#d0d0c8", "stroke-width": 1.2 }),
       svgEl("text", { x: 18, y: 34, class: "svg-mono", "font-size": 10.5, "font-weight": 600, fill: "#1a1a1a" }, "CLARA'S BARN (leader)"),
       svgEl("text", { x: 18, y: 54, class: "svg-mono", "font-size": 10, fill: "#8c8c84" }, scene.claraSeq),
-      svgEl("rect", { x: 18, y: 70, width: 216, height: 48, rx: 3, fill: "#eef7f1", stroke: "#a9d5bc", "stroke-width": 1.2 }),
+      svgEl("rect", { x: 18, y: 70, width: 202, height: 48, rx: 3, fill: "#eef7f1", stroke: "#a9d5bc", "stroke-width": 1.2 }),
       svgEl("text", { x: 30, y: 98, class: "svg-mono", "font-size": 12, "font-weight": 600, fill: "#1a1a1a" }, scene.claraVal),
       svgEl("text", { x: 18, y: 146, class: "svg-mono", "font-size": 10, fill: "#5a5a5a" }, scene.claraLog),
       svgEl("text", { x: 18, y: 168, class: "svg-mono", "font-size": 9.5, fill: "#8c8c84" }, scene.claraSub),
 
-      svgEl("rect", { x: 360, y: 12, width: 244, height: 184, rx: 4, fill: "#ffffff", stroke: "#d0d0c8", "stroke-width": 1.2 }),
-      svgEl("text", { x: 374, y: 34, class: "svg-mono", "font-size": 10.5, "font-weight": 600, fill: "#1a1a1a" }, "SOFIA'S RIDGE (follower)"),
-      svgEl("text", { x: 374, y: 54, class: "svg-mono", "font-size": 10, fill: "#8c8c84" }, scene.sofiaSeq),
+      svgEl("rect", { x: 374, y: 12, width: 230, height: 184, rx: 4, fill: "#ffffff", stroke: "#d0d0c8", "stroke-width": 1.2 }),
+      svgEl("text", { x: 388, y: 34, class: "svg-mono", "font-size": 10.5, "font-weight": 600, fill: "#1a1a1a" }, "SOFIA'S RIDGE (follower)"),
+      svgEl("text", { x: 388, y: 54, class: "svg-mono", "font-size": 10, fill: "#8c8c84" }, scene.sofiaSeq),
       svgEl("rect", {
-        x: 374,
+        x: 388,
         y: 70,
-        width: 216,
+        width: 202,
         height: 48,
         rx: 3,
         fill: scene.sofiaSync ? "#eef7f1" : "#fdf5e6",
         stroke: scene.sofiaSync ? "#a9d5bc" : "#e7c98f",
         "stroke-width": 1.2,
       }),
-      svgEl("text", { x: 386, y: 98, class: "svg-mono", "font-size": 12, "font-weight": 600, fill: "#1a1a1a" }, scene.sofiaVal),
-      svgEl("text", { x: 374, y: 146, class: "svg-mono", "font-size": 10, fill: "#5a5a5a" }, scene.sofiaNote),
+      svgEl("text", { x: 400, y: 98, class: "svg-mono", "font-size": 12, "font-weight": 600, fill: "#1a1a1a" }, scene.sofiaVal),
+      svgEl("text", { x: 388, y: 146, class: "svg-mono", "font-size": 10, fill: "#5a5a5a" }, scene.sofiaNote),
 
       svgEl("line", {
-        x1: 254,
+        x1: 240,
         y1: 102,
-        x2: 354,
+        x2: 368,
         y2: 102,
         stroke: scene.broken ? "#a63228" : "#216e49",
         "stroke-width": 1.6,
@@ -1208,7 +1121,7 @@
         sofiaSync: true,
         sofiaNote: "applyFrames() ✓",
         linkLabel: "Frame #1 →",
-        caption: "<code>exportFrames(sinceSeq = 0)</code> ships Frame #1 across the ridge; Sofia applies it cleanly.",
+        caption: "<code>exportFrames(sinceSeq = 0'u64)</code> ships Frame #1 across the ridge; Sofia applies it cleanly.",
       },
       {
         claraSeq: "seq #2",
@@ -1260,7 +1173,7 @@
             sofiaNote: "missed Frame #2",
             broken: true,
             linkLabel: "cowSeqGap",
-            linkSub: "Frame #2 compacted away",
+            linkSub: "Frame #2 compacted",
             caption: "Link cut while Clara compacted <code>wal.cow</code>. Reconnecting returns <code>cowSeqGap</code> instead of skipping frames.",
           }),
         3800,
@@ -1276,7 +1189,7 @@
             sofiaNote: "applySnapshot() ✓",
             snapFlow: true,
             linkLabel: "snapshot →",
-            linkSub: "resumes normal frames",
+            linkSub: "resumes frames",
             caption: "<code>exportSnapshot()</code> and <code>applySnapshot()</code> bring Sofia straight to <code>seq #2</code> cleanly.",
           }),
         5400,
@@ -1291,6 +1204,5 @@
   initThreadsDiagram();
   initZigZagDiagram();
   initZoneMapDiagram();
-  initStagingDiagram();
   initReplDiagram();
 })();

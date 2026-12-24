@@ -65,14 +65,19 @@ proc verifyWalPrefixDisk(
   var prevSeq = walBaseSeq
   var hdrBytes: array[WalHeaderSize, byte]
   var chunk = newSeq[byte](StreamBufCap)
+  var ra = initReadAheadReader(f, walSize)
+  var lastGateRefill = high(uint64)
   var pos = 0'i64
   while pos < walSize:
-    if scrubMustStop(gate):
-      return err(scrubStoppedErr())
+    if ra.refills != lastGateRefill:
+      if scrubMustStop(gate):
+        return err(scrubStoppedErr())
+      lastGateRefill = ra.refills
     var hdr: WalHeader
     var frameEnd = 0'i64
     case ?probeWalFrameHeaderAtDisk(
-      f, pos, walSize, exactRead = true, checkPlatformLimit = false, hdrBytes, hdr, frameEnd
+      f, pos, walSize, exactRead = true, checkPlatformLimit = false, hdrBytes, hdr, frameEnd,
+      ra = addr ra,
     )
     of wpsTruncHeader, wpsEof:
       return err(cowErr(cowCorrupt, "truncated WAL frame header at byte " & $pos))
@@ -100,11 +105,11 @@ proc verifyWalPrefixDisk(
     var c = walFrameCrcSeed(hdrBytes)
     var off = payloadStart
     while off < frameEnd:
-      if scrubMustStop(gate):
-        return err(scrubStoppedErr())
       let n = int(min(int64(chunk.len), frameEnd - off))
-      ?osPreadExact(f, addr chunk[0], n, off)
-      c = crc32Update(c, chunk.toOpenArray(0, n - 1))
+      if n > ReadAheadBufCap div 2 and scrubMustStop(gate):
+        return err(scrubStoppedErr())
+      ?ra.readExactAt(addr chunk[0], n, off)
+      c = crc32cUpdate(c, chunk.toOpenArray(0, n - 1))
       off += int64(n)
     if (not c) != hdr.frameCrc:
       return err(cowErr(cowBitRot, "WAL frame #" & $hdr.seqNo & " checksum mismatch"))
@@ -124,6 +129,7 @@ type TrackedDiskPlan = object
   dir: string
   snapBase: SnapBase
   fromRollback: bool
+  rollbackPending: bool ## Live snapshot install passed commit point but did not finish rename.
   walSize: int64
   lineageId: uint64
   writtenFrameSeq: uint64
@@ -133,6 +139,7 @@ proc trackedDiskPlanLocked(st: ptr VolumeState): TrackedDiskPlan {.gcsafe.} =
     dir: st.dir.toString(),
     snapBase: st.snapBase,
     fromRollback: st.snapFromRollback,
+    rollbackPending: st.rollbackPending,
     walSize: st.walSize,
     lineageId: st.lineageId,
     writtenFrameSeq: st.writtenFrameSeq,
@@ -141,10 +148,13 @@ proc trackedDiskPlanLocked(st: ptr VolumeState): TrackedDiskPlan {.gcsafe.} =
 proc verifyTrackedFilesDisk(
     plan: TrackedDiskPlan, gate: ptr ScrubGate, report: var VolumeVerifyReport
 ): Result[void, CowError] {.gcsafe.} =
-  ## Streams `snapshot.cow` (or the `rollback.cow` that a read-only volume
-  ## loaded) and the tracked prefix of `wal.cow`, and compares them with
-  ## `plan`. It truncates nothing.
-  let snapFilePath = snapOrRollbackPath(plan.dir, plan.fromRollback)
+  ## Streams `snapshot.cow` (or `rollback.cow` for a read-only open or unfinished
+  ## committed install) and the tracked prefix of `wal.cow`, comparing with `plan`.
+  ## It truncates nothing.
+  var fromRollback = plan.fromRollback
+  if plan.rollbackPending and not fromRollback:
+    fromRollback = ?fileExistsStrict(rollbackPath(plan.dir))
+  let snapFilePath = snapOrRollbackPath(plan.dir, fromRollback)
   let sfOpt = ?openOsFileIfExists(snapFilePath, omRead)
   if sfOpt.isNone:
     if plan.snapBase.size != 0'i64:
@@ -162,7 +172,7 @@ proc verifyTrackedFilesDisk(
         hdr.lineageId != plan.snapBase.lineageId or hdr.lastFrameSeq != plan.snapBase.lastFrameSeq:
       return err(snapChangedAtErr(snapFilePath))
     report.snapshotVerified = true
-  if plan.fromRollback:
+  if fromRollback:
     # The WAL belongs to the history that the committed install replaced.
     report.rollbackPending = true
     return ok()
@@ -186,47 +196,74 @@ proc verifyTrackedFilesDisk(
 
 proc verifyRamBlocks(st: ptr VolumeState, report: var VolumeVerifyReport): Result[void, CowError] {.gcsafe.} =
   ## Pins an O(1) internal snapshot and verifies the CRC32C of every unique
-  ## live block in 64-block reader-pin batches outside `st.lock`.
+  ## live block in 64-block reader-pin batches outside `st.lock`, using a
+  ## 1-bit-per-slot bitset instead of an O(N) `seq` + `HashSet`.
   var pin: PinnedSnapshot
+  var slotCap = 0
   withLock st.lock:
     if st.closed:
       return err(volClosedErr())
     pin = pinSnapshotLocked(st)
+    slotCap = st.arena.slots.len
   defer:
     unpinSnapshot(st, pin)
 
-  var slotOrder: seq[SnapshotSlotRef]
-  ?collectSnapshotSlots(pin.sd.root, 0, slotOrder)
+  var seenBits = newSeq[uint64]((slotCap + 63) div 64)
+  var chunk: seq[SnapshotSlotRef] = newSeqOfCap[SnapshotSlotRef](PinBatch)
 
-  var batchBytes = 0'u64
-  walkPinnedSnapshotBlocks(
-    st, pin, slotOrder, checkRetiredVal = false,
-    "volume state changed during verify",
-    "verify block slot unavailable",
-    "verify block invalidated",
-    hdr, unusedErr, batchLen, badSlot,
-    onBitRotBody = (block:
-      # Identify the first key referencing the damaged block (a `clone` may share it).
-      let badKey = findKeyForSlot(pin.sd.root, badSlot)
-      let keyText =
-        if badKey.isSome: "of key " & keyPreview(badKey.get())
-        else: "of an unknown key"
-      return err(
-        cowErr(
-          cowBitRot,
-          "checksum mismatch in the block " & keyText & " at arena slot " & $badSlot &
-            " (bit-rot detected)",
+  proc verifyChunk(
+      st: ptr VolumeState,
+      pin: PinnedSnapshot,
+      chunk: seq[SnapshotSlotRef],
+      report: var VolumeVerifyReport,
+  ): Result[void, CowError] {.gcsafe.} =
+    var batchBytes = 0'u64
+    walkPinnedSnapshotBlocks(
+      st, pin, chunk, checkRetiredVal = false,
+      "volume state changed during verify",
+      "verify block slot unavailable",
+      "verify block invalidated",
+      hdr, unusedErr, batchLen, badSlot,
+      onBitRotBody = (block:
+        let badKey = findKeyForSlot(pin.sd.root, badSlot)
+        let keyText =
+          if badKey.isSome: "of key " & keyPreview(badKey.get())
+          else: "of an unknown key"
+        return err(
+          cowErr(
+            cowBitRot,
+            "checksum mismatch in the block " & keyText & " at arena slot " & $badSlot &
+              " (bit-rot detected)",
+          )
         )
-      )
-    ),
-    onBatchDoneBody = (block:
-      report.ramBlocksChecked += batchLen
-      report.ramBytesChecked += batchBytes
-      batchBytes = 0'u64
-    ),
-  ):
-    discard unusedErr
-    batchBytes += uint64(hdr.len)
+      ),
+      onBatchDoneBody = (block:
+        report.ramBlocksChecked += batchLen
+        report.ramBytesChecked += batchBytes
+        batchBytes = 0'u64
+      ),
+    ):
+      discard unusedErr
+      batchBytes += uint64(hdr.len)
+    ok()
+
+  var cur = initBorrowedCursor[string, LiveEntry](pin.sd.root)
+  if cur.seekFirst():
+    while cur.valid:
+      let ent = cur.val()
+      let wordIdx = int(ent.slot shr 6)
+      let bitMask = 1'u64 shl (ent.slot and 63'u32)
+      if wordIdx >= seenBits.len:
+        seenBits.setLen(wordIdx + 1)
+      if (seenBits[wordIdx] and bitMask) == 0'u64:
+        seenBits[wordIdx] = seenBits[wordIdx] or bitMask
+        chunk.add((ent.slot, ent.gen))
+        if chunk.len == PinBatch:
+          ?verifyChunk(st, pin, chunk, report)
+          chunk.setLen(0)
+      discard cur.next()
+  if chunk.len > 0:
+    ?verifyChunk(st, pin, chunk, report)
   ok()
 
 proc verifyDiskFiles(st: ptr VolumeState, report: var VolumeVerifyReport): Result[void, CowError] {.gcsafe.} =
@@ -313,51 +350,63 @@ type SnapScrubState = enum
   sssDamagedHeader ## A check failed, and the header is not known.
   sssDamagedBody   ## The header passed its checks, and a later check failed.
 
-proc streamCheckSnapshotLayout(f: OsFile, fileLen: int64): Result[void, CowError] {.gcsafe.} =
-  ## Walks the body of a snapshot whose checksums are correct, without a copy
-  ## of its blocks. It checks the counts, the lengths, the block index of
-  ## each entry, that each key occurs one time, and that no byte follows the
-  ## last entry. A load (`streamLoadSnapshotInto`) makes the same checks.
+proc streamCheckSnapshotLayout(
+    f: OsFile, fileLen: int64, outBodyCrc: ptr uint32 = nil
+): Result[void, CowError] {.gcsafe.} =
+  ## Walks the body of a snapshot without copying its blocks. Checks counts,
+  ## lengths, block indices, unique keys, and trailing bytes. When `outBodyCrc`
+  ## is non-nil, computes the rolling CRC32C in the same single pass on sorted
+  ## snapshots (halving offline scrub I/O).
   let bodyLen = fileLen - 4'i64
-  var rd = initSnapStreamReader(f, bodyLen)
+  var rd = initSnapStreamReader(f, bodyLen, trackCrc = not outBodyCrc.isNil)
   var hdrBytes: array[SnapHeaderSize, byte]
   ?rd.readExact(addr hdrBytes[0], SnapHeaderSize)
+  if not outBodyCrc.isNil:
+    rd.crc = snapCrcSeed(hdrBytes)
   readSnapshotBlockCount(rd, "", blockCount)
   walkSnapshotBlocks(rd, "", blockCount, valLenU):
     ?rd.skip(int64(valLenU))
   readSnapshotEntryCount(rd, "", entryCount)
   let entriesAt = rd.fileOff - int64(rd.bufLen - rd.bufPos)
-  # The writers of `nim-cow` write the keys in ascending order, so one
-  # comparison with the previous key finds a duplicate. Other images need a
-  # set of all keys.
-  for withSet in [false, true]:
-    var er = initSnapStreamReader(f, bodyLen)
-    er.fileOff = entriesAt
-    var prev = ""
-    var keys: HashSet[string]
-    var unsorted = false
-    walkSnapshotEntries(er, "", blockCount, entryCount, i, key, kVer, blkIdx):
-      discard (kVer, blkIdx)
-      if withSet:
-        if keys.containsOrIncl(key):
-          return err(snapDupKeyErr())
-      elif i > 0'u32 and key <= prev:
-        unsorted = true
-        break
-      else:
-        prev = key
-    if not unsorted:
-      checkSnapshotNoTrailing(er, "")
-      return ok()
+  # Pass 1 (sorted fast path): reuses `rd` so the rolling CRC covers the full
+  # snapshot in one disk pass. Falls back to HashSet only for unsorted images.
+  var prev = ""
+  var unsorted = false
+  walkSnapshotEntries(rd, "", blockCount, entryCount, i, key, kVer, blkIdx):
+    discard (kVer, blkIdx)
+    if i > 0'u32 and key <= prev:
+      unsorted = true
+      break
+    prev = key
+  if not unsorted:
+    checkSnapshotNoTrailing(rd, "")
+    if not outBodyCrc.isNil:
+      outBodyCrc[] = not rd.crc
+    return ok()
+
+  # Out-of-order keys are usually bit-rot. Verify the whole-file CRC first so
+  # only an intact unsorted image from an external writer enters the O(N) set.
+  var verifiedCrc = 0'u32
+  ?streamVerifySnapshotBody(f, fileLen, hdrBytes, verifiedCrc)
+  var er = initSnapStreamReader(f, bodyLen)
+  er.fileOff = entriesAt
+  var keys: HashSet[string]
+  walkSnapshotEntries(er, "", blockCount, entryCount, i, key, kVer, blkIdx):
+    discard (i, kVer, blkIdx)
+    if keys.containsOrIncl(key):
+      return err(snapDupKeyErr())
+  checkSnapshotNoTrailing(er, "")
+  if not outBodyCrc.isNil:
+    outBodyCrc[] = verifiedCrc
   ok()
 
 proc scrubSnapshotFileIo(
     path, label: string, report: var VolumeVerifyReport, outHdr: var SnapshotHeader
 ): Result[SnapScrubState, CowError] {.gcsafe.} =
   ## Checks the `CSNP` file at `path` like an open does: the header, the
-  ## footer CRC32C and the layout. Adds a defect to `report.issues`, after
-  ## `label`. Returns an error only if an I/O error stops the scrub of the
-  ## file.
+  ## footer CRC32C and the layout in a single pass on healthy sorted snapshots.
+  ## Adds a defect to `report.issues`, after `label`. Returns an error only if
+  ## an I/O error stops the scrub of the file.
   let fOpt = ?openOsFileIfExists(path, omRead)
   if fOpt.isNone:
     return ok(sssMissing)
@@ -374,14 +423,25 @@ proc scrubSnapshotFileIo(
       return err(hr.error)
     report.addIssue(label, hr.error.kind, $hr.error)
     return ok(sssDamagedHeader)
-  var crc = 0'u32
-  var check = streamVerifySnapshotBody(f, fileLen, hdrBytes, crc)
-  if check.isOk:
-    check = streamCheckSnapshotLayout(f, fileLen)
+  var bodyCrc = 0'u32
+  var check = streamCheckSnapshotLayout(f, fileLen, addr bodyCrc)
   if check.isErr:
     if check.error.kind notin ScrubDefectKinds:
       return err(check.error)
+    # Classify bit-rot before layout corruption, matching `loadRecoverySnapshotIo`.
+    var verifyCrc = 0'u32
+    let vr = streamVerifySnapshotBody(f, fileLen, hdrBytes, verifyCrc)
+    if vr.isErr:
+      if vr.error.kind notin ScrubDefectKinds:
+        return err(vr.error)
+      report.addIssue(label, vr.error.kind, $vr.error)
+      return ok(sssDamagedBody)
     report.addIssue(label, check.error.kind, $check.error)
+    return ok(sssDamagedBody)
+  var footer: array[4, byte]
+  ?osPreadExact(f, addr footer[0], 4, fileLen - 4'i64)
+  if bodyCrc != storedSnapshotCrc(footer):
+    report.addIssue(label, cowBitRot, $snapChecksumErr())
     return ok(sssDamagedBody)
   ok(sssValid)
 
@@ -394,6 +454,7 @@ type
   WalScrubState = object
     walFile: OsFile
     fileLen: int64
+    ra: ReadAheadReader
     payloadBuf: seq[byte]
     snapKnown: bool
     snapSeq: uint64
@@ -414,7 +475,8 @@ proc scrubWalFrameBodyIo(
   ## Verifies frame CRC32C and decodes ops for a header-valid WAL frame,
   ## distinguishing a recoverable torn tail from mid-WAL corruption.
   if ?probeWalFramePayloadAtDisk(
-      scrub.walFile, frameStart, hdrBytes, hdr, exactRead = true, scrub.payloadBuf
+      scrub.walFile, frameStart, hdrBytes, hdr, exactRead = true, scrub.payloadBuf,
+      ra = addr scrub.ra,
     ) != wpsValid:
     let probe = scanCorruptMiddleWalFrameDisk(
       scrub.walFile, scrub.fileLen, frameEnd, scrub.lastSeenSeq, scrub.snapSeq
@@ -517,6 +579,7 @@ proc scrubWalFileIo(
   var scrub = WalScrubState(
     walFile: f,
     fileLen: fileLen,
+    ra: initReadAheadReader(f, fileLen),
     snapKnown: snapKnown,
     snapSeq: snapSeq,
     snapLineage: snapLineage,
@@ -530,7 +593,7 @@ proc scrubWalFileIo(
     var frameEnd = 0'i64
     case ?probeWalFrameHeaderAtDisk(
       f, frameStart, fileLen, exactRead = true, checkPlatformLimit = true,
-      hdrBytes, hdr, frameEnd,
+      hdrBytes, hdr, frameEnd, ra = addr scrub.ra,
     )
     of wpsTruncHeader, wpsTruncPayload, wpsEof:
       report.tornTailBytes = fileLen - frameStart
@@ -621,7 +684,7 @@ proc scrubVolumeDir*(dir: string): Result[VolumeVerifyReport, CowError] =
   if dir.len == 0:
     return err(volEmptyDirErr())
   let absDir = ?resolveAbsPath(dir)
-  if not dirExists(absDir):
+  if not ?dirExistsStrict(absDir):
     return err(dirNotFoundErr("volume", absDir))
   var lk = ?acquireDirLockShared(absDir)
   defer: releaseDirLock(lk)

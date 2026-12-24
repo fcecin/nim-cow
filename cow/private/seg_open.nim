@@ -221,12 +221,13 @@ proc scanUnsealedSegmentRecordsIo(
   var pos = int64(SegHeaderSize)
   var scan = UnsealedScanResult(validBytes: pos)
   var payloadBuf, unusedChunk: seq[byte]
+  var ra = initReadAheadReader(f, fileLen)
   while pos < fileLen:
     var recHdr: RecHeader
     var endPos = 0'i64
     let stProbe = ?probeRecordAtDisk(
       f, pos, fileLen, exactRead = true, checkPlatformLimit = true,
-      recHdr, endPos, unusedChunk, addr payloadBuf,
+      recHdr, endPos, unusedChunk, addr payloadBuf, ra = addr ra,
     )
     case stProbe
     of rpsTruncHeader, rpsTruncPayload:
@@ -280,6 +281,33 @@ proc applyUnsealedTailRepairLocked(
   setDatIdentityLocked(st, segId, uint64(validBytes), nextSegIdent)
   ok()
 
+proc reDirtySegmentRange(
+    scanned, targetFile: OsFile, fromOff, validBytes: int64
+): Result[void, CowError] {.gcsafe.} =
+  ## Re-writes `[fromOff ..< validBytes)` in 64 KiB chunks back to `targetFile` via
+  ## `osPwriteAll` so Linux clean-page amnesia after a failed `fsync` can never
+  ## let a fresh `osSync` return 0 without flushing unconfirmed bytes to media.
+  if validBytes <= fromOff:
+    return ok()
+  var buf = newSeq[byte](int(min(int64(StreamBufCap), validBytes - fromOff)))
+  var off = fromOff
+  while off < validBytes:
+    let n = int(min(int64(buf.len), validBytes - off))
+    ?osPreadExact(scanned, addr buf[0], n, off)
+    ?osPwriteAll(targetFile, buf.toOpenArray(0, n - 1), off)
+    off += int64(n)
+  ok()
+
+proc reDirtyRecoveredSegmentIo(
+    path: string, validBytes: int64
+): Result[void, CowError] {.gcsafe.} =
+  ## Rewrites the recovered valid prefix of an unsealed `.dat` file in place so
+  ## pages left clean in the OS page cache after a prior failed `fsync` become
+  ## dirty again before any future `syncSegment` / `sealSegment` certifies them.
+  var f = ?openOsFile(path, omReadWrite)
+  defer: closeOsFile(f)
+  reDirtySegmentRange(f, f, 0'i64, validBytes)
+
 proc recoverUnsealedSegmentDiskLocked(
     st: ptr SegmentStoreState, segId: uint64
 ): Result[void, CowError] =
@@ -332,7 +360,10 @@ proc recoverUnsealedSegmentDiskLocked(
   if scan.corruptMiddle:
     return err(segCorruptMiddleErr(segId, scan.validBytes))
   if scan.truncated:
-    return applyUnsealedTailRepairLocked(st, path, segId, fileLen, scan.validBytes, segIdent)
+    ?applyUnsealedTailRepairLocked(st, path, segId, fileLen, scan.validBytes, segIdent)
+  if not readOnly and reDirtyRecoveredSegmentIo(path, scan.validBytes).isErr:
+    # Keep data readable; `recoverSegment` re-dirties from `syncedBytes == 0` and heals poison.
+    markSegPoisonedLocked(st, segId)
   ok()
 
 # --- Store configuration, open & directory wipe ------------------------------
@@ -351,8 +382,10 @@ type SegmentStoreConfig* = object
   ## Make a value with `defaultSegmentStoreConfig()` or an object constructor
   ## such as `SegmentStoreConfig(maxOpenReadFds: 8)`. They give each field
   ## that you do not name the default below. A declaration without a value
-  ## (`var cfg: SegmentStoreConfig`) sets each field to zero, which turns off
-  ## `createDir`.
+  ## (`var cfg: SegmentStoreConfig`) zeroes every field — turning off
+  ## `createDir`, `sealOnRotate` (causing slow full-history unsealed scans on
+  ## reopen), `verifyIndexesOnOpen`, and `maxOpenReadFds` — so `openSegmentStore`
+  ## rejects `maxOpenReadFds <= 0` with `cowInvalidArg`.
   createDir*: bool = true
     ## Creates a missing directory and its missing ancestors, and syncs their
     ## parents. If a sync fails, the open removes the empty directories that
@@ -371,12 +404,18 @@ type SegmentStoreConfig* = object
     ## `deleteMeta` and `crash` return `cowReadOnly`.
   maxOpenReadFds*: int = 64
     ## Size of the cache of read descriptors for unlocked `pread()` calls
-    ## (clamped to `>= 1`).
+    ## (must be `>= 1`, else `openSegmentStore` returns `cowInvalidArg`).
   verifyExternalChanges*: bool = false
     ## Checks on each `read`, `append` and `syncSegment` (`fstat`, `stat` and
     ## a header `pread`) that no other process changed or removed a segment
     ## file. The default relies on the exclusive `<dir>/.lock`, the record
     ## checksums and the checks at open, recovery and seal.
+  verifyIndexesOnOpen*: bool = true
+    ## Streams and CRC32C-verifies every sealed `.idx` body during
+    ## `openSegmentStore`. Set to `false` on large cold archives with thousands
+    ## of multi-megabyte `.idx` files to validate only each `.idx` header and
+    ## `.dat` binding in O(1) at open (full body CRC still runs on `readIndex`,
+    ## `verify`, and `scrubSegmentStoreDir`).
   targetSegmentBytes*: uint64 = 0
     ## The size at which `appendAuto` starts a new segment. A record that
     ## would make a segment with records larger goes to the next segment.
@@ -385,15 +424,24 @@ type SegmentStoreConfig* = object
   sealOnRotate*: bool = true
     ## When `appendAuto` starts a new segment, it first seals the full one
     ## with `sealSegment(sync = true)`, so that a later open does not scan it.
+  durability*: Durability = durBuffered
+    ## Controls when `append` / `appendAuto` calls `fsync` on the segment file:
+    ## * `durBuffered` (default): writes to the OS page cache; `syncSegment()`,
+    ##   `syncAll()`, `sealIndex(sync = true)`, and clean `closeChecked()` make
+    ##   appends durable.
+    ## * `durSync`: calls `fsync` on every `append` / `appendAuto` so an `ok()`
+    ##   return survives power loss immediately.
+    ## `durManual` and `durMemory` are rejected with `cowInvalidArg`.
   hooks*: SegmentHooks
-    ## Layer 0 callback table (or `SegmentMux.toHooks()`). The open takes
+    ## Layer 0 callback table (or `chainSegmentHooks(...)`). The open takes
     ## ownership at the call. If the open or `onAttach` fails, it runs
     ## `hooks.onDestroy(hooks.ctx)`. Thus do not give one hook table to two
     ## opens.
 
 func defaultSegmentStoreConfig*(): SegmentStoreConfig =
   ## Returns the default options. They set `createDir`, 64 read descriptors,
-  ## 64 MiB segments with `sealOnRotate` for `appendAuto`, and no hooks.
+  ## 64 MiB segments with `sealOnRotate` for `appendAuto`, `durBuffered`
+  ## durability (synced on `closeChecked()`), and no hooks.
   ## `openMemorySegmentStore` uses them too.
   SegmentStoreConfig()
 
@@ -402,7 +450,7 @@ proc finishInterruptedDropsOnOpen(absDir: string): Result[void, CowError] {.gcsa
   ## markers under the exclusive directory lock before scanning live segments.
   try:
     var pendingDrops: seq[uint64]
-    for kind, path in walkDir(absDir):
+    for kind, path in walkDir(absDir, checkDir = true):
       if kind != pcFile:
         continue
       let name = extractFilename(path)
@@ -431,35 +479,107 @@ proc finishInterruptedDropsOnOpen(absDir: string): Result[void, CowError] {.gcsa
     return err(osExcErr("cannot initialize segment directory `" & absDir & "`", e))
   ok()
 
+proc dropDamagedSegmentsDiskIo(
+    absDir: string, segIds: openArray[uint64]
+): Result[void, CowError] {.gcsafe.} =
+  ## Crash-atomically deletes `segIds` on disk using the `.drop` marker
+  ## protocol (create `.drop` -> fsyncDir -> unlink `.idx`/`.idx.tmp`/`.dat` ->
+  ## fsyncDir -> unlink `.drop` -> fsyncDir). Caller holds the exclusive `.lock`.
+  if segIds.len == 0:
+    return ok()
+  for segId in segIds:
+    var mf = ?openOsFile(dropMarkerPath(absDir, segId), omReadWriteCreate)
+    closeOsFile(mf)
+  ?fsyncDir(absDir)
+  for segId in segIds:
+    for target in [
+      idxPath(absDir, segId),
+      idxTmpPath(absDir, segId),
+      datPath(absDir, segId),
+    ]:
+      ?unlinkFileSafe(target, syncDir = false)
+  ?fsyncDir(absDir)
+  for segId in segIds:
+    ?unlinkFileSafe(dropMarkerPath(absDir, segId), syncDir = false)
+  ?fsyncDir(absDir)
+  ok()
+
+proc addUniqueSegId(ids: var seq[uint64], segId: uint64) =
+  for existing in ids:
+    if existing == segId:
+      return
+  ids.add(segId)
+
 proc recoverSegmentStoreDiskLocked(
-    st: ptr SegmentStoreState, absDir: string, readOnly: bool
+    st: ptr SegmentStoreState,
+    absDir: string,
+    readOnly: bool,
+    skipCorrupt = false,
+    outSkipped: ptr seq[uint64] = nil,
 ): Result[void, CowError] {.gcsafe.} =
   var allIdxIds: seq[uint64]
   var tornHdrIds: seq[uint64]
-  ?refreshSizesFromDiskLocked(st, addr allIdxIds, addr tornHdrIds)
+  var damagedIds: seq[uint64]
+  ?refreshSizesFromDiskLocked(
+    st, addr allIdxIds, addr tornHdrIds,
+    outDamagedIds = if skipCorrupt: addr damagedIds else: nil,
+  )
   if absDir.len == 0:
     return ok()
   if not readOnly:
     # 0. Repair any bad header slot left by an interrupted header write.
     for segId in tornHdrIds:
-      ?repairTornHeaderSlotIo(datPath(absDir, segId))
-  # 1. Verify every `.idx` file with streaming CRC32C and `.dat` binding.
+      if segId in damagedIds:
+        continue
+      let rr = repairTornHeaderSlotIo(datPath(absDir, segId))
+      if rr.isErr:
+        if skipCorrupt and rr.error.kind in {cowCorrupt, cowBitRot}:
+          damagedIds.addUniqueSegId(segId)
+        else:
+          return err(rr.error)
+  # 1. Verify every `.idx` file's `.dat` binding (and streaming CRC32C when `verifyIndexesOnOpen`).
   for segId in allIdxIds:
+    if segId in damagedIds:
+      continue
     let datIdx = findBySegId(st.datSizes, segId)
-    if datIdx < 0:
+    if datIdx < 0 or st.datSizes[datIdx].incarnation == 0'u64:
+      if skipCorrupt:
+        damagedIds.addUniqueSegId(segId)
+        continue
       return err(segMissingSealedDatErr(segId))
-    let vr = verifyIdxDiskBinding(idxPath(absDir, segId), segId, st.datSizes[datIdx])
+    let vr = verifyIdxDiskBinding(
+      idxPath(absDir, segId), segId, st.datSizes[datIdx],
+      verifyBodyCrc = st.verifyIndexesOnOpen,
+    )
     if vr.isErr and vr.error.kind != cowNotFound:
-      return err(vr.error)
+      if skipCorrupt and vr.error.kind in {cowCorrupt, cowBitRot}:
+        damagedIds.addUniqueSegId(segId)
+      else:
+        return err(vr.error)
   # 2. Recover unsealed segments on open so later appends never land behind a torn tail.
   var unsealedIds: seq[uint64]
   for i in 0 ..< st.datSizes.len:
     let segId = st.datSizes[i].segId
-    let sealed = ?fileExistsStrict(idxPath(absDir, segId))
+    let sealed = findBySegId(st.idxSizes, segId) >= 0
     if not sealed:
       unsealedIds.add(segId)
   for segId in unsealedIds:
-    ?recoverUnsealedSegmentDiskLocked(st, segId)
+    if segId in damagedIds:
+      continue
+    let ur = recoverUnsealedSegmentDiskLocked(st, segId)
+    if ur.isErr:
+      if skipCorrupt and ur.error.kind in {cowCorrupt, cowBitRot}:
+        damagedIds.addUniqueSegId(segId)
+      else:
+        return err(ur.error)
+  # 3. In opt-in recovery mode (`recoverSegmentStore`), crash-atomically drop
+  #    every damaged segment and refresh tracking from the surviving files.
+  if skipCorrupt and damagedIds.len > 0:
+    damagedIds.sort()
+    ?dropDamagedSegmentsDiskIo(absDir, damagedIds)
+    ?refreshSizesFromDiskLocked(st)
+    if not outSkipped.isNil:
+      outSkipped[] = damagedIds
   ok()
 
 proc drainSegActivityLocked(st: ptr SegmentStoreState) {.inline, gcsafe.} =
@@ -477,6 +597,7 @@ proc abortFailedSegAttach(st: ptr SegmentStoreState) {.gcsafe.} =
   withLock st.writeLock:
     withLock st.lock:
       st.closed = true
+      bumpSegChangeEpochLocked(st)
       if st.closeState == csOpen:
         st.closeState = csClosing
         when compileOption("threads"):
@@ -492,7 +613,12 @@ proc abortFailedSegAttach(st: ptr SegmentStoreState) {.gcsafe.} =
       st.closeState = csClosed
       broadcast(st.closeCond)
 
-proc openSegmentStoreImpl(dir: string, cfg: SegmentStoreConfig): Result[SegmentStore, CowError] =
+proc openSegmentStoreImpl(
+    dir: string,
+    cfg: SegmentStoreConfig,
+    skipCorrupt = false,
+    outSkipped: ptr seq[uint64] = nil,
+): Result[SegmentStore, CowError] =
   ## Opens a segment store on `dir`, or in RAM when `dir == ""`. It owns
   ## `cfg.hooks` from the start.
   var ownedHooks = cfg.hooks
@@ -505,6 +631,21 @@ proc openSegmentStoreImpl(dir: string, cfg: SegmentStoreConfig): Result[SegmentS
     if not hooksTransferred:
       destroy(ownedHooks)
   let readOnly = cfg.readOnly
+  if cfg.durability notin {durBuffered, durSync}:
+    return err(
+      cowErr(
+        cowInvalidArg,
+        "SegmentStoreConfig.durability must be durBuffered or durSync",
+      )
+    )
+  if cfg.maxOpenReadFds <= 0:
+    return err(
+      cowErr(
+        cowInvalidArg,
+        "SegmentStoreConfig.maxOpenReadFds must be >= 1 " &
+        "(if declared with `var cfg: SegmentStoreConfig`, use `SegmentStoreConfig(...)`)",
+      )
+    )
   if readOnly and dir.len == 0:
     return err(cowErr(cowInvalidArg, "readOnly = true needs a segment directory"))
   let absDir = ?resolveAbsPath(dir)
@@ -518,10 +659,14 @@ proc openSegmentStoreImpl(dir: string, cfg: SegmentStoreConfig): Result[SegmentS
   dirLockTransferred = true
   st.maxOpenReadFds = max(1, cfg.maxOpenReadFds)
   st.verifyExternalChanges = cfg.verifyExternalChanges
+  st.verifyIndexesOnOpen = cfg.verifyIndexesOnOpen
   st.targetSegmentBytes = effectiveTargetSegmentBytes(cfg.targetSegmentBytes)
   st.sealOnRotate = cfg.sealOnRotate
+  st.syncEachAppend = cfg.durability == durSync
   st.readOnly = readOnly
-  st.metaDirSynced = true
+  # A stopped process can leave a `deleteMeta` unlink without a durable
+  # directory sync, so the first `deleteMeta(sync = true)` or `syncAll` syncs.
+  st.metaDirSynced = false
   st.hooks = ownedHooks
   ownedHooks = default(SegmentHooks)
   hooksTransferred = true
@@ -534,7 +679,9 @@ proc openSegmentStoreImpl(dir: string, cfg: SegmentStoreConfig): Result[SegmentS
   discard allocAndRegisterSegStore(st)
   var openRes: Result[void, CowError]
   withLock st.lock:
-    openRes = recoverSegmentStoreDiskLocked(st, absDir, readOnly)
+    openRes = recoverSegmentStoreDiskLocked(
+      st, absDir, readOnly, skipCorrupt = skipCorrupt, outSkipped = outSkipped
+    )
   if openRes.isErr:
     destroySegState(st)
     return err(openRes.error)
@@ -595,11 +742,68 @@ proc openSegmentStoreReadOnly*(dir: string): Result[SegmentStore, CowError] =
   ## `SegmentStoreConfig(readOnly: true)`. Nothing on disk changes.
   openSegmentStore(dir, SegmentStoreConfig(readOnly: true))
 
+proc recoverSegmentStore*(
+    dir: string, cfg = defaultSegmentStoreConfig()
+): Result[tuple[store: SegmentStore, skippedSegments: seq[uint64]], CowError] =
+  ## Opt-in recovery open for a segment store that `openSegmentStore` refused
+  ## due to one or more damaged segments (bad `.idx` checksum or `.dat` binding,
+  ## missing or damaged sealed `.dat` header, or mid-segment corruption in an
+  ## unsealed segment). Crash-atomically drops each damaged segment via the
+  ## `.drop` marker protocol so the remaining healthy segments open cleanly,
+  ## returning both the open handle and the sorted IDs of all dropped segments.
+  ##
+  ## Never drops segments written by an unsupported newer format version
+  ## (`cowUnsupportedFormat`). Rejects empty `dir` and `readOnly = true` with
+  ## `cowInvalidArg`.
+  if dir.len == 0 or cfg.readOnly:
+    var hooks = cfg.hooks
+    destroy(hooks)
+    return err(
+      cowErr(
+        cowInvalidArg,
+        if dir.len == 0: "segment directory is empty"
+        else: "recoverSegmentStore requires a writable open (readOnly = false)",
+      )
+    )
+  var skipped: seq[uint64]
+  let store = ?openSegmentStoreImpl(dir, cfg, skipCorrupt = true, outSkipped = addr skipped)
+  ok((store, skipped))
+
+proc dropSegmentOffline*(dir: string, segId: uint64): Result[uint64, CowError] =
+  ## Internal for `cowctl seg-drop`: acquires the exclusive directory lock on
+  ## `dir` and crash-atomically drops `segId` (`.dat`, `.idx`, `.idx.tmp`,
+  ## `.drop`) without requiring `openSegmentStore` to pass validation first.
+  ## Returns the total bytes removed, `cowNotFound` if no files exist for
+  ## `segId`, or `cowAlreadyLocked` if a live store holds the lock.
+  if dir.len == 0:
+    return err(segEmptyDirErr())
+  let absDir = ?resolveAbsPath(dir)
+  if not ?dirExistsStrict(absDir):
+    return err(cowErr(cowNotFound, "segment directory does not exist: `" & dir & "`"))
+  var lk = ?acquireDirLock(absDir)
+  defer: releaseDirLock(lk)
+  var foundAny = false
+  var totalBytes = 0'u64
+  for p in [
+    datPath(absDir, segId),
+    idxPath(absDir, segId),
+    idxTmpPath(absDir, segId),
+    dropMarkerPath(absDir, segId),
+  ]:
+    let szOpt = ?statDiskFileSizeOpt(p)
+    if szOpt.isSome:
+      foundAny = true
+      totalBytes += szOpt.get()
+  if not foundAny:
+    return err(cowErr(cowNotFound, "segment " & segHex(segId) & " not found in `" & dir & "`"))
+  ?dropDamagedSegmentsDiskIo(absDir, [segId])
+  ok(totalBytes)
+
 proc listCowStoreFiles(absDir: string): Result[seq[string], CowError] =
   ## Returns the filenames of segment store files in `absDir`.
   var names: seq[string]
   try:
-    for kind, path in walkDir(absDir):
+    for kind, path in walkDir(absDir, checkDir = true):
       if kind == pcFile:
         let name = extractFilename(path)
         if isCowStoreFile(name):
@@ -623,7 +827,7 @@ proc wipeSegmentStoreDir*(dir: string): Result[void, CowError] =
   if dir.len == 0:
     return err(segEmptyDirErr())
   let absDir = ?resolveAbsPath(dir)
-  if not dirExists(absDir):
+  if not ?dirExistsStrict(absDir):
     return ok()
   let hasLock = ?fileExistsStrict(absDir / LockFileName)
   let before = ?listCowStoreFiles(absDir)
@@ -650,19 +854,9 @@ proc wipeSegmentStoreDir*(dir: string): Result[void, CowError] =
     ?fsyncDir(absDir)
   ok()
 
-# --- External hook scope & ordered close teardown ----------------------------
+# --- Ordered close teardown --------------------------------------------------
 
-proc enterExternalHookScope*(s: SegmentStore) {.inline, gcsafe.} =
-  ## Internal helper used by `SegmentMux` around live `onAttach`/`onClose` so
-  ## callbacks invoking `s.close()` concurrently with another closer are
-  ## recognized as re-entrant without skewing `activeHookCalls` drain counts.
-  if not s.raw.isNil:
-    tlsPushHookRaw(s.raw, counted = false)
-
-proc leaveExternalHookScope*(s: SegmentStore) {.inline, gcsafe.} =
-  ## Pairs with `enterExternalHookScope`.
-  if not s.raw.isNil:
-    tlsPopHookRaw()
+proc syncAll*(s: SegmentStore): Result[int, CowError] {.gcsafe.}
 
 proc claimSegCloseSlot(
     st: ptr SegmentStoreState, runOnClose: var bool
@@ -712,6 +906,7 @@ proc finalizeSegClose(
       if closeErr.isSome:
         st.closeErr.setError(closeErr.get())
       st.closed = true
+      bumpSegChangeEpochLocked(st)
       broadcast(st.closeCond)
 
   withLock st.lock:
@@ -731,13 +926,7 @@ proc finalizeSegClose(
     return err(closeErr.get())
   ok()
 
-proc closeChecked*(s: SegmentStore): Result[void, CowError] {.gcsafe.} =
-  ## Closes `s`, waiting for in-flight hook callbacks to drain, invoking
-  ## `SegmentHooks.onClose` while `s` is still live (so hooks can flush
-  ## `syncSegment` / seal / write zone maps cleanly), then closing all open
-  ## file descriptors and releasing the directory lock. Propagates any
-  ## `onClose` error while guaranteeing handles and lock are released.
-  ## Safe to call concurrently or more than once.
+proc closeCheckedImpl(s: SegmentStore, syncFirst: bool): Result[void, CowError] {.gcsafe.} =
   if s.raw.isNil:
     return ok()
   let st = s.raw
@@ -752,17 +941,35 @@ proc closeChecked*(s: SegmentStore): Result[void, CowError] {.gcsafe.} =
     drainOtherHooksLocked(st)
 
   var closeErr = Opt.none(CowError)
+  if syncFirst and not st.readOnly:
+    let sr = syncAll(s)
+    if sr.isErr:
+      closeErr = Opt.some(sr.error)
+
   if runOnClose:
     let cr = st.hooks.onClose(st.hooks.ctx, s)
-    if cr.isErr:
+    if cr.isErr and closeErr.isNone:
       closeErr = Opt.some(cr.error)
 
   finalizeSegClose(st, closeErr)
 
+proc closeChecked*(s: SegmentStore): Result[void, CowError] {.gcsafe.} =
+  ## Closes `s`, waiting for in-flight hook callbacks to drain, syncing all
+  ## dirty writable segments (`syncAll()` on writable stores), invoking
+  ## `SegmentHooks.onClose` while `s` is still live (so hooks can seal / write
+  ## zone maps cleanly), then closing all open file descriptors and releasing
+  ## the directory lock. Propagates the first sync or `onClose` error while
+  ## guaranteeing handles and lock are released. Safe to call concurrently or
+  ## more than once.
+  closeCheckedImpl(s, syncFirst = true)
+
 proc close*(s: SegmentStore) =
-  ## Closes `s` cleanly (invoking `SegmentHooks.onClose` before closing FDs and
-  ## releasing the directory lock). Use `closeChecked` to inspect any `onClose` error.
+  ## Closes `s` cleanly (syncing dirty segments and invoking
+  ## `SegmentHooks.onClose` before closing FDs and releasing the directory
+  ## lock). Use `closeChecked` to inspect any sync or `onClose` error.
   discard closeChecked(s)
 
 proc closeSegRawFromDestroy(st: ptr SegmentStoreState) {.gcsafe.} =
-  discard closeChecked(SegmentStore(raw: st))
+  ## Destructor teardown skips blocking `fsync` (matching `Volume`), while still
+  ## running `onClose` and releasing OS file descriptors and `.lock`.
+  discard closeCheckedImpl(SegmentStore(raw: st), syncFirst = false)

@@ -7,7 +7,7 @@
 
 const
   Crc32Init* = 0xFFFFFFFF'u32
-    ## Initial inverted Castagnoli CRC32C accumulator for `cow/crc32.crc32Update`.
+    ## Initial inverted Castagnoli CRC32C accumulator for `cow/crc32.crc32cUpdate`.
 
 func loadU32LEBytewise(src: openArray[byte], pos: int): uint32 {.inline.} =
   uint32(src[pos]) or

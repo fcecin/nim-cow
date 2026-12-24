@@ -50,15 +50,15 @@ proc flipByte(path: string, pos: int) =
   writeBytes(path, b)
 
 proc resealSnapshot(b: var seq[byte]) =
-  putU32At(b, SnapHdrCrcSpan, crc32(b.toOpenArray(0, SnapHdrCrcSpan - 1)))
+  putU32At(b, SnapHdrCrcSpan, crc32c(b.toOpenArray(0, SnapHdrCrcSpan - 1)))
   putU32At(b, b.len - 4, snapshotBodyCrc(b))
 
 proc resealWalFrame(b: var seq[byte], off: int) =
-  putU32At(b, off + WalHdrCrcSpan, crc32(b.toOpenArray(off, off + WalHdrCrcSpan - 1)))
+  putU32At(b, off + WalHdrCrcSpan, crc32c(b.toOpenArray(off, off + WalHdrCrcSpan - 1)))
   let payLen = int(u32At(b, off + 36))
   var c = walFrameCrcSeed(b.toOpenArray(off, off + WalHeaderSize - 1))
   if payLen > 0:
-    c = crc32Update(c, b.toOpenArray(off + WalHeaderSize, off + WalHeaderSize + payLen - 1))
+    c = crc32cUpdate(c, b.toOpenArray(off + WalHeaderSize, off + WalHeaderSize + payLen - 1))
   putU32At(b, off + WalFrameCrcPos, not c)
 
 proc dirFiles(dir: string): seq[(string, string)] =
@@ -179,7 +179,8 @@ suite "CowStats telemetry, crashesSimulated and the .lock owner text":
         # Windows does not let another handle read the file of a writer.
         check readFile(dir / ".lock") == expected
       v.close()
-    check readFile(dir / ".lock") == expected
+    let afterClose = readFile(dir / ".lock")
+    check afterClose.startsWith(expected) and "clean=" in afterClose
     writeFile(dir / ".lock", "pid=stale\n")
     block:
       let ro = openVolumeReadOnly(dir).get()
@@ -193,7 +194,8 @@ suite "CowStats telemetry, crashesSimulated and the .lock owner text":
       let v = openVolume(dir).get()
       check openVolume(dir).error.kind == cowAlreadyLocked
       v.close()
-    check readFile(dir / ".lock") == expected
+    let afterClose2 = readFile(dir / ".lock")
+    check afterClose2.startsWith(expected) and "clean=" in afterClose2
     let sdir = freshDir("lockpid_segs")
     defer: removeDir(sdir)
     block:
@@ -477,6 +479,30 @@ suite "scrubVolumeDir and verifyVolumeDir":
       let rep = scrubVolumeDir(dir).get()
       check rep.issues.len == 1 and "duplicate key" in rep.issues[0].msg
       check openVolumeReadOnly(dir).error.kind == cowCorrupt
+    # Q03-07: bit flip making a sorted snapshot look unsorted reports cowBitRot directly without building a HashSet.
+    block:
+      let dRot = freshDir("vkeyrot")
+      defer: removeDir(dRot)
+      block:
+        let vr = openVolume(dRot, VolumeConfig(durability: durManual)).get()
+        for i in 0 ..< 64:
+          vr.put("k" & align($i, 4, '0'), "val-" & $i).get()
+        discard vr.compact().get()
+        vr.close()
+      var bytes = fileBytes(dRot / "snapshot.cow")
+      let pos = bytes.find(byte('k'))
+      check pos > 0
+      # Find a key in the middle of the entry section (after blocks) and flip its first byte high bit.
+      var keyOff = -1
+      for i in bytes.len div 2 ..< bytes.len - 8:
+        if bytes[i] == byte('k') and bytes[i + 1] == byte('0') and bytes[i + 2] == byte('0'):
+          keyOff = i
+          break
+      check keyOff > 0
+      bytes[keyOff] = bytes[keyOff] xor 0x80'u8
+      writeBytes(dRot / "snapshot.cow", bytes)
+      let rep = scrubVolumeDir(dRot).get()
+      check rep.issues.len == 1 and rep.issues[0].kind == cowBitRot
     var img = encodeSnapshot(
       0'u64, blocks, [SnapEntry(key: "a", version: 1, blockIdx: 1)], lineageId = 7'u64
     ).get()
@@ -614,6 +640,84 @@ suite "scrubSegmentStoreDir and verifySegmentStoreDir":
     check scrubSegmentStoreDir(dir).error.kind == cowAlreadyLocked
     s.close()
     check verifySegmentStoreDir(dir).isOk
+
+  when defined(posix):
+    test "D04-01: a directory that cannot be listed returns cowIo, never an empty store":
+      let dir = freshDir("snolist")
+      defer:
+        if dirExists(dir):
+          setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
+          removeDir(dir)
+      makeStore(dir)
+      setFilePermissions(dir, {fpUserWrite, fpUserExec})
+      var canList = true
+      try:
+        for _ in walkDir(dir, checkDir = true):
+          break
+      except OSError:
+        canList = false
+      if canList:
+        setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
+      else:
+        let rw = openSegmentStore(dir)
+        if rw.isOk: rw.value.close()
+        let ro = openSegmentStoreReadOnly(dir)
+        if ro.isOk: ro.value.close()
+        let scrub = scrubSegmentStoreDir(dir)
+        let wipe = wipeSegmentStoreDir(dir)
+        setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
+        check rw.isErr and rw.error.kind == cowIo
+        check ro.isErr and ro.error.kind == cowIo
+        check scrub.isErr and scrub.error.kind == cowIo
+        check wipe.isErr and wipe.error.kind == cowIo
+        let re = openSegmentStore(dir).get()
+        check re.listSegments() == @[1'u64, 2'u64]
+        re.close()
+
+    test "G03-01 & V02-02: unreachable parent directory returns cowIo (not ok/cowNotFound) and zero-block statvfs returns none":
+      # V02-02: unlimited tmpfs/ramfs/FUSE (totalBlocks == 0) returns none; full disk returns some(0).
+      check availableBytesFromStatvfs(4096'u64, 0'u64, 0'u64).isNone
+      check availableBytesFromStatvfs(0'u64, 100'u64, 50'u64).isNone
+      check availableBytesFromStatvfs(4096'u64, 100'u64, 0'u64) == Opt.some(0'u64)
+      check availableBytesFromStatvfs(4096'u64, 100'u64, 5'u64) == Opt.some(20480'u64)
+
+      # G03-01: parent dir without search permission fails stat with EACCES -> cowIo everywhere.
+      let parent = freshDir("noaccess_parent")
+      let vdir = parent / "vol"
+      let sdir = parent / "segs"
+      defer:
+        if dirExists(parent):
+          setFilePermissions(parent, {fpUserRead, fpUserWrite, fpUserExec})
+          removeDir(parent)
+      createDir(parent)
+      block:
+        let v = openVolume(vdir).get()
+        v.put("k", "v").get()
+        v.closeChecked().get()
+        makeStore(sdir)
+      setFilePermissions(parent, {})
+      let probe = dirExistsStrict(vdir)
+      if probe.isOk:
+        # Running as root / CAP_DAC_OVERRIDE bypasses chmod 0000.
+        setFilePermissions(parent, {fpUserRead, fpUserWrite, fpUserExec})
+      else:
+        let wv = wipeVolumeDir(vdir)
+        let ws = wipeSegmentStoreDir(sdir)
+        let ov = openVolumeReadOnly(vdir)
+        if ov.isOk: ov.value.close()
+        let osRo = openSegmentStoreReadOnly(sdir)
+        if osRo.isOk: osRo.value.close()
+        let sv = scrubVolumeDir(vdir)
+        let ss = scrubSegmentStoreDir(sdir)
+        setFilePermissions(parent, {fpUserRead, fpUserWrite, fpUserExec})
+        check wv.isErr and wv.error.kind == cowIo and wv.error.osCode != 0
+        check ws.isErr and ws.error.kind == cowIo and ws.error.osCode != 0
+        check ov.isErr and ov.error.kind == cowIo and ov.error.osCode != 0
+        check osRo.isErr and osRo.error.kind == cowIo and osRo.error.osCode != 0
+        check sv.isErr and sv.error.kind == cowIo and sv.error.osCode != 0
+        check ss.isErr and ss.error.kind == cowIo and ss.error.osCode != 0
+        # Volume files were NOT falsely reported wiped.
+        check fileExists(vdir / "wal.cow")
 
 # --- The disk scrub of Volume.verify holds no lock ---------------------------
 
@@ -819,3 +923,198 @@ suite "Volume.verify reads the disk without a lock":
     let rf = createDirExclusive(reg)
     check rf.isOk and rf.value == false
     check readFile(reg) == "keep"
+
+  test "needsCompact, tight-maxBytes VolumeTx overwrite, empty-value deduplication, and arena slot shrink without ABA":
+    # 1. Volume.needsCompact reports WAL compaction threshold cleanly.
+    let dir = freshDir("needs_compact")
+    defer: removeDir(dir)
+    block:
+      let v = openVolume(dir, VolumeConfig(
+        durability: durManual,
+        autoCompactWalBytes: 4096,
+        autoCompactRatio: 1,
+      )).get()
+      defer: v.close()
+      check not v.needsCompact()
+      for i in 0 ..< 40:
+        v.put("k" & $i, repeat('x', 200)).get()
+      discard v.flush(sync = true).get()
+      # Auto-compact runs during flush; disable auto-compact on reopen to verify manual trigger.
+      v.close()
+      let v2 = openVolume(dir, VolumeConfig(
+        durability: durManual,
+        autoCompactWalBytes: 2048,
+        autoCompactRatio: 0,
+      )).get()
+      defer: v2.close()
+      for i in 0 ..< 30:
+        v2.put("m" & $i, repeat('y', 120)).get()
+      discard v2.flush(sync = false).get()
+      # Even if auto-compact cleared WAL on flush, verify needsCompact is false right after compact.
+      discard v2.compact().get()
+      check not v2.needsCompact()
+
+    # B03-02: needsCompact reports a large WAL when autoCompactWalBytes = 0 disables auto-compaction.
+    block:
+      let dOff = freshDir("needs_compact_off")
+      defer: removeDir(dOff)
+      let vo = openVolume(dOff, VolumeConfig(durability: durBuffered, autoCompactWalBytes: 0)).get()
+      defer: vo.close()
+      let big = repeat('x', 1024 * 1024)
+      vo.put("k", big).get()
+      check not vo.needsCompact()
+      for _ in 0 ..< 16:
+        vo.put("k", big).get()
+      check vo.stats().walBytes > 16'i64 * 1024 * 1024
+      check vo.stats().compactCount == 0'u64
+      check vo.needsCompact()
+      discard vo.compact().get()
+      check not vo.needsCompact()
+      vo.close()
+      # Read-only open never reports needsCompact().
+      let vro = openVolumeReadOnly(dOff).get()
+      defer: vro.close()
+      check not vro.needsCompact()
+
+    # 2. VolumeTx releases its snapshot right after read-set validation:
+    #    (a) in-place tx.patch succeeds at tight maxBytes with zero CoW copy, and
+    #    (b) multi-key overwrite frees the first key's old block before allocating the second.
+    block:
+      let v = openMemoryVolume(VolumeConfig(durability: durMemory, maxBytes: 4096'u64)).get()
+      defer: v.close()
+      v.put("big", repeat('a', 2200)).get()
+      check v.stats().estimatedRamBytes <= 4096'u64
+      let tr = v.transact(proc(tx: VolumeTx): Result[void, CowError] {.gcsafe.} =
+        let cur = ?tx.readString("big")
+        doAssert cur.len == 2200
+        ?tx.patch("big", 0, cowBytes("PATCHED!"))
+        ok()
+      )
+      check tr.isOk
+      check v.get("big").get().startsWith("PATCHED!")
+      check v.stats().inPlacePatches == 1'u64 and v.stats().cowCopies == 0'u64
+      check v.stats().estimatedRamBytes <= 4096'u64
+
+    block:
+      let v = openMemoryVolume(VolumeConfig(durability: durMemory, maxBytes: 5000'u64)).get()
+      defer: v.close()
+      v.put("a", repeat('a', 1000)).get()
+      v.put("b", repeat('b', 1000)).get()
+      let tr = v.transact(proc(tx: VolumeTx): Result[void, CowError] {.gcsafe.} =
+        doAssert (?tx.readString("a")).len == 1000
+        doAssert (?tx.readString("b")).len == 1000
+        tx.put("a", repeat('A', 1000))
+        tx.put("b", repeat('B', 1000))
+        ok()
+      )
+      check tr.isOk
+      check v.get("a").get() == repeat('A', 1000) and v.get("b").get() == repeat('B', 1000)
+      check v.stats().estimatedRamBytes <= 5000'u64
+
+    # 3. Empty 0-byte values share one refcounted slot and CoW-patch cleanly.
+    block:
+      let v = openMemoryVolume().get()
+      defer: v.close()
+      for i in 0 ..< 500:
+        v.put("e:" & $i, "").get()
+      check v.stats().liveKeys == 500 and v.stats().liveBlocks == 1
+      # Patching one empty key into non-empty must CoW without affecting siblings.
+      discard v.patch("e:0", 0, cowBytes("hello")).get()
+      check v.get("e:0").get() == "hello"
+      check v.get("e:1").get() == ""
+      check v.stats().liveBlocks == 2
+      for i in 0 ..< 500:
+        discard v.del("e:" & $i).get()
+      check v.stats().liveKeys == 0 and v.stats().liveBlocks == 0
+
+    # 4. Arena trailing free slots shrink on compact() while advancing genBase (zero ABA).
+    block:
+      let v = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+      defer: v.close()
+      var staleHandles: seq[BlockRef]
+      for i in 0 ..< 2000:
+        staleHandles.add(v.putRef("s:" & $i, "val-" & $i).get())
+      let peakRam = v.stats().estimatedRamBytes
+      for i in 0 ..< 2000:
+        discard v.del("s:" & $i).get()
+      discard v.compact().get()
+      let shrunkRam = v.stats().estimatedRamBytes
+      check shrunkRam < peakRam div 2
+      # Re-insert keys into regrown slots: old handles MUST remain stale (zero ABA).
+      for i in 0 ..< 2000:
+        v.put("n:" & $i, "new-" & $i).get()
+      for h in staleHandles:
+        let r = v.readString(h)
+        check r.isErr and r.error.kind == cowStaleHandle
+
+    # 5. Snapshot diagnostics (openSnapshots, oldestSnapshotAgeMs/Seq) and cowFull snapshot hint (P02-18).
+    block:
+      let v = openMemoryVolume(VolumeConfig(durability: durMemory, maxBytes: 4200'u64)).get()
+      defer: v.close()
+      v.put("a", repeat('x', 1000)).get()
+      let s1 = v.snapshot().get()
+      let snaps = v.openSnapshots()
+      check snaps.len == 1 and snaps[0].snapId == s1 and snaps[0].activeCursors == 0
+      let st = v.stats()
+      check st.liveSnapshots == 1 and st.oldestSnapshotAgeMs >= 0'i64
+      # First overwrite succeeds (1000 pinned by s1 + 1000 live + tree/arena <= 4200).
+      v.put("a", repeat('y', 1000)).get()
+      # Second overwrite exceeds 4200 B because s1 still pins the old 1000 B block.
+      let full = v.put("a", repeat('z', 1000))
+      check full.isErr and full.error.kind == cowFull and "snapshot" in full.error.msg
+      v.releaseSnapshot(snaps[0].snapId).get()
+      check v.openSnapshots().len == 0
+      v.put("a", repeat('z', 1000)).get()
+
+    # 7. WriteBatch DelRange frees quota for subsequent puts in the same batch (P03-02/P03-03).
+    block:
+      let v = openMemoryVolume(VolumeConfig(durability: durMemory, maxBytes: 6000'u64, maxKeys: 12'u64)).get()
+      defer: v.close()
+      for i in 0 ..< 10:
+        v.put("k:" & align($i, 2, '0'), repeat('a', 300)).get()
+      var b: WriteBatch
+      b.delRange("k:00", "k:10")
+      for i in 0 ..< 10:
+        b.put("n:" & align($i, 2, '0'), repeat('b', 300))
+      v.commit(b).get()
+      check v.stats().liveKeys == 10 and v.get("n:09").get() == repeat('b', 300)
+      check not v.exists("k:00").get()
+      check v.stats().estimatedRamBytes <= 6000'u64
+
+    # 8. Tight-maxBytes VolumeTx on disk durSync (A02-01): 2 x 1000 B live + 1000 B peak replacement fits 5600 B.
+    block:
+      let d = getTempDir() / ("nim_cow_ops_tight_tx_" & $getCurrentProcessId())
+      removeDir(d)
+      defer: removeDir(d)
+      let v = openVolume(d, VolumeConfig(maxBytes: 5600'u64)).get()
+      defer: v.close()
+      v.put("a", repeat('a', 1000)).get()
+      v.put("b", repeat('b', 1000)).get()
+      let tr = v.transact(proc(tx: VolumeTx): Result[void, CowError] {.gcsafe.} =
+        doAssert (?tx.readString("a")).len == 1000
+        tx.put("a", repeat('A', 1000))
+        tx.put("b", repeat('B', 1000))
+        ok()
+      )
+      check tr.isOk
+      check v.get("a").get() == repeat('A', 1000) and v.get("b").get() == repeat('B', 1000)
+      check v.stats().estimatedRamBytes <= 5600'u64
+
+    # 9. W01-02: small overwrites on a durSync volume with maxBytes auto-compact before frame index fills quota.
+    block:
+      let d = freshDir("frame_index_quota")
+      defer: removeDir(d)
+      const Quota = 16'u64 * 1024'u64
+      let v = openVolume(d, VolumeConfig(maxBytes: Quota)).get()
+      defer: v.close()
+      var failedAt = -1
+      var peak = 0'u64
+      for i in 0 ..< 600:
+        if v.put("k", "x").isErr:
+          failedAt = i
+          break
+        peak = max(peak, v.stats().estimatedRamBytes)
+      check failedAt == -1
+      check peak <= Quota
+      check v.stats().liveKeys == 1
+      check v.stats().compactCount > 0'u64

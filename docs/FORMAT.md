@@ -1,8 +1,8 @@
-# `nim-cow` On-Disk and Wire Format, Version 1
+# `nim-cow` On-Disk and Wire Format
 
-This document specifies every byte that `nim-cow` `0.1.0` writes to disk or sends to a replication follower, in sufficient detail for an implementation in another language to read, verify, or write these files.
+This document specifies every byte that `nim-cow` `0.2.0` writes to disk or sends to a replication follower, in sufficient detail for an implementation in another language to read, verify, or write these files.
 
-Format version 1 is the initial stable format; all offsets and layouts below apply to version 1.
+Per-artifact format versions in `0.2.0`: `CWAL` v1, `CSNP` v2, `CSEG`/`CREC`/`CIDX`/`CMET` v1, `Collection` index catalog `formatVer = 2`, and zone map manifest `version = 1`.
 
 ## 1. Conventions
 
@@ -11,7 +11,7 @@ Format version 1 is the initial stable format; all offsets and layouts below app
 - Ranges `a..b` are inclusive at both ends.
 - `u32` and `u64` are 4-byte and 8-byte unsigned integers; `i64` is an 8-byte two's-complement signed integer.
 - Magic fields are 4 ASCII bytes (for example, `"CWAL"` is `43 57 41 4C`).
-- Every `flags` field is `0` in version 1; a v1 writer never writes any other value.
+- Every `flags` field is `0`; writers never set any other value.
 
 ### 1.1 Checksums
 
@@ -37,9 +37,9 @@ Readers validate every header in strict order:
 2. Header checksum (or whole-frame checksum for `CIDX` and `CMET`).
 3. `version` and `flags`.
 
-A valid magic and checksum paired with `version != 1` or `flags != 0` identifies a frame written by a newer format version. A v1 reader returns `cowUnsupportedFormat` without modifying, truncating, or repairing the file. A bad magic or bad checksum indicates corruption or a torn write (Sections 3.4 and 7.3).
+A valid magic and checksum paired with an unsupported `version` or `flags != 0` identifies a frame written by an incompatible format version. Readers return `cowUnsupportedFormat` without modifying, truncating, or repairing the file. A bad magic or bad checksum indicates corruption or a torn write (Sections 3.4 and 7.3).
 
-All future format versions preserve the offsets of `magic`, `version` (where present), `flags`, and the header checksum — and keep `CIDX`/`CMET` checksums in the final 4 bytes — so a v1 reader can always recognize newer-format headers safely.
+All format versions preserve the offsets of `magic`, `version` (where present), `flags`, and the header checksum — and keep `CIDX`/`CMET` checksums in the final 4 bytes — so readers can recognize incompatible format headers safely. (`0.2.0` readers also recognize `0.1.0`'s 32-byte `CSNP` v1 header checksum at bytes `28..31` and return `cowUnsupportedFormat` cleanly.)
 
 ### 1.3 File permissions
 
@@ -55,7 +55,7 @@ A disk `Volume` occupies a single directory:
 | `snapshot.cow` | Single `CSNP` snapshot image (Section 4). |
 | `rollback.cow` | Committed `CSNP` image pending cross-lineage or rollback install (`applySnapshot(allowRollback = true)`); finalized on next open. |
 | `snapshot.cow.tmp`, `wal.cow.tmp`, `rollback.cow.tmp` | Atomic-write staging files; cleaned up on writable open. |
-| `.lock` | Exclusive `flock` (POSIX) or exclusive open (Windows). After acquiring the lock, writers write `pid=<decimal PID>\n` on a best-effort basis for operator diagnostics; locking relies solely on the OS lock and the text persists after exit. |
+| `.lock` | Exclusive `flock` (POSIX) or exclusive open (Windows). Writers record `pid=<decimal PID>\n` on line 1 for operator diagnostics; a clean writable `Volume` close appends `clean=<walSize>,<lastFrameSeq>\n` on line 2 so the next exclusive `openVolume` can skip rewriting `wal.cow` when `(validWalLen, lastFrameSeq)` matches (locking still relies solely on the OS lock). |
 
 `Volume.backupTo(path)` writes a standalone `CSNP` image to `path`.
 
@@ -130,16 +130,19 @@ Recovery scans frames sequentially from offset `0` until the first non-intact fr
 
 A snapshot captures the full state of a volume at `lastFrameSeq`. Keys sharing a physical block in memory (via `clone`) reference the same block index in the image.
 
-### 4.1 Snapshot header (32 bytes)
+### 4.1 Snapshot header (40 bytes, format v2)
 
 | Offset | Size | Field | Value |
 | --- | --- | --- | --- |
 | 0..3 | 4 | `magic` | `"CSNP"` |
-| 4..7 | 4 | `version` | `u32`, `1` |
+| 4..7 | 4 | `version` | `u32`, `2` |
 | 8..11 | 4 | `flags` | `u32`, `0` |
 | 12..19 | 8 | `lineageId` | `u64` |
 | 20..27 | 8 | `lastFrameSeq` | `u64`: last WAL frame folded into this image (never `2^64 - 1`). |
-| 28..31 | 4 | `headerCrc32c` | CRC32C of bytes `0..27`. |
+| 28..35 | 8 | `modRev` | `u64`: volume-wide monotonic modification revision at snapshot time. |
+| 36..39 | 4 | `headerCrc32c` | CRC32C of bytes `0..35`. |
+
+(`0.1.0` wrote `CSNP` v1 with a 32-byte header omitting `modRev` and placing `headerCrc32c` at bytes `28..31`. `0.2.0` readers detect a valid v1 header CRC and return `cowUnsupportedFormat` cleanly without treating it as bit rot.)
 
 ### 4.2 Snapshot body
 
@@ -151,11 +154,11 @@ A snapshot captures the full state of a volume at `lastFrameSeq`. Keys sharing a
 | … | `entryCount` × `[4 keyLen][keyLen bytes][8 version][4 blockIdx]` |
 | 4 | `footerCrc32c` |
 
-- `version` (`u64`) is the key's version counter.
+- `version` (`u64`) is the key's volume-wide monotonic revision when written (persisted across compactions and reopens so `putIfVersion` is ABA-free even across delete-and-recreate).
 - `blockIdx` (`u32`) indexes into the block table (`< blockCount`).
 - Every key appears at most once.
-- `footerCrc32c` is the CRC32C of bytes `0..27` continued through bytes `32 .. end - 5` (skipping `headerCrc32c`).
-- Minimum valid snapshot size is 44 bytes (header, two zero counts, footer).
+- `footerCrc32c` is the CRC32C of bytes `0..35` continued through bytes `40 .. end - 5` (skipping `headerCrc32c`).
+- Minimum valid snapshot size is 52 bytes (40-byte header, two zero counts, 4-byte footer).
 
 A snapshot and WAL with conflicting non-zero `lineageId` values fail open with `cowCorrupt`.
 
@@ -345,17 +348,18 @@ A `Collection[T]` under namespace `ns` stores four tuple prefixes inside its `Vo
 | Key | Value |
 | --- | --- |
 | `(ns, "d", pk)` | Record payload: CBOR (Section 10) or custom codec bytes. |
-| `(ns, "i", index, gen, value, pk)` | Secondary index entry (empty value; `gen` is an integer element, all others strings). |
+| `(ns, "i", index, gen, value, pk)` | Non-unique secondary index entry (empty value; `gen` is an integer element, all others strings). |
+| `(ns, "i", index, gen, value)` | Unique secondary index entry (`unique = true`), storing the raw `pk` bytes as the value so uniqueness checks are a single point read in `VolumeTx`. |
 | `(ns, "m")` | CBOR index catalog. |
 | `(ns, "q")` | `nextSequence` counter: 8-byte little-endian `uint64` holding the last issued ID (missing = `0`). |
 
-Numeric primary keys (`uint64` / `int64`) encode as `cowKey(x)` (Section 11.1) so records sort numerically.
+`uint64` primary keys encode automatically as `cowKey(x)` (Section 11.1) so records sort numerically; signed `int64` keys use explicit `cowKey(i)`.
 
 Catalog CBOR map fields:
 
 | Field | Type | Contents |
 | --- | --- | --- |
-| `formatVer` | unsigned integer | `1` (any other value returns `cowUnsupportedFormat`). |
+| `formatVer` | unsigned integer | `2` (any other value, including `0.1.0`'s `1`, returns `cowUnsupportedFormat`). |
 | `nextGen` | unsigned integer | Monotonic generation counter. |
 | `entries` | array | Maps `{"name": text, "version": unsigned, "gen": unsigned, "unique": bool}` sorted by `name`. |
 
@@ -412,7 +416,7 @@ Each filter follows the Apache Parquet Split-Block Bloom Filter (SBBF) specifica
 
 ## 13. Examples
 
-These dumps come from `nim-cow` `0.1.0`. All bytes are hexadecimal.
+These dumps come from `nim-cow` `0.2.0`. All bytes are hexadecimal.
 
 A `CWAL` frame with `frameSeq = 7`, `lineageId = 0x1122334455667788`, `timestampNs = 1766150000000000000` and one Put of `"k"` = `"v"`:
 
@@ -434,24 +438,25 @@ A `CWAL` frame with `frameSeq = 7`, `lineageId = 0x1122334455667788`, `timestamp
 62      data           76
 ```
 
-A `CSNP` image with `lastFrameSeq = 7`, the same `lineageId`, and the key `"k"` (version 3) with the value `"v"`:
+A `CSNP` v2 image with `lastFrameSeq = 7`, `modRev = 3`, the same `lineageId`, and the key `"k"` (version 3) with the value `"v"`:
 
 ```
  0..3   magic          43 53 4E 50
- 4..7   version        01 00 00 00
+ 4..7   version        02 00 00 00
  8..11  flags          00 00 00 00
 12..19  lineageId      88 77 66 55 44 33 22 11
 20..27  lastFrameSeq   07 00 00 00 00 00 00 00
-28..31  headerCrc32c   03 F3 6A 3D
-32..35  blockCount     01 00 00 00
-36..39  valLen         01 00 00 00
-40      val            76
-41..44  entryCount     01 00 00 00
-45..48  keyLen         01 00 00 00
-49      key            6B
-50..57  key version    03 00 00 00 00 00 00 00
-58..61  blockIdx       00 00 00 00
-62..65  footerCrc32c   AB 72 3B E0
+28..35  modRev         03 00 00 00 00 00 00 00
+36..39  headerCrc32c   A9 3D DC E5
+40..43  blockCount     01 00 00 00
+44..47  valLen         01 00 00 00
+48      val            76
+49..52  entryCount     01 00 00 00
+53..56  keyLen         01 00 00 00
+57      key            6B
+58..65  key version    03 00 00 00 00 00 00 00
+66..69  blockIdx       00 00 00 00
+70..73  footerCrc32c   A7 D1 C5 72
 ```
 
 A `.dat` file with one record `"hello"` (the `incarnation` is random):

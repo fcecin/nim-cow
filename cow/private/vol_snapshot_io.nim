@@ -41,10 +41,12 @@ proc initSnapStreamWriter(f: OsFile): SnapStreamWriter {.gcsafe.} =
     written: 0'i64,
   )
 
-proc initSnapMemWriter(): SnapStreamWriter {.gcsafe.} =
-  ## A writer that collects the image in `w.mem` (no file).
+proc initSnapMemWriter(capHint = 0): SnapStreamWriter {.gcsafe.} =
+  ## A writer that collects the image in `w.mem` (no file), optionally
+  ## pre-reserving `capHint` bytes to avoid repeated growth reallocations.
   SnapStreamWriter(
     toMem: true,
+    mem: if capHint > 0: newSeqOfCap[byte](capHint) else: @[],
     buf: newSeqOfCap[byte](StreamBufCap),
     crc: Crc32Init,
     written: 0'i64,
@@ -66,7 +68,7 @@ proc writeRaw(
 ): Result[void, CowError] {.gcsafe.} =
   if n <= 0:
     return ok()
-  w.crc = crc32Update(w.crc, src, n)
+  w.crc = crc32cUpdate(w.crc, src, n)
   w.written += int64(n)
   if w.buf.len + n <= StreamBufCap:
     let oldLen = w.buf.len
@@ -139,17 +141,37 @@ func remaining(r: SnapStreamReader): int64 {.inline.} =
   (r.limit - r.fileOff) + int64(r.bufLen - r.bufPos)
 
 proc skip(r: var SnapStreamReader, n: int64): Result[void, CowError] {.inline, gcsafe.} =
-  ## Advances `r` by `n` bytes without reading skipped file bytes (requires `not r.trackCrc`).
-  doAssert not r.trackCrc
+  ## Advances `r` by `n` bytes. When `r.trackCrc` is set, hashes the skipped
+  ## bytes in 64 KiB chunks into `r.crc` so layout + CRC run in a single pass.
   if n < 0'i64 or n > r.remaining():
     return err(snapBodyTruncatedErr())
-  let avail = int64(r.bufLen - r.bufPos)
-  if n <= avail:
-    r.bufPos += int(n)
-  else:
-    r.fileOff += n - avail
-    r.bufPos = 0
-    r.bufLen = 0
+  if not r.trackCrc:
+    let avail = int64(r.bufLen - r.bufPos)
+    if n <= avail:
+      r.bufPos += int(n)
+    else:
+      r.fileOff += n - avail
+      r.bufPos = 0
+      r.bufLen = 0
+    return ok()
+  var rem = n
+  let avail = r.bufLen - r.bufPos
+  if avail > 0:
+    let take = int(min(int64(avail), rem))
+    r.crc = crc32cUpdate(r.crc, r.buf.toOpenArray(r.bufPos, r.bufPos + take - 1))
+    r.bufPos += take
+    rem -= int64(take)
+  while rem > 0'i64:
+    let want = int(min(int64(StreamBufCap), r.limit - r.fileOff))
+    if want <= 0:
+      return err(snapBodyTruncatedErr())
+    ?osPreadExact(r.file, addr r.buf[0], want, r.fileOff)
+    r.fileOff += int64(want)
+    let take = int(min(int64(want), rem))
+    r.crc = crc32cUpdate(r.crc, r.buf.toOpenArray(0, take - 1))
+    r.bufPos = take
+    r.bufLen = want
+    rem -= int64(take)
   ok()
 
 proc readExact(r: var SnapStreamReader, dst: ptr byte, n: int): Result[void, CowError] {.gcsafe.} =
@@ -184,7 +206,7 @@ proc readExact(r: var SnapStreamReader, dst: ptr byte, n: int): Result[void, Cow
       r.bufPos = take
       got += take
   if r.trackCrc:
-    r.crc = crc32Update(r.crc, dstArr, n)
+    r.crc = crc32cUpdate(r.crc, dstArr, n)
   ok()
 
 proc readU32(r: var SnapStreamReader): Result[uint32, CowError] {.inline, gcsafe.} =
@@ -206,6 +228,10 @@ proc streamReadSnapshotHeader(
   ## Reads and checks the snapshot header before the footer CRC, so that a
   ## snapshot from a newer format gives `cowUnsupportedFormat`, not bit-rot.
   if fileLen < int64(SnapHeaderSize):
+    if fileLen >= int64(SnapV1HeaderSize):
+      let n = int(fileLen)
+      ?osPreadExact(f, addr outBytes[0], n, 0'i64)
+      return checkSnapshotHeader(outBytes.toOpenArray(0, n - 1), outHdr)
     return err(snapTooShortErr())
   ?osPreadExact(f, addr outBytes[0], SnapHeaderSize, 0'i64)
   checkSnapshotHeader(outBytes, outHdr)
@@ -228,7 +254,7 @@ proc streamVerifySnapshotBody(
       return err(scrubStoppedErr())
     let n = int(min(bodyLen - pos, int64(buf.len)))
     ?osPreadExact(f, addr buf[0], n, pos)
-    crc = crc32Update(crc, buf.toOpenArray(0, n - 1))
+    crc = crc32cUpdate(crc, buf.toOpenArray(0, n - 1))
     pos += int64(n)
   var footer: array[4, byte]
   ?osPreadExact(f, addr footer[0], 4, bodyLen)
@@ -256,44 +282,45 @@ type RecoveryTarget = object
   arena: ptr BlockArena
   entries: ptr BTree[string, LiveEntry]
   volId: uint32
-  bindSeq: ptr uint64
+  modRev: ptr uint64
   maxKeys: uint64
+  maxBytes: uint64
 
-proc streamLoadSnapshotInto(
-    f: OsFile,
-    fileLen: int64,
+template loadSnapshotBodyFromReader(
+    rd: untyped,
+    hdr: SnapshotHeader,
     target: RecoveryTarget,
     builtSeq: var uint64,
-    outBodyCrc: ptr uint32 = nil,
-): Result[void, CowError] {.gcsafe.} =
-  ## Streams a CRC-verified `snapshot.cow` directly into `target`
-  ## using a 64 KiB read buffer + single reusable block buffer (zero whole-file
-  ## `seq[byte]` or `DecodedSnapshot` duplication). With `outBodyCrc`, it
-  ## also returns the CRC32C of the bytes it loaded, so a caller can detect a
-  ## file that changed after its verification pass.
-  let bodyLen = fileLen - 4'i64
-  var rd = initSnapStreamReader(f, bodyLen, trackCrc = not outBodyCrc.isNil)
-  var hdrBytes: array[SnapHeaderSize, byte]
-  let hr = rd.readExact(addr hdrBytes[0], SnapHeaderSize)
-  if hr.isErr:
-    return err(cowErr(cowCorrupt, SnapLoadPrefix & $hr.error))
-  var hdr: SnapshotHeader
-  let hc = checkSnapshotHeader(hdrBytes, hdr)
-  if hc.isErr:
-    return err(wrapErr(hc.error, SnapLoadCtx))
-  # The footer CRC covers the header fields and not the header CRC.
-  rd.crc = snapCrcSeed(hdrBytes)
-
+) =
+  ## Shared `CSNP` body loader over `SnapStreamReader` or `SnapMemReader`:
+  ## allocates blocks directly into `target.arena` and inserts sorted entries
+  ## into `target.entries` with a single B-tree descent per key (skipping
+  ## redundant `contains` checks on ascending order).
+  if hdr.modRev > target.modRev[]:
+    target.modRev[] = hdr.modRev
   readSnapshotBlockCount(rd, SnapLoadPrefix, blockCount)
   if uint64(blockCount) > uint64(high(int)):
     return err(snapPlatformLimitErr("snapshot block count"))
+  if int64(blockCount) * 4'i64 > rd.remaining():
+    return err(snapBodyTruncatedErr())
   var blockRefs = newSeqOfCap[BlockRef](int(blockCount))
   var blockUsed = newSeq[bool](int(blockCount))
   var blkBuf: seq[byte]
   walkSnapshotBlocks(rd, SnapLoadPrefix, blockCount, valLenU):
     if uint64(valLenU) > uint64(high(int)):
       return err(snapPlatformLimitErr("snapshot block"))
+    if int64(valLenU) > rd.remaining():
+      return err(snapBodyTruncatedErr())
     let vLen = int(valLenU)
+    if target.maxBytes > 0'u64:
+      let need = uint64(vLen)
+      var extra = 0'u64
+      if need > 0'u64 or not target.arena[].hasReusableEmptySlot():
+        extra = addSatRam(need, BlockMetaRamBytes)
+        extra = addSatRam(extra, target.arena[].nextSlotCapGrowth())
+      let qr = checkOfflineRamQuota(target.arena[], target.entries[], target.maxBytes, extra)
+      if qr.isErr:
+        return err(snapLoadBlockErr(qr.error))
     blkBuf.setLen(vLen)
     if vLen > 0:
       ?rd.readExact(addr blkBuf[0], vLen)
@@ -309,18 +336,90 @@ proc streamLoadSnapshotInto(
   if target.maxKeys > 0'u64 and uint64(entryCount) > target.maxKeys:
     return err(cowErr(cowFull, "snapshot exceeds volume maxKeys quota (ENOSPC)"))
 
-  walkSnapshotEntries(rd, SnapLoadPrefix, blockCount, entryCount, i, key, kVer, blkIdx):
-    discard i
-    if target.entries[].contains(key):
-      return err(snapDupKeyErr(SnapLoadPrefix))
+  var hasPrevKey = false
+  var prevKey = ""
+  var unsorted = false
+  walkSnapshotEntries(rd, SnapLoadPrefix, blockCount, entryCount, entIdx, entKey, entVer, entBlkIdx):
+    discard entIdx
+    if hasPrevKey:
+      if unsorted:
+        if target.entries[].contains(entKey):
+          return err(snapDupKeyErr(SnapLoadPrefix))
+      elif entKey == prevKey:
+        return err(snapDupKeyErr(SnapLoadPrefix))
+      elif entKey < prevKey:
+        unsorted = true
+        if target.entries[].contains(entKey):
+          return err(snapDupKeyErr(SnapLoadPrefix))
+    if target.maxBytes > 0'u64:
+      let extra = addSatRam(
+        keyHeapRamBytes(entKey, AllocOverheadBytes),
+        target.entries[].estimateInsertNodeRam(entKey, AllocOverheadBytes),
+      )
+      let qr = checkOfflineRamQuota(target.arena[], target.entries[], target.maxBytes, extra)
+      if qr.isErr:
+        return err(snapLoadBlockErr(qr.error))
+    if entVer > target.modRev[]:
+      target.modRev[] = entVer
     installSnapshotEntry(
       target.arena[], target.entries[], blockRefs, blockUsed,
-      key, kVer, int(blkIdx), target.bindSeq,
+      entKey, entVer, int(entBlkIdx),
     )
+    prevKey = entKey
+    hasPrevKey = true
 
   releaseUnusedSnapshotBlocks(target.arena[], blockRefs, blockUsed)
   checkSnapshotNoTrailing(rd, SnapLoadPrefix)
   builtSeq = hdr.lastFrameSeq
+
+proc streamLoadSnapshotMemInto(
+    raw: openArray[byte],
+    hdr: SnapshotHeader,
+    target: RecoveryTarget,
+    builtSeq: var uint64,
+): Result[void, CowError] {.gcsafe.} =
+  ## Streams a verified in-memory `CSNP` image directly into `target` without
+  ## building intermediate `blocks`/`entries`/`seenKeys` copies.
+  var rd = initSnapMemReader(raw, SnapHeaderSize, raw.len - 4)
+  loadSnapshotBodyFromReader(rd, hdr, target, builtSeq)
+  ok()
+
+proc streamLoadSnapshotInto(
+    f: OsFile,
+    fileLen: int64,
+    target: RecoveryTarget,
+    builtSeq: var uint64,
+    outBodyCrc: ptr uint32 = nil,
+    outHdr: ptr SnapshotHeader = nil,
+): Result[void, CowError] {.gcsafe.} =
+  ## Streams a `snapshot.cow` directly into `target` using a 64 KiB read buffer
+  ## + single reusable block buffer (zero whole-file `seq[byte]` or
+  ## `DecodedSnapshot` duplication). With `outBodyCrc`, returns the CRC32C of
+  ## the loaded bytes so callers can verify the footer in a single disk pass or
+  ## detect a file that changed after a separate verification pass.
+  if fileLen < int64(SnapMinSize):
+    var shortHdr: SnapshotHeader
+    var shortBytes: array[SnapHeaderSize, byte]
+    let hr = streamReadSnapshotHeader(f, fileLen, shortHdr, shortBytes)
+    if hr.isErr:
+      return err(wrapErr(hr.error, SnapLoadCtx))
+    return err(wrapErr(snapTooShortErr(), SnapLoadCtx))
+  let bodyLen = fileLen - 4'i64
+  var rd = initSnapStreamReader(f, bodyLen, trackCrc = not outBodyCrc.isNil)
+  var hdrBytes: array[SnapHeaderSize, byte]
+  let hr = rd.readExact(addr hdrBytes[0], SnapHeaderSize)
+  if hr.isErr:
+    return err(wrapErr(hr.error, SnapLoadCtx))
+  var hdr: SnapshotHeader
+  let hc = checkSnapshotHeader(hdrBytes, hdr)
+  if hc.isErr:
+    return err(wrapErr(hc.error, SnapLoadCtx))
+  if not outHdr.isNil:
+    outHdr[] = hdr
+  # The footer CRC covers the header fields and not the header CRC.
+  rd.crc = snapCrcSeed(hdrBytes)
+
+  loadSnapshotBodyFromReader(rd, hdr, target, builtSeq)
   if not outBodyCrc.isNil:
     outBodyCrc[] = not rd.crc
   ok()
@@ -332,6 +431,7 @@ proc probeWalFrameHeaderAtDisk(
     outHdrBytes: var array[WalHeaderSize, byte],
     outHdr: var WalHeader,
     outFrameEnd: var int64,
+    ra: ptr ReadAheadReader = nil,
 ): Result[WalProbeStatus, CowError] {.gcsafe.} =
   ## Reads and validates one `CWAL` header at `pos` within `[0, fileLen)`.
   ## Populates `outHdrBytes`, `outHdr`, and `outFrameEnd` whenever
@@ -340,9 +440,14 @@ proc probeWalFrameHeaderAtDisk(
   if pos < 0'i64 or pos > fileLen - int64(WalHeaderSize):
     return ok(wpsTruncHeader)
   if exactRead:
-    ?osPreadExact(f, addr outHdrBytes[0], WalHeaderSize, pos)
+    if not ra.isNil:
+      ?ra[].readExactAt(addr outHdrBytes[0], WalHeaderSize, pos)
+    else:
+      ?osPreadExact(f, addr outHdrBytes[0], WalHeaderSize, pos)
   else:
-    let nRead = ?osPreadUpTo(f, addr outHdrBytes[0], WalHeaderSize, pos)
+    let nRead =
+      if not ra.isNil: ?ra[].readUpToAt(addr outHdrBytes[0], WalHeaderSize, pos)
+      else: ?osPreadUpTo(f, addr outHdrBytes[0], WalHeaderSize, pos)
     if nRead < WalHeaderSize:
       return ok(wpsEof)
   case checkWalHeader(outHdrBytes, outHdr)
@@ -368,6 +473,7 @@ proc probeWalFramePayloadAtDisk(
     hdr: WalHeader,
     exactRead: bool,
     payloadBuf: var seq[byte],
+    ra: ptr ReadAheadReader = nil,
 ): Result[WalProbeStatus, CowError] {.gcsafe.} =
   ## Reads the payload of a header-verified `CWAL` frame into `payloadBuf` and
   ## verifies its CRC32C against `hdr.frameCrc`.
@@ -376,9 +482,14 @@ proc probeWalFramePayloadAtDisk(
   if payloadLen > 0:
     let payloadStart = pos + int64(WalHeaderSize)
     if exactRead:
-      ?osPreadExact(f, addr payloadBuf[0], payloadLen, payloadStart)
+      if not ra.isNil:
+        ?ra[].readExactAt(addr payloadBuf[0], payloadLen, payloadStart)
+      else:
+        ?osPreadExact(f, addr payloadBuf[0], payloadLen, payloadStart)
     else:
-      let nRead = ?osPreadUpTo(f, addr payloadBuf[0], payloadLen, payloadStart)
+      let nRead =
+        if not ra.isNil: ?ra[].readUpToAt(addr payloadBuf[0], payloadLen, payloadStart)
+        else: ?osPreadUpTo(f, addr payloadBuf[0], payloadLen, payloadStart)
       if nRead < payloadLen:
         return ok(wpsEof)
   if not frameCrcMatches(hdrBytes, payloadBuf, hdr.frameCrc):
@@ -542,11 +653,31 @@ proc loadRecoverySnapshotIo(
   let sz = ?osFileSize(sf)
   if sz == 0'i64:
     return err(snapEmptyErr())
+  # Single-pass load + rolling CRC32C verification on the healthy path (halves
+  # cold-open disk I/O and CRC CPU). Because lengths/counts are read before the
+  # footer check, bit-rot can also trip quota or size limits; verify the footer
+  # CRC on every non-I/O error so bit-rot is always classified as `cowBitRot`.
   var snapHdr: SnapshotHeader
-  let vr = streamVerifySnapshotFile(sf, sz, snapBase.crc, snapHdr)
-  if vr.isErr:
-    return err(wrapErr(vr.error, SnapLoadCtx))
-  ?streamLoadSnapshotInto(sf, sz, target, snapBase.lastFrameSeq)
+  var bodyCrc = 0'u32
+  let lr = streamLoadSnapshotInto(
+    sf, sz, target, snapBase.lastFrameSeq,
+    outBodyCrc = addr bodyCrc, outHdr = addr snapHdr,
+  )
+  if lr.isErr:
+    if lr.error.kind == cowIo:
+      return lr
+    var verifyCrc = 0'u32
+    var verifyHdr: SnapshotHeader
+    let vr = streamVerifySnapshotFile(sf, sz, verifyCrc, verifyHdr)
+    if vr.isErr:
+      return err(wrapErr(vr.error, SnapLoadCtx))
+    return lr
+  var footer: array[4, byte]
+  ?osPreadExact(sf, addr footer[0], 4, sz - 4'i64)
+  let storedCrc = storedSnapshotCrc(footer)
+  if bodyCrc != storedCrc:
+    return err(wrapErr(snapChecksumErr(), SnapLoadCtx))
+  snapBase.crc = storedCrc
   snapBase.size = sz
   snapBase.lineageId = snapHdr.lineageId
   ok()
@@ -555,6 +686,7 @@ type
   WalReplayCursor = object
     walFile: OsFile
     walFileLen: int64
+    ra: ReadAheadReader
     pos: int64
     lastSeenSeq: uint64
     prevAppliedSeq: uint64
@@ -601,11 +733,11 @@ proc decodeRecoveryWalFrameIo(
   var frameEnd = 0'i64
   var stProbe = ?probeWalFrameHeaderAtDisk(
     cur.walFile, frameStart, cur.walFileLen, exactRead = true, checkPlatformLimit = true,
-    hdrBytes, hdr, frameEnd,
+    hdrBytes, hdr, frameEnd, ra = addr cur.ra,
   )
   if stProbe == wpsValid:
     stProbe = ?probeWalFramePayloadAtDisk(
-      cur.walFile, frameStart, hdrBytes, hdr, exactRead = true, cur.payloadBuf
+      cur.walFile, frameStart, hdrBytes, hdr, exactRead = true, cur.payloadBuf, ra = addr cur.ra,
     )
   case stProbe
   of wpsTruncHeader, wpsEof:
@@ -709,7 +841,10 @@ proc replayRecoveryWalFrameIo(
         )
       )
     for op in decoded.ops:
-      let ar = applyOpTo(target.arena[], target.entries[], target.volId, op, target.bindSeq, target.maxKeys)
+      let ar = applyOpTo(
+        target.arena[], target.entries[], target.volId, op, target.modRev,
+        target.maxKeys, target.maxBytes,
+      )
       if ar.isErr:
         return err(walReplayFrameErr(ar.error, hdr.seqNo))
     cur.prevAppliedSeq = hdr.seqNo
@@ -751,6 +886,7 @@ proc replayRecoveryWalIo(
   var cur = WalReplayCursor(
     walFile: walFile,
     walFileLen: walFileLen,
+    ra: initReadAheadReader(walFile, walFileLen),
     prevAppliedSeq: snapBase.lastFrameSeq,
   )
   walMeta.validWalLen = 0'i64
@@ -759,6 +895,33 @@ proc replayRecoveryWalIo(
       break
   ok()
 
+proc rewriteAndSyncWalPrefixIo(
+    path: string, validLen: int64
+): Result[void, CowError] {.gcsafe.} =
+  ## Truncates `wal.cow` to `validLen` (if longer), re-dirties the kept prefix
+  ## in place, and calls `osSync`. After a failed `fsync` on Linux, dirty pages
+  ## can be marked clean while staying in page cache (`fsyncgate`); re-writing
+  ## forces `osSync` to flush every recovered frame to media or report an error.
+  var f = ?openOsFile(path, omReadWrite)
+  defer: closeOsFile(f)
+  if ?osFileSize(f) > validLen:
+    ?osTruncate(f, validLen)
+  if validLen > 0'i64:
+    var buf = newSeq[byte](int(min(int64(StreamBufCap), validLen)))
+    var off = 0'i64
+    while off < validLen:
+      let n = int(min(int64(buf.len), validLen - off))
+      ?osPreadExact(f, addr buf[0], n, off)
+      ?osPwriteAll(f, buf.toOpenArray(0, n - 1), off)
+      off += int64(n)
+  osSync(f)
+
+proc syncWalOnlyIo(path: string): Result[void, CowError] {.gcsafe.} =
+  ## Syncs an already clean-closed `wal.cow` without rewriting its bytes.
+  var f = ?openOsFile(path, omReadWrite)
+  defer: closeOsFile(f)
+  osSync(f)
+
 proc syncRecoveredWalDiskLocked(
     st: ptr VolumeState,
     dir: string,
@@ -766,6 +929,11 @@ proc syncRecoveredWalDiskLocked(
     walMeta: var RecoveredWalMeta,
     dirSynced: var bool,
 ): Result[void, CowError] {.gcsafe.} =
+  let cleanMatch =
+    st.dirLock.prevCleanValid and
+    st.dirLock.prevCleanWalSize == walMeta.validWalLen and
+    st.dirLock.prevCleanLastSeq == walMeta.builtSeq
+  st.dirLock.prevCleanValid = false # Consume once per open; never reuse after crash().
   if st.readOnly:
     # Keep every byte on disk. The in-memory WAL length stops at the last
     # valid frame, so a torn tail is never exported or scrubbed.
@@ -776,7 +944,7 @@ proc syncRecoveredWalDiskLocked(
     # size and the durable sequence after the directory sync. If that sync
     # fails, `st` must not show the recovered frames as durable.
     closeOsFile(st.walFile)
-    let w = truncateFileInPlace(walFilePath, walMeta.validWalLen, sync = true)
+    let w = rewriteAndSyncWalPrefixIo(walFilePath, walMeta.validWalLen)
     if w.isErr:
       # The length of `wal.cow` is not known now. A failed `fsync` can also
       # drop dirty pages of earlier frames (fsyncgate). Block WAL writes until
@@ -795,15 +963,16 @@ proc syncRecoveredWalDiskLocked(
       return err(w.error)
     walMeta.validWalLen = 0'i64
   elif walMeta.walFileLen > 0'i64:
-    # A process crash can leave frames that were written with `sync = false`
-    # in the page cache only. Sync them now, so that every recovered frame is
-    # durable before export or replication can use it.
+    # After a proven clean close whose `.lock` marker matches the recovered
+    # `(validWalLen, builtSeq)`, every frame was already synced cleanly, so
+    # `osSync` alone suffices without rewriting the full WAL. Otherwise re-dirty
+    # and sync every frame to guard against same-boot `fsyncgate` page drops.
     closeOsFile(st.walFile)
-    var syncF = ?openOsFile(walFilePath, omReadWrite)
-    let sr = osSync(syncF)
-    closeOsFile(syncF)
-    if sr.isErr:
-      return err(wrapErr(sr.error, "WAL sync failed during recovery"))
+    let w =
+      if cleanMatch: syncWalOnlyIo(walFilePath)
+      else: rewriteAndSyncWalPrefixIo(walFilePath, walMeta.validWalLen)
+    if w.isErr:
+      return err(wrapErr(w.error, "WAL sync failed during recovery"))
   if not dirSynced and (snapBase.size > 0'i64 or walMeta.walFileLen > 0'i64):
     # A crash can leave the name of `wal.cow` or `snapshot.cow` not durable.
     # The state below marks each recovered frame durable, so sync the
@@ -861,12 +1030,14 @@ proc recoverFromDiskLocked(
       nextEntries.clear()
       nextArena.destroyArena()
 
+  var builtModRev = 0'u64
   let target = RecoveryTarget(
     arena: addr nextArena,
     entries: addr nextEntries,
     volId: st.id,
-    bindSeq: addr st.nextBindSeq,
+    modRev: addr builtModRev,
     maxKeys: st.maxKeys,
+    maxBytes: st.arena.maxBytes,
   )
   var snapBase: SnapBase
   ?loadRecoverySnapshotIo(snapFilePath, target, snapBase)
@@ -886,6 +1057,7 @@ proc recoverFromDiskLocked(
     nextEntries,
     SwapStateMeta(
       builtSeq: walMeta.builtSeq,
+      builtModRev: builtModRev,
       snapBase: snapBase,
       walSize: walMeta.validWalLen,
     ),
@@ -904,6 +1076,6 @@ proc recoverFromDiskLocked(
   adoptLineageLocked(st, snapBase.lineageId, walMeta.walLineage)
   for entry in walMeta.frameIndex:
     if entry.fileOff + int64(entry.frameLen) <= walMeta.validWalLen:
-      st.walFrameIndex.add(entry)
+      st.walFrameIndex.addUnzeroed(entry)
   ok((st.writtenFrameSeq, walMeta.truncated))
 

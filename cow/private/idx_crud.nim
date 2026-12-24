@@ -12,31 +12,35 @@
 
 # --- Primary CRUD & Atomic Secondary-Index Maintenance -----------------------
 
-proc exists*[T](col: Collection[T], pk: string): bool =
-  ## Returns `true` if primary key `pk` exists in `col`.
-  not col.isNil and col.vol.exists(col.primaryKey(pk))
+proc exists*[T](col: Collection[T], pk: CowKey): Result[bool, CowError] =
+  ## Returns whether primary key `pk` exists in `col`. Returns `cowInvalidArg`
+  ## on a nil collection and `cowClosed` on a closed volume.
+  if col.isNil:
+    return err(colNilErr())
+  col.vol.exists(col.primaryKey(toRawKey(pk)))
 
-proc get*[T](col: Collection[T], pk: string): Result[T, CowError] =
+proc get*[T](col: Collection[T], pk: CowKey): Result[T, CowError] =
   ## Atomically looks up, pins, verifies CRC32C, and decodes primary key `pk`
   ## in one lock acquisition (never returns `cowStaleHandle` under concurrent overwrites).
   if col.isNil:
     return cowErrResult[T](colNilErr())
-  let rawRes = col.vol.readBytes(col.primaryKey(pk))
+  let rawRes = col.vol.readBytes(col.primaryKey(toRawKey(pk)))
   if rawRes.isErr:
     return cowErrResult[T](rawRes.error)
   col.decodeRecord(rawRes.value)
 
-proc getAt*[T](col: Collection[T], snap: SnapId, pk: string): Result[T, CowError] =
+proc getAt*[T](col: Collection[T], snap: SnapId, pk: CowKey): Result[T, CowError] =
   ## Reads and decodes primary key `pk` from frozen MVCC snapshot `snap`,
   ## pinning the block before the snapshot unpins (zero copy, immune to
   ## concurrent `releaseSnapshot`).
   if col.isNil:
     return cowErrResult[T](colNilErr())
+  let rawPk = toRawKey(pk)
   decodeFromView(
     T,
     "codec: record was not decoded",
     cb,
-    col.vol.readKeyViewAt(snap, col.primaryKey(pk), cb),
+    col.vol.readKeyViewAt(snap, col.primaryKey(rawPk), cb),
     bytes,
     col.decodeRecord(bytes),
   )
@@ -308,31 +312,383 @@ proc scanPrimaryAt*[T](
   ## Scans primary `(pk, val)` records in bounded `[startPk, stopPk)` inside `snap`.
   col.scanPrimaryImpl(Opt.some(snap), Opt.some(startPk), Opt.some(stopPk), filter, limit, reverse)
 
+proc resolveActivePrefixesTx[T](
+    col: Collection[T], tx: VolumeTx
+): Result[seq[string], CowError] =
+  ## Validates `col`'s live catalog inside `tx` so concurrent DDL (`rebuildIndex`,
+  ## `dropCollection`) causes an atomic `cowVersionMismatch` on commit.
+  let hRes = tx.lookup(col.catalogKey)
+  if hRes.isErr:
+    col.catCacheValid = false
+    if hRes.error.kind == cowNotFound:
+      return err(catalogMissingErr())
+    return err(hRes.error)
+  let h = hRes.value
+  if col.catCacheValid and
+      h.slot == col.catCacheSlot and
+      h.gen == col.catCacheGen:
+    return ok(col.catCachePrefixes)
+  # Another handle replaced the catalog (e.g. `dropCollection` + recreate),
+  # which may also have reset the sequence counter.
+  col.seqHintValid = false
+  let rawRes = tx.readBytes(col.catalogKey)
+  if rawRes.isErr:
+    col.catCacheValid = false
+    if rawRes.error.kind == cowNotFound:
+      return err(catalogMissingErr())
+    return err(rawRes.error)
+  let cat = ?decodeCatalogBytes(rawRes.value)
+  if cat.entries.len != col.indexes.len:
+    col.catCacheValid = false
+    return err(
+      cowErr(
+        cowSchemaMismatch,
+        "collection `" & col.namespace & "` schema changed externally; reopen collection",
+      )
+    )
+  var prefixes: seq[string]
+  let badIdx = col.buildIndexPrefixes(cat, prefixes)
+  if badIdx >= 0:
+    col.catCacheValid = false
+    return err(
+      cowErr(
+        cowSchemaMismatch,
+        "collection `" & col.namespace & "` index `" & col.indexes[badIdx].name &
+          "` schema changed externally; reopen collection",
+      )
+    )
+  let stLive = col.vol.stat(col.catalogKey)
+  if stLive.isOk and stLive.value.handle.slot == h.slot and stLive.value.handle.gen == h.gen:
+    col.cacheCatalogPrefixes(stLive.value.version, h, prefixes)
+  ok(prefixes)
+
+const SequenceBytes = 8
+  ## `(ns, "q")` stores an 8-byte little-endian `uint64`.
+
+# --- Composable VolumeTx primitives (`exists`, `get`, `put`, `del`, `nextSequence`, `insert`) ---
+
+proc exists*[T](col: Collection[T], tx: VolumeTx, pk: CowKey): Result[bool, CowError] =
+  ## Checks whether primary key `pk` exists inside `tx` (seeing staged writes
+  ## in `tx` and recording `pk` in `tx`'s serializable read-set).
+  if col.isNil:
+    return err(colNilErr())
+  ?col.validateTxVol(tx)
+  tx.exists(col.primaryKey(toRawKey(pk)))
+
+proc get*[T](col: Collection[T], tx: VolumeTx, pk: CowKey): Result[T, CowError] =
+  ## Reads and decodes primary key `pk` inside `tx` (seeing staged writes in
+  ## `tx` and recording `pk` in `tx`'s serializable read-set).
+  if col.isNil:
+    return cowErrResult[T](colNilErr())
+  let vr = col.validateTxVol(tx)
+  if vr.isErr:
+    return cowErrResult[T](vr.error)
+  let rawRes = tx.readBytes(col.primaryKey(toRawKey(pk)))
+  if rawRes.isErr:
+    return cowErrResult[T](rawRes.error)
+  col.decodeRecord(rawRes.value)
+
+proc put*[T](
+    col: Collection[T], tx: VolumeTx, pk: CowKey, val: T
+): Result[void, CowError] =
+  ## Stages `pk -> val` and its secondary-index diff into caller-owned `tx`,
+  ## checking `unique` constraints via point reads in `tx`'s serializable
+  ## read-set. Combine multiple collections and raw `Volume` keys in one
+  ## `VolumeTx` (one WAL frame, one `fsync`). On `cowAlreadyExists` or codec
+  ## error, stages nothing into `tx`.
+  if col.isNil:
+    return err(colNilErr())
+  rejectReadOnly(col)
+  ?col.validateTxVol(tx)
+  let rawPk = toRawKey(pk)
+  let encoded = ?col.encodeRecord(val)
+  let activePrefixes = ?col.resolveActivePrefixesTx(tx)
+  col.stagePutRecordTx(tx, activePrefixes, rawPk, encoded, val)
+
+proc del*[T](
+    col: Collection[T], tx: VolumeTx, pk: CowKey
+): Result[bool, CowError] =
+  ## Stages the delete of `pk` and all its secondary-index entries into
+  ## caller-owned `tx`, returning `ok(true)` if `pk` existed in `tx`.
+  if col.isNil:
+    return err(colNilErr())
+  rejectReadOnly(col)
+  ?col.validateTxVol(tx)
+  let activePrefixes = ?col.resolveActivePrefixesTx(tx)
+  col.stageDelRecordTx(tx, activePrefixes, toRawKey(pk))
+
+proc readSequenceTx[T](col: Collection[T], tx: VolumeTx): Result[uint64, CowError] =
+  let raw = tx.readBytes(col.sequenceKey)
+  if raw.isOk:
+    if raw.value.len != SequenceBytes:
+      return err(
+        cowErr(
+          cowCorrupt,
+          "collection `" & col.namespace & "` sequence value has " & $raw.value.len &
+            " bytes, not " & $SequenceBytes,
+        )
+      )
+    return ok(loadU64LE(raw.value, 0))
+  if raw.error.kind != cowNotFound:
+    return err(raw.error)
+  ok(0'u64)
+
+proc nextSequence*[T](col: Collection[T], tx: VolumeTx): Result[uint64, CowError] =
+  ## Stages the allocation of the next 1-based sequence ID for `col` inside
+  ## caller-owned `tx` (seeing prior `nextSequence(tx)` / `insert(tx, ...)`
+  ## calls within the same `tx` and rolling back if `tx` aborts or conflicts).
+  if col.isNil:
+    return err(colNilErr())
+  rejectReadOnly(col)
+  ?col.validateTxVol(tx)
+  discard ?col.resolveActivePrefixesTx(tx)
+  let cur = ?col.readSequenceTx(tx)
+  if cur == high(uint64):
+    return err(cowErr(cowFull, "collection `" & col.namespace & "` sequence is exhausted"))
+  let next = cur + 1'u64
+  var bytes: array[SequenceBytes, byte]
+  storeU64LE(bytes, 0, next)
+  tx.put(col.sequenceKey, bytes)
+  tx.txAddNsLock(col.nsLock)
+  ok(next)
+
+proc stageInsertEncodedTx[T](
+    col: Collection[T],
+    tx: VolumeTx,
+    encoded: openArray[byte],
+    val: T,
+    useSeqHint: bool,
+): Result[uint64, CowError] =
+  let activePrefixes = ?col.resolveActivePrefixesTx(tx)
+  let cur = ?col.readSequenceTx(tx)
+  if cur == high(uint64):
+    return err(cowErr(cowFull, "collection `" & col.namespace & "` sequence is exhausted"))
+  var next = cur + 1'u64
+  if useSeqHint and col.seqHintValid and col.seqHintCur == cur and col.seqHintNext > next:
+    next = col.seqHintNext
+  if ?tx.exists(col.primaryKey(cowKey(next))):
+    # Walk contiguous committed occupied IDs with one snapshot cursor instead of
+    # O(R log N) individual `exists()` lookups.
+    let run = ?col.vol.openTupleCursorAt(tx.txSnap(), col.dataPrefix)
+    defer: run.close()
+    var target = col.primaryKey(cowKey(next))
+    var found = run.seek(target)
+    while found and run.key() == target:
+      if next == high(uint64):
+        return err(cowErr(cowFull, "collection `" & col.namespace & "` sequence is exhausted"))
+      inc next
+      target = col.primaryKey(cowKey(next))
+      found = run.next()
+      if found and run.key() < target:
+        found = run.seek(target)
+    # Also skip any ID staged earlier inside `tx`'s own overlay and capture the
+    # chosen free slot in `tx.readSet`.
+    while ?tx.exists(col.primaryKey(cowKey(next))):
+      if next == high(uint64):
+        return err(cowErr(cowFull, "collection `" & col.namespace & "` sequence is exhausted"))
+      inc next
+  if useSeqHint:
+    col.seqHintValid = true
+    col.seqHintCur = cur
+    col.seqHintNext = next
+  ?col.stagePutRecordTx(tx, activePrefixes, cowKey(next), encoded, val)
+  var seqBytes: array[SequenceBytes, byte]
+  storeU64LE(seqBytes, 0, next)
+  tx.put(col.sequenceKey, seqBytes)
+  if useSeqHint:
+    col.seqHintValid = false
+  ok(next)
+
+proc insert*[T](col: Collection[T], tx: VolumeTx, val: T): Result[uint64, CowError] =
+  ## Atomically stages sequence allocation, `cowKey(id) -> val`, and all
+  ## secondary-index entries into caller-owned `tx`, skipping any ID already
+  ## occupied in `col` or earlier in `tx`. On `cowAlreadyExists` or codec error,
+  ## stages nothing (including leaving the sequence unchanged).
+  if col.isNil:
+    return err(colNilErr())
+  rejectReadOnly(col)
+  ?col.validateTxVol(tx)
+  let encoded = ?col.encodeRecord(val)
+  col.stageInsertEncodedTx(tx, encoded, val, useSeqHint = false)
+
+# --- Unified standalone Collection mutator driver (`runColTx`) ---------------
+
+template setColTxErr(resSym, errExpr: untyped) =
+  ## Safely assigns `errExpr` into a `Result[T, CowError]` even if `resSym`
+  ## previously held `ok(...)` OR `T` has `{.requiresInit.}` / `Opt`+`range`.
+  var tmpErr: typeof(resSym)
+  tmpErr.eResultPrivate = errExpr
+  resSym = move tmpErr
+
+template runColTx(col, flushNow, sync, txSym, body: untyped) =
+  ## Runs a standalone `Collection` data mutation through `VolumeTx`: tries up
+  ## to 4 optimistic attempts under shared namespace locking (allowing
+  ## concurrent writers to coalesce `fsync` via group commit even with unique
+  ## indexes), then falls back once to exclusive `nsLock` (still via `VolumeTx`,
+  ## preserving full serializability against caller-composed `VolumeTx`).
+  if colWriteDepth() > 0:
+    setColTxErr(result, nestedColWriteErr())
+    return
+  for attempt in 0 ..< 5:
+    let exclusive = attempt == 4
+    if exclusive:
+      acquireNsExclusive(col.nsLock)
+      incColWriteDepth()
+    var needCompact = false
+    var retryCommit = false
+    try:
+      let txRes = col.vol.beginTx()
+      if txRes.isErr:
+        setColTxErr(result, txRes.error)
+        return
+      let txSym = txRes.value
+      var committed = false
+      defer:
+        if not committed:
+          txSym.abort()
+      body
+      let cr = txSym.commitDeferCompact(
+        flushNow = flushNow,
+        sync = sync,
+        outNeedAutoCompact = addr needCompact,
+        skipNsLock = if exclusive: col.nsLock else: nil,
+      )
+      committed = true
+      if cr.isOk:
+        return
+      if not txSym.committed and not exclusive and
+          cr.error.kind in {cowVersionMismatch, cowStaleHandle}:
+        retryCommit = true
+      else:
+        setColTxErr(result, cr.error)
+        return
+    finally:
+      if exclusive:
+        decColWriteDepth()
+        releaseNsExclusive(col.nsLock)
+      if needCompact:
+        col.vol.runDeferredAutoCompact()
+    if not retryCommit:
+      return
+
 proc put*[T](
     col: Collection[T],
-    pk: string,
+    pk: CowKey,
     val: T,
     flushNow = false,
     sync = true,
 ): Result[void, CowError] =
   ## Atomically stores `pk -> val` and diffs all derived secondary index keys
-  ## inside a single `WriteBatch`, serialized by the shared namespace lock.
+  ## inside a single `VolumeTx` commit. Uses optimistic shared namespace locking
+  ## (coalescing concurrent `fsync` calls via `Volume` group commit) with an
+  ## automatic exclusive fallback under heavy single-key contention.
   ## Fails with `cowAlreadyExists` (changing nothing) if a `unique` index
   ## already maps a value of `val` to another primary key.
-  ## Note: `extract` / `decode` callbacks must not re-enter mutating operations
-  ## on the same `(Volume, namespace)`.
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
+  ?col.vol.validateSyncFlag(sync)
+  let rawPk = toRawKey(pk)
   let encoded = ?col.encodeRecord(val)
+  runColTx(col, flushNow, sync, tx):
+    let activePrefixes = ?col.resolveActivePrefixesTx(tx)
+    ?col.stagePutRecordTx(tx, activePrefixes, rawPk, encoded, val)
+    result = ok()
 
-  withColWriteLock(col):
-    let activePrefixes = ?col.resolveActivePrefixesLocked()
-    var batch: WriteBatch
-    var claims: seq[UniqueClaim]
-    ?col.stageRecordLocked(activePrefixes, pk, encoded, val, batch, claims)
-    ?col.checkUniqueClaimsLocked(activePrefixes, claims)
-    return col.commitLocked(batch, flushNow = flushNow, sync = sync)
+proc stagePutBatchTx[T](
+    col: Collection[T],
+    tx: VolumeTx,
+    prefixes: openArray[string],
+    pkOrder: openArray[string],
+    staged: Table[string, tuple[valIdx: int, encoded: seq[byte]]],
+    items: openArray[(string, T)],
+): Result[void, CowError] =
+  ## Stages a swap-safe batch of `(pk, val)` writes into `tx`: validates unique
+  ## constraints against the post-batch state (permitting swaps/hand-overs
+  ## within the batch while rejecting duplicates) before staging any writes.
+  tx.txAddNsLock(col.nsLock)
+  if col.indexes.len == 0 and col.codec.userDecode.isNil:
+    for pk in pkOrder:
+      let entry = staged.getOrDefault(pk)
+      tx.put(col.primaryKey(pk), entry.encoded)
+    return ok()
+
+  type BatchRecDiff = object
+    pk: string
+    hasOld: bool
+    oldEntries: seq[IndexEntrySpec]
+    newEntries: seq[IndexEntrySpec]
+
+  var diffs = newSeq[BatchRecDiff](pkOrder.len)
+  var rewritten = default(HashSet[string])
+  if pkOrder.len > 1:
+    rewritten = sets.initHashSet[string](pkOrder.len)
+    for pk in pkOrder:
+      sets.incl(rewritten, pk)
+
+  var claimedUnique = initTable[string, string]()
+  for i, pk in pkOrder:
+    let entry = staged.getOrDefault(pk)
+    let val = items[entry.valIdx][1]
+    let pKey = col.primaryKey(pk)
+    var d = BatchRecDiff(pk: pk)
+    let existing = tx.readBytes(pKey)
+    if existing.isOk:
+      let oldRec = col.decodeRecord(existing.value)
+      if oldRec.isErr:
+        return err(decodePrevForDiffErr(oldRec.unsafeError))
+      d.hasOld = true
+      if col.indexes.len > 0:
+        col.collectIndexEntriesSeq(prefixes, pk, oldRec.value, d.oldEntries)
+    elif existing.error.kind != cowNotFound:
+      return err(existing.error)
+    if col.indexes.len > 0:
+      col.collectIndexEntriesSeq(prefixes, pk, val, d.newEntries)
+      for e in d.newEntries:
+        if e.unique:
+          let prev = claimedUnique.getOrDefault(e.key, pk)
+          if prev != pk:
+            return err(col.uniqueTakenErr(e.idxPos))
+          claimedUnique[e.key] = pk
+    diffs[i] = move d
+
+  # Validate external unique ownership before staging any mutation into `tx`.
+  for i in 0 ..< diffs.len:
+    let pk = diffs[i].pk
+    for e in diffs[i].newEntries:
+      if e.unique and (not diffs[i].hasOld or not containsEntryKey(diffs[i].oldEntries, e.key)):
+        let ownerRes = tx.readBytes(e.key)
+        if ownerRes.isOk:
+          let owner = cowString(ownerRes.value)
+          if owner != pk and not sets.contains(rewritten, owner):
+            return err(col.uniqueTakenErr(e.idxPos))
+        elif ownerRes.error.kind != cowNotFound:
+          return err(ownerRes.error)
+
+  # Stage deletes of vacated index entries, then puts of added entries + primary rows.
+  for i in 0 ..< diffs.len:
+    let pk = diffs[i].pk
+    if diffs[i].hasOld:
+      for e in diffs[i].oldEntries:
+        if e.unique:
+          if e.key notin claimedUnique:
+            ?tx.txEnsureRead(e.key)
+            tx.del(e.key)
+          elif claimedUnique.getOrDefault(e.key) != pk:
+            ?tx.txEnsureRead(e.key)
+        elif not containsEntryKey(diffs[i].newEntries, e.key):
+          tx.del(e.key)
+  for i in 0 ..< diffs.len:
+    let pk = diffs[i].pk
+    for e in diffs[i].newEntries:
+      if e.unique:
+        if not (diffs[i].hasOld and containsEntryKey(diffs[i].oldEntries, e.key)):
+          tx.put(e.key, pk)
+      elif not (diffs[i].hasOld and containsEntryKey(diffs[i].oldEntries, e.key)):
+        tx.put(e.key, newSeq[byte]())
+    let entry = staged.getOrDefault(pk)
+    tx.put(col.primaryKey(pk), entry.encoded)
+  ok()
 
 proc putBatch*[T](
     col: Collection[T],
@@ -341,7 +697,7 @@ proc putBatch*[T](
     sync = true,
 ): Result[void, CowError] =
   ## Atomically stores all `(pk, val)` pairs in `items` and diffs every derived
-  ## secondary index key inside ONE atomic `WriteBatch` (and one WAL frame,
+  ## secondary index key inside ONE atomic `VolumeTx` commit (and one WAL frame,
   ## synced as `Volume.commit` describes for the `Durability` of the volume).
   ##
   ## Duplicate primary keys in `items` use last-write-wins semantics while still
@@ -355,13 +711,13 @@ proc putBatch*[T](
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
+  ?col.vol.validateSyncFlag(sync)
   if items.len == 0:
-    withColWriteLock(col):
-      discard ?col.resolveActivePrefixesLocked()
-      if flushNow:
-        var empty: WriteBatch
-        return col.commitLocked(empty, flushNow = true, sync = sync)
-    return ok()
+    runColTx(col, flushNow, sync, tx):
+      discard ?col.resolveActivePrefixesTx(tx)
+      tx.txAddNsLock(col.nsLock)
+      result = ok()
+    return
 
   var pkOrder = newSeqOfCap[string](items.len)
   var staged = initTable[string, tuple[valIdx: int, encoded: seq[byte]]](items.len)
@@ -372,45 +728,27 @@ proc putBatch*[T](
       pkOrder.add(pk)
     staged[pk] = (i, encoded)
 
-  withColWriteLock(col):
-    let activePrefixes = ?col.resolveActivePrefixesLocked()
-
-    var batch: WriteBatch
-    var claims: seq[UniqueClaim]
-    for pk in pkOrder:
-      let entry = staged.getOrDefault(pk)
-      ?col.stageRecordLocked(
-        activePrefixes, pk, entry.encoded, items[entry.valIdx][1], batch, claims
-      )
-    if claims.len > 0:
-      var rewritten = default(HashSet[string])
-      if pkOrder.len > 1:
-        rewritten = initHashSet[string](pkOrder.len)
-        for pk in pkOrder:
-          rewritten.incl(pk)
-      ?col.checkUniqueClaimsLocked(activePrefixes, claims, rewritten)
-    return col.commitLocked(batch, flushNow = flushNow, sync = sync)
+  runColTx(col, flushNow, sync, tx):
+    let activePrefixes = ?col.resolveActivePrefixesTx(tx)
+    ?col.stagePutBatchTx(tx, activePrefixes, pkOrder, staged, items)
+    result = ok()
 
 proc del*[T](
     col: Collection[T],
-    pk: string,
+    pk: CowKey,
     flushNow = false,
     sync = true,
 ): Result[bool, CowError] =
-  ## Atomically deletes `pk` and all its secondary index entries in one `WriteBatch`.
+  ## Atomically deletes `pk` and all its secondary index entries in one `VolumeTx`.
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
-  withColWriteLock(col):
-    let activePrefixes = ?col.resolveActivePrefixesLocked()
-    var batch: WriteBatch
-    let existed = ?col.stageDeleteLocked(activePrefixes, pk, batch)
-    if not existed:
-      if flushNow:
-        ?col.commitLocked(batch, flushNow = true, sync = sync)
-      return ok(false)
-    ?col.commitLocked(batch, flushNow = flushNow, sync = sync)
-    return ok(true)
+  ?col.vol.validateSyncFlag(sync)
+  let rawPk = toRawKey(pk)
+  runColTx(col, flushNow, sync, tx):
+    let activePrefixes = ?col.resolveActivePrefixesTx(tx)
+    let existed = ?col.stageDelRecordTx(tx, activePrefixes, rawPk)
+    result = ok(existed)
 
 proc delBatch*[T](
     col: Collection[T],
@@ -419,11 +757,12 @@ proc delBatch*[T](
     sync = true,
 ): Result[int, CowError] =
   ## Atomically deletes all existing primary keys in `pks` and their secondary
-  ## index entries in ONE `WriteBatch`, returning the count of existing records
+  ## index entries in ONE `VolumeTx`, returning the count of existing records
   ## removed (duplicate or missing PKs are handled cleanly without double-counting).
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
+  ?col.vol.validateSyncFlag(sync)
   var seen = sets.initHashSet[string]()
   var uniquePks = newSeqOfCap[string](pks.len)
   for pk in pks:
@@ -431,51 +770,58 @@ proc delBatch*[T](
       sets.incl(seen, pk)
       uniquePks.add(pk)
 
-  withColWriteLock(col):
-    let activePrefixes = ?col.resolveActivePrefixesLocked()
-    var batch: WriteBatch
+  runColTx(col, flushNow, sync, tx):
+    let activePrefixes = ?col.resolveActivePrefixesTx(tx)
+    tx.txAddNsLock(col.nsLock)
     var deleted = 0
     for pk in uniquePks:
-      if ?col.stageDeleteLocked(activePrefixes, pk, batch):
+      if ?col.stageDelRecordTx(tx, activePrefixes, pk):
         inc deleted
-
-    if deleted == 0 and not flushNow:
-      return ok(0)
-    ?col.commitLocked(batch, flushNow = flushNow, sync = sync)
-    return ok(deleted)
+    result = ok(deleted)
 
 proc forceDelete*[T](
     col: Collection[T],
-    pk: string,
+    pk: CowKey,
     flushNow = false,
     sync = true,
 ): Result[bool, CowError] =
   ## Force-deletes `pk` and removes every secondary index entry pointing to
   ## `pk` across all generations, even when the stored primary record cannot
-  ## be decoded (e.g., after an incompatible codec change). Like every write,
-  ## requires a live catalog matching `col`'s declared indexes (otherwise
-  ## returns `cowSchemaMismatch`, e.g., after `dropCollection`).
+  ## be decoded (e.g., after an incompatible codec change). Scans all secondary
+  ## index entries under the exclusive namespace write lock (`O(index entries)`);
+  ## prefer `del` on the normal path (`O(log N)`). Like every write, requires a
+  ## live catalog matching `col`'s declared indexes (otherwise returns
+  ## `cowSchemaMismatch`, e.g., after `dropCollection`).
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
-  let pKey = col.primaryKey(pk)
+  ?col.vol.validateSyncFlag(sync)
+  let rawPk = toRawKey(pk)
+  let pKey = col.primaryKey(rawPk)
   withColWriteLock(col):
     discard ?col.resolveActivePrefixesLocked()
-    let hadPrimary = col.vol.exists(pKey)
+    let hadPrimary = ?col.vol.exists(pKey)
     var batch: WriteBatch
     if hadPrimary:
       batch.del(pKey)
     # Scan all index entries under this collection's idxBasePrefix to remove
-    # every entry pointing to `pk` (even if catalog generation changed).
+    # every entry pointing to `rawPk` (both non-unique `(val, pk)` keys and
+    # unique `(val) -> pk` entries, across all generations).
     let cur = ?col.vol.openTupleCursor(col.idxBasePrefix)
     defer: cur.close()
     while cur.valid():
       let fullKey = cur.key()
       let genOpt = decodeIndexGen(fullKey, col.idxBasePrefix.len)
       if genOpt.isSome:
-        let entry = decodeIndexEntry(fullKey, genOpt.get().nextPos)
-        if entry.isOk and entry.value.pk == pk:
-          batch.del(fullKey)
+        let nextPos = genOpt.get().nextPos
+        let entry = decodeIndexEntry(fullKey, nextPos)
+        if entry.isOk:
+          if entry.value.pk == rawPk:
+            batch.del(fullKey)
+        elif decodeLastString(fullKey, nextPos).isOk:
+          let ownerRes = col.vol.readString(cur.handle())
+          if ownerRes.isOk and ownerRes.value == rawPk:
+            batch.del(fullKey)
       discard cur.next()
     if batch.len == 0 and not flushNow:
       return ok(false)
@@ -495,6 +841,7 @@ proc dropIndex*[T](
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
+  ?col.vol.validateSyncFlag(sync)
   if idxName.len == 0:
     return err(emptyIndexNameErr())
   if col.findIndex(idxName) >= 0:
@@ -540,6 +887,7 @@ proc rebuildIndex*[T](
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
+  ?col.vol.validateSyncFlag(sync)
   let idxPos = col.findIndex(idxName)
   if idxPos < 0:
     return err(unknownIndexErr(idxName))
@@ -558,6 +906,7 @@ proc rebuildAllIndexes*[T](
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
+  ?col.vol.validateSyncFlag(sync)
   if flushNow and not col.vol.tracksWal():
     return err(walDisabledErr())
   var total = 0
@@ -577,18 +926,19 @@ proc rebuildAllIndexes*[T](
 
 # --- Point reads, conditional writes and atomic read-modify-write ------------
 
-proc stat*[T](col: Collection[T], pk: string): Result[EntryMeta, CowError] =
-  ## Returns the `EntryMeta` (handle, version, size, CRC32C) of primary key `pk`.
+proc stat*[T](col: Collection[T], pk: CowKey): Result[EntryMeta, CowError] =
+  ## Returns the `EntryMeta` (handle, persisted monotonic version, size,
+  ## CRC32C) of primary key `pk`.
   if col.isNil:
     return err(colNilErr())
-  col.vol.stat(col.primaryKey(pk))
+  col.vol.stat(col.primaryKey(toRawKey(pk)))
 
-proc existsAt*[T](col: Collection[T], snap: SnapId, pk: string): Result[bool, CowError] =
+proc existsAt*[T](col: Collection[T], snap: SnapId, pk: CowKey): Result[bool, CowError] =
   ## Returns whether `pk` existed inside frozen MVCC snapshot `snap` (a stale
   ## `snap` returns `cowStaleHandle`, never `ok(false)`).
   if col.isNil:
     return err(colNilErr())
-  col.vol.existsAt(snap, col.primaryKey(pk))
+  col.vol.existsAt(snap, col.primaryKey(toRawKey(pk)))
 
 proc countAt*[T](col: Collection[T], snap: SnapId): Result[int, CowError] =
   ## Counts the primary records inside frozen MVCC snapshot `snap`.
@@ -604,133 +954,139 @@ proc keysAt*[T](col: Collection[T], snap: SnapId): Result[seq[string], CowError]
 
 proc update*[T](
     col: Collection[T],
-    pk: string,
+    pk: CowKey,
     modifier: proc(v: var T) {.gcsafe, raises: [].},
     flushNow = false,
     sync = true,
 ): Result[T, CowError] =
-  ## Atomically reads, modifies, and writes one record under the namespace
-  ## write lock, committing the updated record and secondary index diff in a
-  ## single `WriteBatch`. Returns the new value, `cowNotFound` if `pk` is
-  ## absent, or `cowAlreadyExists` (changing nothing) if a `unique` index
-  ## already maps a value of the updated record to another primary key.
+  ## Atomically reads, modifies, and writes one record through `VolumeTx`,
+  ## committing the updated record and secondary index diff in a single WAL
+  ## frame. Returns the new value, `cowNotFound` if `pk` is absent, or
+  ## `cowAlreadyExists` (changing nothing) if a `unique` index already maps a
+  ## value of the updated record to another primary key.
   ##
-  ## Concurrent writes through any `Collection` handle on the same namespace
-  ## cannot interleave while `modifier` runs. Nested `Collection` writes inside
-  ## `modifier` immediately fail with `cowInvalidArg` instead of deadlocking.
-  ## If a `crash` or snapshot install replaces volume state during `update`,
-  ## the commit fails with `cowVersionMismatch` and changes nothing.
+  ## Nested `Collection` writes inside `modifier` immediately fail with
+  ## `cowInvalidArg` instead of deadlocking.
   if col.isNil:
     return cowErrResult[T](colNilErr())
   if col.readOnly:
     return cowErrResult[T](colReadOnlyErr(col.namespace))
-  let pKey = col.primaryKey(pk)
-  withColWriteLock(col):
-    let prefixRes = col.resolveActivePrefixesLocked()
+  let syncRes = col.vol.validateSyncFlag(sync)
+  if syncRes.isErr:
+    return cowErrResult[T](syncRes.error)
+  let rawPk = toRawKey(pk)
+  let pKey = col.primaryKey(rawPk)
+  runColTx(col, flushNow, sync, tx):
+    let prefixRes = col.resolveActivePrefixesTx(tx)
     if prefixRes.isErr:
-      return cowErrResult[T](prefixRes.error)
-    let existing = col.vol.readBytes(pKey)
+      setColTxErr(result, prefixRes.error)
+      return
+    let existing = tx.readBytes(pKey)
     if existing.isErr:
-      return cowErrResult[T](existing.error)
+      setColTxErr(result, existing.error)
+      return
     let oldRec = col.decodeRecord(existing.value)
     if oldRec.isErr:
-      return oldRec
+      setColTxErr(result, oldRec.unsafeError)
+      return
     var newVal = oldRec.value
-    modifier(newVal)
+    if col.indexes.len > 0 and not col.codec.userDecode.isNil:
+      # With a custom codec, `T` can be or contain a `ref`. Decode a separate
+      # instance for `modifier` so mutating fields in place cannot overwrite
+      # `oldRec.value` before secondary-index diffing.
+      let ownRec = col.decodeRecord(existing.value)
+      if ownRec.isErr:
+        setColTxErr(result, ownRec.unsafeError)
+        return
+      newVal = ownRec.value
+    incColWriteDepth()
+    try:
+      modifier(newVal)
+    finally:
+      decColWriteDepth()
     let encRes = col.encodeRecord(newVal)
     if encRes.isErr:
-      return cowErrResult[T](encRes.error)
-    let cr = col.commitRecordDiffLocked(
-      prefixRes.value,
-      RecordWriteOpts(pk: pk, flushNow: flushNow, sync: sync),
-      encRes.value,
-      hasOld = true,
-      oldRec.value,
-      newVal,
+      setColTxErr(result, encRes.error)
+      return
+    let dr = col.stageDiffTx(
+      tx, prefixRes.value, rawPk, hasOld = true, oldRec.value, newVal
     )
-    if cr.isErr:
-      return cowErrResult[T](cr.error)
-    return ok(newVal)
+    if dr.isErr:
+      setColTxErr(result, dr.error)
+      return
+    tx.put(pKey, encRes.value)
+    tx.txAddNsLock(col.nsLock)
+    result = ok(newVal)
 
 proc putIfAbsent*[T](
     col: Collection[T],
-    pk: string,
+    pk: CowKey,
     val: T,
     flushNow = false,
     sync = true,
 ): Result[bool, CowError] =
-  ## Under the namespace write lock, inserts `pk -> val` with its index
-  ## entries and returns `ok(true)`, or leaves an existing record untouched
-  ## and returns `ok(false)`. Fails with `cowAlreadyExists` (changing nothing)
-  ## if `pk` is new but a `unique` index already maps a value of `val` to
-  ## another primary key.
+  ## Atomically inserts `pk -> val` with its index entries and returns
+  ## `ok(true)`, or leaves an existing record untouched and returns `ok(false)`.
+  ## Fails with `cowAlreadyExists` (changing nothing) if `pk` is new but a
+  ## `unique` index already maps a value of `val` to another primary key.
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
+  ?col.vol.validateSyncFlag(sync)
+  let rawPk = toRawKey(pk)
   let encoded = ?col.encodeRecord(val)
-  let pKey = col.primaryKey(pk)
-  withColWriteLock(col):
-    let activePrefixes = ?col.resolveActivePrefixesLocked()
-    if col.vol.exists(pKey):
-      if flushNow:
-        var empty: WriteBatch
-        ?col.commitLocked(empty, flushNow = true, sync = sync)
-      return ok(false)
-    ?col.commitRecordDiffLocked(
-      activePrefixes,
-      RecordWriteOpts(pk: pk, flushNow: flushNow, sync: sync),
-      encoded,
-      hasOld = false,
-      val,
-      val,
-    )
-    return ok(true)
+  let pKey = col.primaryKey(rawPk)
+  runColTx(col, flushNow, sync, tx):
+    let activePrefixes = ?col.resolveActivePrefixesTx(tx)
+    tx.txAddNsLock(col.nsLock)
+    if ?tx.exists(pKey):
+      result = ok(false)
+    else:
+      ?col.stageDiffTx(tx, activePrefixes, rawPk, hasOld = false, val, val)
+      tx.put(pKey, encoded)
+      result = ok(true)
 
 proc putIfVersion*[T](
     col: Collection[T],
-    pk: string,
+    pk: CowKey,
     expectedVersion: uint64,
     val: T,
     flushNow = false,
     sync = true,
 ): Result[void, CowError] =
-  ## Under the namespace write lock, writes `pk -> val` and its index diff only
-  ## if the primary entry version (`stat(pk).version`) equals `expectedVersion`.
-  ## Returns `cowVersionMismatch` on conflict, `cowNotFound` if `pk` is missing
-  ## (use `putIfAbsent` to insert), or `cowAlreadyExists` if a `unique` index
+  ## Writes `pk -> val` and its index diff only if the primary entry version
+  ## (`stat(pk).version`) equals `expectedVersion`. Returns
+  ## `cowVersionMismatch` on conflict, `cowNotFound` if `pk` is missing (use
+  ## `putIfAbsent` to insert), or `cowAlreadyExists` if a `unique` index
   ## already maps a value of `val` to another primary key — changing nothing on
   ## any failure.
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
+  ?col.vol.validateSyncFlag(sync)
+  let rawPk = toRawKey(pk)
   let encoded = ?col.encodeRecord(val)
-  let pKey = col.primaryKey(pk)
-  withColWriteLock(col):
-    let activePrefixes = ?col.resolveActivePrefixesLocked()
-    let meta = ?col.vol.stat(pKey)
-    if meta.version != expectedVersion:
+  let pKey = col.primaryKey(rawPk)
+  runColTx(col, flushNow, sync, tx):
+    let activePrefixes = ?col.resolveActivePrefixesTx(tx)
+    let st = ?tx.txStat(pKey)
+    if not st.existed:
+      return err(cowErr(cowNotFound, "key not found"))
+    if st.version != expectedVersion:
       return err(
         cowErr(
           cowVersionMismatch,
-          "version conflict on `" & pk & "`: expected " & $expectedVersion & ", actual " & $meta.version,
+          "version conflict on `" & rawPk & "`: expected " & $expectedVersion & ", actual " & $st.version,
         )
       )
-    let existing = ?col.vol.readBytes(pKey)
+    let existing = ?tx.readBytes(pKey)
     let oldRec = col.decodeRecord(existing)
     if oldRec.isErr:
-      let e = oldRec.unsafeError
-      return err(decodePrevForDiffErr(e))
-    return col.commitRecordDiffLocked(
-      activePrefixes,
-      RecordWriteOpts(pk: pk, flushNow: flushNow, sync: sync),
-      encoded,
-      hasOld = true,
-      oldRec.value,
-      val,
-    )
-
-const SequenceBytes = 8
-  ## `(ns, "q")` stores an 8-byte little-endian `uint64`.
+      return err(decodePrevForDiffErr(oldRec.unsafeError))
+    ?col.stageDiffTx(tx, activePrefixes, rawPk, hasOld = true, oldRec.value, val)
+    tx.put(pKey, encoded)
+    tx.txAddNsLock(col.nsLock)
+    result = ok()
 
 proc nextSequence*[T](
     col: Collection[T], flushNow = false, sync = true
@@ -738,161 +1094,35 @@ proc nextSequence*[T](
   ## Allocates and returns the next 1-based sequence number for `col`
   ## (`1`, `2`, `3`, ...). Stored as an 8-byte little-endian `uint64` under
   ## `(ns, "q")` so it never collides with records, index entries, or the
-  ## catalog. Serialized by the namespace write lock and persisted under the
-  ## volume's normal durability settings (`flushNow`, `sync`, `Durability`), so
-  ## concurrent callers across threads and handles never receive duplicates.
+  ## catalog.
   ##
   ## `clear` preserves the counter so sequence numbers are never reused;
   ## `dropCollection` resets it so a recreated collection starts at `1`.
-  ## Requires a live matching catalog (`cowSchemaMismatch` after
-  ## `dropCollection` until `openCollection` recreates it); returns
-  ## `cowReadOnly` on a read-only handle.
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
-  withColWriteLock(col):
-    discard ?col.resolveActivePrefixesLocked()
-    var cur = 0'u64
-    let raw = col.vol.readBytes(col.sequenceKey)
-    if raw.isOk:
-      if raw.value.len != SequenceBytes:
-        return err(
-          cowErr(
-            cowCorrupt,
-            "collection `" & col.namespace & "` sequence value has " & $raw.value.len &
-              " bytes, not " & $SequenceBytes,
-          )
-        )
-      cur = loadU64LE(raw.value, 0)
-    elif raw.error.kind != cowNotFound:
-      return err(raw.error)
-    if cur == high(uint64):
-      return err(cowErr(cowFull, "collection `" & col.namespace & "` sequence is exhausted"))
-    let next = cur + 1'u64
-    var bytes: array[SequenceBytes, byte]
-    storeU64LE(bytes, 0, next)
-    var batch: WriteBatch
-    batch.put(col.sequenceKey, bytes)
-    ?col.commitLocked(batch, flushNow = flushNow, sync = sync)
-    return ok(next)
+  ?col.vol.validateSyncFlag(sync)
+  runColTx(col, flushNow, sync, tx):
+    let next = ?col.nextSequence(tx)
+    result = ok(next)
 
-# --- Numeric primary keys -----------------------------------------------------
-#
-# A `uint64` or `int64` primary key is the string primary key `cowKey(pk)`,
-# as for the numeric keys of a `Volume`. Thus the records of numeric keys of
-# one type sort in numeric order, every string API (queries, cursors, `keys`,
-# scans) works on them, and the `pk` that such an API gives is
-# `cowKey(pk)` (`cowKeyToU64` and `cowKeyToI64` give the number again).
-
-proc put*[T](
-    col: Collection[T], pk: uint64, val: T, flushNow = false, sync = true
-): Result[void, CowError] =
-  ## `put` under the primary key `cowKey(pk)`.
-  col.put(cowKey(pk), val, flushNow = flushNow, sync = sync)
-
-proc put*[T](
-    col: Collection[T], pk: int64, val: T, flushNow = false, sync = true
-): Result[void, CowError] =
-  ## `put` under the primary key `cowKey(pk)`.
-  col.put(cowKey(pk), val, flushNow = flushNow, sync = sync)
-
-proc get*[T](col: Collection[T], pk: uint64): Result[T, CowError] =
-  ## `get` of the primary key `cowKey(pk)`.
-  col.get(cowKey(pk))
-
-proc get*[T](col: Collection[T], pk: int64): Result[T, CowError] =
-  ## `get` of the primary key `cowKey(pk)`.
-  col.get(cowKey(pk))
-
-proc getAt*[T](col: Collection[T], snap: SnapId, pk: uint64): Result[T, CowError] =
-  ## `getAt` of the primary key `cowKey(pk)`.
-  col.getAt(snap, cowKey(pk))
-
-proc getAt*[T](col: Collection[T], snap: SnapId, pk: int64): Result[T, CowError] =
-  ## `getAt` of the primary key `cowKey(pk)`.
-  col.getAt(snap, cowKey(pk))
-
-proc exists*[T](col: Collection[T], pk: uint64): bool =
-  ## `exists` of the primary key `cowKey(pk)`.
-  col.exists(cowKey(pk))
-
-proc exists*[T](col: Collection[T], pk: int64): bool =
-  ## `exists` of the primary key `cowKey(pk)`.
-  col.exists(cowKey(pk))
-
-proc existsAt*[T](col: Collection[T], snap: SnapId, pk: uint64): Result[bool, CowError] =
-  ## `existsAt` of the primary key `cowKey(pk)`.
-  col.existsAt(snap, cowKey(pk))
-
-proc existsAt*[T](col: Collection[T], snap: SnapId, pk: int64): Result[bool, CowError] =
-  ## `existsAt` of the primary key `cowKey(pk)`.
-  col.existsAt(snap, cowKey(pk))
-
-proc del*[T](
-    col: Collection[T], pk: uint64, flushNow = false, sync = true
-): Result[bool, CowError] =
-  ## `del` of the primary key `cowKey(pk)`.
-  col.del(cowKey(pk), flushNow = flushNow, sync = sync)
-
-proc del*[T](
-    col: Collection[T], pk: int64, flushNow = false, sync = true
-): Result[bool, CowError] =
-  ## `del` of the primary key `cowKey(pk)`.
-  col.del(cowKey(pk), flushNow = flushNow, sync = sync)
-
-proc update*[T](
-    col: Collection[T],
-    pk: uint64,
-    modifier: proc(v: var T) {.gcsafe, raises: [].},
-    flushNow = false,
-    sync = true,
-): Result[T, CowError] =
-  ## `update` of the primary key `cowKey(pk)`.
-  col.update(cowKey(pk), modifier, flushNow = flushNow, sync = sync)
-
-proc update*[T](
-    col: Collection[T],
-    pk: int64,
-    modifier: proc(v: var T) {.gcsafe, raises: [].},
-    flushNow = false,
-    sync = true,
-): Result[T, CowError] =
-  ## `update` of the primary key `cowKey(pk)`.
-  col.update(cowKey(pk), modifier, flushNow = flushNow, sync = sync)
-
-proc putIfAbsent*[T](
-    col: Collection[T], pk: uint64, val: T, flushNow = false, sync = true
-): Result[bool, CowError] =
-  ## `putIfAbsent` under the primary key `cowKey(pk)`.
-  col.putIfAbsent(cowKey(pk), val, flushNow = flushNow, sync = sync)
-
-proc putIfAbsent*[T](
-    col: Collection[T], pk: int64, val: T, flushNow = false, sync = true
-): Result[bool, CowError] =
-  ## `putIfAbsent` under the primary key `cowKey(pk)`.
-  col.putIfAbsent(cowKey(pk), val, flushNow = flushNow, sync = sync)
-
-proc putIfVersion*[T](
-    col: Collection[T], pk: uint64, expectedVersion: uint64, val: T,
-    flushNow = false, sync = true,
-): Result[void, CowError] =
-  ## `putIfVersion` under the primary key `cowKey(pk)`.
-  col.putIfVersion(cowKey(pk), expectedVersion, val, flushNow = flushNow, sync = sync)
-
-proc putIfVersion*[T](
-    col: Collection[T], pk: int64, expectedVersion: uint64, val: T,
-    flushNow = false, sync = true,
-): Result[void, CowError] =
-  ## `putIfVersion` under the primary key `cowKey(pk)`.
-  col.putIfVersion(cowKey(pk), expectedVersion, val, flushNow = flushNow, sync = sync)
-
-proc stat*[T](col: Collection[T], pk: uint64): Result[EntryMeta, CowError] =
-  ## `stat` of the primary key `cowKey(pk)`.
-  col.stat(cowKey(pk))
-
-proc stat*[T](col: Collection[T], pk: int64): Result[EntryMeta, CowError] =
-  ## `stat` of the primary key `cowKey(pk)`.
-  col.stat(cowKey(pk))
+proc insert*[T](
+    col: Collection[T], val: T, flushNow = false, sync = true
+): Result[uint64, CowError] =
+  ## Atomically allocates the next 1-based sequence ID, stores `cowKey(id) -> val`,
+  ## updates all secondary indexes, and enforces `unique` constraints in ONE
+  ## `VolumeTx` commit (one WAL frame / `fsync`). If any unique constraint,
+  ## quota, or WAL write fails, the sequence counter is NOT incremented.
+  ## Skips any ID already occupied by an explicit `put(id, ...)` so `insert`
+  ## never silently overwrites an existing record.
+  if col.isNil:
+    return err(colNilErr())
+  rejectReadOnly(col)
+  ?col.vol.validateSyncFlag(sync)
+  let encoded = ?col.encodeRecord(val)
+  runColTx(col, flushNow, sync, tx):
+    let next = ?col.stageInsertEncodedTx(tx, encoded, val, useSeqHint = true)
+    result = ok(next)
 
 # --- Bulk record wipe (`clear`) -----------------------------------------------
 
@@ -905,6 +1135,7 @@ proc clear*[T](col: Collection[T], flushNow = false, sync = true): Result[int, C
   if col.isNil:
     return err(colNilErr())
   rejectReadOnly(col)
+  ?col.vol.validateSyncFlag(sync)
   withColWriteLock(col):
     discard ?col.resolveActivePrefixesLocked()
     let removed = ?col.vol.countTuple(col.dataPrefix)

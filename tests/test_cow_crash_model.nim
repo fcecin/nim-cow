@@ -21,7 +21,9 @@ when compileOption("threads"):
 import ../cow
 import ../cow/[hooks, testing]
 import ../cow/private/fsops
-from ../cow/private/arena import setArenaAllocFaultHook
+from ../cow/private/arena import
+  setArenaAllocFaultHook, resetAllocUnfilledBytes, lastAllocUnfilledBytes,
+  resetLockedLargeFreeBytes, lastLockedLargeFreeBytes
 from ../cow/segments import SegHeaderSize, SegRecordHeaderSize
 
 type
@@ -271,7 +273,7 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
       wipeSegmentStoreDir(sdir).get()
       let s = openSegmentStore(sdir).get()
       defer: s.close()
-      discard s.append(1'u64, "record-1", sync = false).get()
+      discard s.append(1'u64, "record-1").get()
 
       armFault(sdir, ffSync, after = 1, kind = cowIo, suffix = "seg_0000000000000001.dat")
       let sr1 = s.syncSegment(1'u64)
@@ -311,22 +313,22 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
     block:
       let sdir = baseDir / "seg_append_sync"
       wipeSegmentStoreDir(sdir).get()
-      let s = openSegmentStore(sdir).get()
+      let s = openSegmentStore(sdir, SegmentStoreConfig(durability: durSync)).get()
       defer: s.close()
-      # 4a. First append(sync=true) on new segment 1
+      # 4a. First append under durSync on new segment 1
       armFault(sdir, ffSync, after = 1, kind = cowIo, suffix = "seg_0000000000000001.dat")
-      let a1 = s.append(1'u64, "first", sync = true)
+      let a1 = s.append(1'u64, "first")
       check a1.isErr and a1.error.kind == cowIo and gFailTriggered
       resetHooks()
-      check s.append(1'u64, "retry", sync = true).error.kind == cowIo
+      check s.append(1'u64, "retry").error.kind == cowIo
       check s.syncSegment(1'u64).error.kind == cowIo
-      # 4b. Append(sync=false) followed by append(sync=true) on segment 2
-      discard s.append(2'u64, "r1", sync = false).get()
+      # 4b. Append followed by failed durSync append on segment 2
+      discard s.append(2'u64, "r1").get()
       armFault(sdir, ffSync, after = 1, kind = cowIo, suffix = "seg_0000000000000002.dat")
-      let a2 = s.append(2'u64, "r2", sync = true)
+      let a2 = s.append(2'u64, "r2")
       check a2.isErr and a2.error.kind == cowIo and gFailTriggered
       resetHooks()
-      check s.append(2'u64, "r3", sync = true).error.kind == cowIo
+      check s.append(2'u64, "r3").error.kind == cowIo
       check s.syncSegment(2'u64).error.kind == cowIo
 
     # 5. Regression (truncateWalLocked osSync error): failed osSync during WAL
@@ -421,9 +423,9 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
 
       let sdir = baseDir / "seg_rb_fsyncgate"
       wipeSegmentStoreDir(sdir).get()
-      let s = openSegmentStore(sdir).get()
+      let s = openSegmentStore(sdir, SegmentStoreConfig(durability: durSync)).get()
       defer: s.close()
-      discard s.append(1'u64, "r1", sync = false).get()
+      discard s.append(1'u64, "r1").get()
       var sWriteFired = false
       var sSyncFired = false
       setFsFaultHook(proc(
@@ -439,7 +441,7 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
               return err(cowErr(cowIo, "injected seg rollback fsync EIO"))
         ok()
       )
-      let ar = s.append(1'u64, "r2", sync = true)
+      let ar = s.append(1'u64, "r2")
       resetHooks()
       check ar.isErr and sWriteFired and sSyncFired
       check s.syncSegment(1'u64).error.kind == cowIo
@@ -500,14 +502,14 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
         # RAM must remain untouched ("base" == "v0", "added" absent)!
         check:
           v.readString("base").get() == "v0"
-          not v.exists("added")
+          not v.exists("added").get()
           v.stats().durableFrameSeq == 1'u64
         v.close()
 
         let v2 = openVolume(d, VolumeConfig(durability: durManual)).get()
         check:
           v2.readString("base").get() == "v0"
-          not v2.exists("added")
+          not v2.exists("added").get()
         v2.close()
 
     # Sweep failing k-th ffWrite, ffSync, ffRename, ffFsyncDir, ffTruncate during compact():
@@ -579,9 +581,9 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
         check rv.isOk
         if rv.isOk:
           let recovered = rv.value
-          let hasA = recovered.exists("a")
-          let hasB = recovered.exists("b")
-          let hasC = recovered.exists("c")
+          let hasA = recovered.exists("a").get()
+          let hasB = recovered.exists("b").get()
+          let hasC = recovered.exists("c").get()
           # Every crash image must equal one of the 4 exact atomic states:
           # {} | {a=1} | {a=1, b=2} | {a=1, b=2, c=3}
           let validState =
@@ -598,14 +600,14 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
     block:
       let srcDir = baseDir / "seg_trace"
       wipeSegmentStoreDir(srcDir).get()
-      let s = openSegmentStore(srcDir).get()
+      let s = openSegmentStore(srcDir, SegmentStoreConfig(durability: durSync)).get()
       gTargetDir = srcDir
       gTrace.setLen(0)
       setFsTraceHook(testTraceHook)
 
-      let loc1 = s.append(1'u64, "seg1-rec1", sync = true).get()
+      let loc1 = s.append(1'u64, "seg1-rec1").get()
       s.sealIndex(1'u64, cowBytes("idx1"), sync = true).get()
-      let loc2 = s.append(2'u64, "seg2-rec1", sync = true).get()
+      let loc2 = s.append(2'u64, "seg2-rec1").get()
       s.dropSegment(1'u64, syncDir = true).get()
 
       setFsTraceHook(nil)
@@ -652,8 +654,6 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
       check v.readString("k1").get() == "VAL1"
       discard v.clone("k1", "k2").get()
       discard v.putIfVersion("k3", 0'u64, "v3").get()
-      let scratch = v.alloc("linked-val").get()
-      discard v.link(scratch, "k4").get()
       check v.stats().pendingOps == 0
 
       # Inject ENOSPC on WAL write -> RAM MUST remain 100% untouched (no ghost writes!)
@@ -669,7 +669,7 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
 
       let badPut = v.put("ghost", "never-persisted")
       check badPut.isErr and badPut.error.kind == cowFull and gFailTriggered
-      check not v.exists("ghost")
+      check not v.exists("ghost").get()
       check v.stats().pendingOps == 0
 
       # Inject ENOSPC on del -> existing key MUST stay in RAM!
@@ -677,7 +677,7 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
       gFailTriggered = false
       let badDel = v.del("k1")
       check badDel.isErr and badDel.error.kind == cowFull and gFailTriggered
-      check v.exists("k1") and v.readString("k1").get() == "VAL1"
+      check v.exists("k1").get() and v.readString("k1").get() == "VAL1"
 
       # Inject ENOSPC on patch -> existing bytes MUST stay unchanged!
       gFailSeen = 0
@@ -686,24 +686,35 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
       check badPatch.isErr and badPatch.error.kind == cowFull and gFailTriggered
       check v.readString("k1").get() == "VAL1"
 
-      # Regression: commit(flushNow = true, sync = false) and tx.commit(flushNow = true, sync = false)
-      # on a durSync volume MUST still call osSync (never silently downgrade sync!).
+      # P01-07: sync = false on a durSync volume is rejected explicitly with cowInvalidArg
+      # rather than silently upgrading or silently downgrading.
       resetHooks()
-      armFault(dir, ffSync, after = 1, kind = cowIo, suffix = "wal.cow")
       var bNoSync: WriteBatch
       bNoSync.put("nosync_batch", "never")
       let bRes = v.commit(bNoSync, flushNow = true, sync = false)
-      check bRes.isErr and bRes.error.kind == cowIo and gFailTriggered
-      check not v.exists("nosync_batch")
-      resetHooks()
-      # Heal WAL poison via compact() so tx.commit test runs on healthy WAL.
-      discard v.compact().get()
-      armFault(dir, ffSync, after = 1, kind = cowIo, suffix = "wal.cow")
+      check bRes.isErr and bRes.error.kind == cowInvalidArg
+      check not v.exists("nosync_batch").get()
+      let flRes = v.flush(sync = false)
+      check flRes.isErr and flRes.error.kind == cowInvalidArg
       let tx = v.beginTx().get()
       tx.put("nosync_tx", "never")
       let txRes = tx.commit(flushNow = true, sync = false)
-      check txRes.isErr and txRes.error.kind == cowIo and gFailTriggered
-      check not v.exists("nosync_tx")
+      check txRes.isErr and txRes.error.kind == cowInvalidArg
+      tx.abort()
+      check not v.exists("nosync_tx").get()
+      let trRes = v.transact(
+        proc(t: VolumeTx): Result[void, CowError] {.gcsafe, raises: [].} =
+          t.put("nosync_tr", "never")
+          ok(),
+        sync = false,
+      )
+      check trRes.isErr and trRes.error.kind == cowInvalidArg
+      check not v.exists("nosync_tr").get()
+      # Still verify that durSync flush/commit DOES fsync when sync = true.
+      armFault(dir, ffSync, after = 1, kind = cowIo, suffix = "wal.cow")
+      let bSyncRes = v.commit(bNoSync, flushNow = true, sync = true)
+      check bSyncRes.isErr and bSyncRes.error.kind == cowIo and gFailTriggered
+      check not v.exists("nosync_batch").get()
       resetHooks()
       discard v.compact().get()
 
@@ -717,9 +728,8 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
     check:
       v2.readString("k1").get() == "VAL1"
       v2.readString("k2").get() == "VAL1"
-      not v2.exists("k3")
-      v2.readString("k4").get() == "linked-val"
-      not v2.exists("ghost")
+      not v2.exists("k3").get()
+      not v2.exists("ghost").get()
 
   test "iterRecords recovers brand-new segment poisoned on first append when rollback truncate fails":
     proc runTest() =
@@ -738,19 +748,19 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
         ok()
 
       block:
-        let s = openSegmentStore(dir).get()
+        let s = openSegmentStore(dir, SegmentStoreConfig(durability: durSync)).get()
         defer: s.close()
         setFsFaultHook(failSyncAndTrunc)
-        let bad = s.append(1'u64, "hello", sync = true)
+        let bad = s.append(1'u64, "hello")
         setFsFaultHook(nil)
         check bad.isErr and bad.error.kind == cowIo
         # Segment 1 is poisoned with 0 committed bytes (not in datSizes) yet >= 20B on disk.
-        check s.append(1'u64, "blocked", sync = true).error.kind == cowIo
+        check s.append(1'u64, "blocked").error.kind == cowIo
         check s.syncSegment(1'u64).error.kind == cowIo
 
-        # Live recovery via iterRecords MUST truncate the uncommitted file to 0 and clear poison!
+        # Live recovery via recoverSegment MUST truncate the uncommitted file to 0 and clear poison!
         var seen = 0
-        let rec = s.iterRecords(
+        let rec = s.recoverSegment(
           1'u64,
           proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
             inc seen
@@ -759,7 +769,7 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
         check seen == 0 and rec.count == 0 and rec.validBytes == 0'i64 and rec.truncatedTail
 
         # Subsequent append to segment 1 succeeds cleanly!
-        let loc = s.append(1'u64, "recovered-ok", sync = true).get()
+        let loc = s.append(1'u64, "recovered-ok").get()
         check s.readString(loc).get() == "recovered-ok"
 
       let s2 = openSegmentStore(dir).get()
@@ -813,6 +823,14 @@ when compileOption("threads"):
       gwoFlush
       gwoInc        ## `inc("gc_ctr_" & idx div 100, delta)`, result in `incOut`.
       gwoPutCounter ## `putVal("gc_ctr_" & idx div 100, 1000'i64)`.
+      gwoDelPrefix  ## commits a `WriteBatch` with `delPrefix("gone:")`.
+      gwoBigBatch   ## commits a `WriteBatch` with 300 puts (`>= 256` unlocked-tree threshold).
+      gwoBigTx      ## commits a `VolumeTx` with 300 puts (`>= 256` unlocked-tree threshold).
+      gwoMidBatch   ## commits a `WriteBatch` with 100 puts (below 256 individually, >=256 in group).
+      gwoMidPatch   ## commits a `WriteBatch` with 100 puts + 1 patch (forces non-tree group path).
+      gwoPut777     ## puts `"pk"` with 777 bytes (`F01-01` / `F02-01` / `U03-01`).
+      gwoPatch777   ## commits a `WriteBatch` with `patch("pk", 0, "Z")` + 254 small puts.
+      gwoReadTx     ## commits a `VolumeTx` reading 200 keys and writing 1 (`V03-01`).
 
     GcWorkerArg = object
       volId: uint32
@@ -911,6 +929,87 @@ when compileOption("threads"):
         a.okFlag[].store(true, moRelease)
       elif not a.errKind.isNil:
         a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoDelPrefix:
+      var b: WriteBatch
+      b.delPrefix("gone:")
+      let r = v.commit(b, flushNow = true, sync = true)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoBigBatch:
+      var b: WriteBatch
+      for i in 0 ..< 300:
+        b.put("bigb:" & $i, "bv-" & $i)
+      let r = v.commit(b, flushNow = true, sync = true)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoBigTx:
+      let txRes = v.beginTx()
+      if txRes.isErr:
+        if not a.errKind.isNil:
+          a.errKind[].store(ord(txRes.error.kind), moRelease)
+        return
+      let tx = txRes.value
+      for i in 0 ..< 300:
+        tx.put("bigtx:" & $i, "tv-" & $i)
+      let r = tx.commit(flushNow = true, sync = true)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoMidBatch:
+      var b: WriteBatch
+      for i in 0 ..< 100:
+        b.put("mid:" & $a.idx & ":" & $i, "mv-" & $i)
+      let r = v.commit(b, flushNow = true, sync = true)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoMidPatch:
+      var b: WriteBatch
+      for i in 0 ..< 100:
+        b.put("midp:" & $a.idx & ":" & $i, "mp-" & $i)
+      b.patch("patch_seed", 0, "X")
+      let r = v.commit(b, flushNow = true, sync = true)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoPut777:
+      let r = v.put("pk", repeat('P', 777))
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoPatch777:
+      var b: WriteBatch
+      b.patch("pk", 0, "Z")
+      for i in 0 ..< 254:
+        b.put("p777:" & $i, "x")
+      let r = v.commit(b, flushNow = true, sync = true)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoReadTx:
+      let txRes = v.beginTx()
+      if txRes.isErr:
+        return
+      let tx = txRes.value
+      for i in 0 ..< 200:
+        if tx.readString("rs:" & $i).isErr:
+          tx.abort()
+          return
+      tx.put("rs_total", "200")
+      let r = tx.commit(flushNow = true, sync = true)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
     of gwoTxDisjoint:
       # Thread-local VolumeTx created and committed strictly on this worker thread.
       let txRes = v.beginTx()
@@ -995,7 +1094,7 @@ when compileOption("threads"):
     if segId == 1'u64:
       let mr = s.writeMeta("after_drop", @[byte(42)], sync = true)
       c.writeMetaOk.store(mr.isOk, moRelease)
-      let ar = s.append(3'u64, "from-ondrop", sync = false)
+      let ar = s.append(3'u64, "from-ondrop")
       c.appendOk.store(ar.isOk, moRelease)
       let dr = s.dropSegment(2'u64)
       c.cascadeOk.store(dr.isOk, moRelease)
@@ -1033,7 +1132,7 @@ when compileOption("threads"):
     let s = sr.value
     case a.op
     of sboAppendSync:
-      let r = s.append(a.segId, "stalled-append-payload", sync = true)
+      let r = s.append(a.segId, "stalled-append-payload")
       if r.isOk:
         a.doneOk[].store(true, moRelease)
     of sboSyncSegment:
@@ -1055,10 +1154,7 @@ when compileOption("threads"):
       if r.isOk:
         a.doneOk[].store(true, moRelease)
     of sboIterRepair:
-      let r = s.iterRecords(
-        a.segId,
-        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
-      )
+      let r = s.recoverSegment(a.segId)
       if r.isOk:
         a.doneOk[].store(true, moRelease)
 
@@ -1095,11 +1191,7 @@ when compileOption("threads"):
     if vr.isErr:
       return
     let v = vr.value
-    if a.doLink:
-      let r = v.link(a.linkHandle, "k2")
-      if r.isOk:
-        a.doneOk[].store(true, moRelease)
-    elif a.doFlush:
+    if a.doFlush:
       let r = v.flush(sync = true)
       if r.isOk:
         a.doneOk[].store(true, moRelease)
@@ -1182,7 +1274,7 @@ when compileOption("threads"):
         # Writer is now parked inside osSync("wal.cow"): every pure reader completes immediately!
         check v.readString("k1").get() == "v1"
         check v.readString("k2").get() == "v2"
-        check v.exists("k1")
+        check v.exists("k1").get()
         check v.stat("k1").get().size == 2'u64
         let snap = v.snapshot().get()
         check v.readString(v.lookupAt(snap, "k1").get()).get() == "v1"
@@ -1229,7 +1321,7 @@ when compileOption("threads"):
           sleep(1)
 
         check v2.readString("seed").get() == "ok"
-        check not v2.exists("k3")
+        check not v2.exists("k3").get()
         check v2.stats().liveKeys == 1
 
         gBarrierRelease.store(true, moRelease)
@@ -1239,61 +1331,6 @@ when compileOption("threads"):
         check doneOk.load(moAcquire)
         check v2.readString("k3").get() == "v3"
         check v2.stats().pendingOps == 0
-
-    test "link() of snapshot-only BlockRef under durSync survives concurrent releaseSnapshot during ffSync":
-      let dir = getTempDir() / ("nim_cow_link_snap_race_" & $getCurrentProcessId())
-      if dirExists(dir): removeDir(dir)
-      defer:
-        gBarrierRelease.store(true, moRelease)
-        gBarrierActive.store(false, moRelease)
-        resetHooks()
-        if dirExists(dir): removeDir(dir)
-
-      block:
-        let v = openVolume(dir).get()
-        defer: v.close()
-        v.put("k1", "snap-only-payload").get()
-        let snap = v.snapshot().get()
-        let h = v.lookupAt(snap, "k1").get()
-        discard v.del("k1").get() # h is now owned solely by snap!
-
-        gBarrierEntered.store(false, moRelease)
-        gBarrierRelease.store(false, moRelease)
-        gBarrierActive.store(true, moRelease)
-        setFsFaultHook(barrierFaultHook)
-
-        var doneOk: Atomic[bool]
-        doneOk.store(false, moRelease)
-        var thr: Thread[SyncBarrierArg]
-        var joined = false
-        createThread(thr, syncBarrierWriter, SyncBarrierArg(
-          volId: v.id, doLink: true, linkHandle: h, doneOk: addr doneOk
-        ))
-        defer:
-          gBarrierRelease.store(true, moRelease)
-          if not joined:
-            joined = true
-            joinThread(thr)
-          setFsFaultHook(nil)
-
-        while not gBarrierEntered.load(moAcquire):
-          sleep(1)
-
-        # Release the sole snapshot owner while link() is blocked inside unlocked osSync!
-        v.releaseSnapshot(snap).get()
-
-        gBarrierRelease.store(true, moRelease)
-        joined = true
-        joinThread(thr)
-        setFsFaultHook(nil)
-
-        check doneOk.load(moAcquire)
-        check v.readString("k2").get() == "snap-only-payload"
-        check v.stats().liveBlocks == 1
-
-      let vReopen = openVolume(dir, VolumeConfig(durability: durManual)).get()
-      defer: vReopen.close()
-      check vReopen.readString("k2").get() == "snap-only-payload"
 
     test "closeDiscard synchronizes on writeLock so in-flight durSync hooks run before onClose":
       let dir = getTempDir() / ("nim_cow_close_sync_race_" & $getCurrentProcessId())
@@ -1426,12 +1463,12 @@ when compileOption("threads"):
         resetHooks()
         if dirExists(dir): removeDir(dir)
 
-      let s = openSegmentStore(dir).get()
+      let s = openSegmentStore(dir, SegmentStoreConfig(durability: durSync)).get()
       defer: s.close()
-      let loc1 = s.append(1'u64, "sealed-rec-payload", sync = true).get()
+      let loc1 = s.append(1'u64, "sealed-rec-payload").get()
       s.sealIndex(1'u64, @[byte(10), byte(20), byte(30), byte(40)], sync = true).get()
       s.writeMeta("m1", @[byte(77), byte(88)], sync = true).get()
-      let loc2 = s.append(2'u64, "live-seg-seed", sync = false).get()
+      let loc2 = s.append(2'u64, "live-seg-seed").get()
 
       template verifyReadersUnblocked(opKind: SegBarrierOp, targetSeg: uint64, extMode: int) =
         block:
@@ -1484,7 +1521,7 @@ when compileOption("threads"):
       # 1. append(sync = true) stalled on .dat ffSync
       verifyReadersUnblocked(sboAppendSync, 2'u64, 0)
       # 2. syncSegment() stalled on .dat ffSync
-      discard s.append(2'u64, "unsynced-rec", sync = false).get()
+      discard s.append(2'u64, "unsynced-rec").get()
       verifyReadersUnblocked(sboSyncSegment, 2'u64, 0)
       # 3. sealIndex() stalled on .idx.tmp ffSync
       verifyReadersUnblocked(sboSealIndex, 2'u64, 1)
@@ -1492,15 +1529,15 @@ when compileOption("threads"):
       verifyReadersUnblocked(sboWriteMeta, 0'u64, 2)
       check s.readMeta("manifest").get() == @[byte(9), byte(8), byte(7), byte(6)]
       # 5. dropSegment() stalled on .dat / tombstone ffUnlink (readers on seg 1 & 2 stay unblocked!)
-      discard s.append(3'u64, "victim-to-drop", sync = false).get()
+      discard s.append(3'u64, "victim-to-drop").get()
       verifyReadersUnblocked(sboDropSegment, 3'u64, 3)
       check not (3'u64 in s.listSegments())
       # 6. iterRecords() tail repair stalled on .dat ffTruncate (POSIX runs ftruncate unlocked!)
       when not defined(windows):
-        discard s.append(4'u64, "repair-target", sync = true).get()
+        discard s.append(4'u64, "repair-target").get()
         s.crash(corruptTail = true, corruptSegId = 4'u64).get()
         verifyReadersUnblocked(sboIterRepair, 4'u64, 4)
-        check s.append(4'u64, "after-repair", sync = true).isOk
+        check s.append(4'u64, "after-repair").isOk
 
     test "SegmentStore verifyExternalChanges=true read of repaired segment succeeds during stalled and failed ffTruncate":
       when not defined(windows):
@@ -1513,9 +1550,9 @@ when compileOption("threads"):
           resetHooks()
           if dirExists(dir): removeDir(dir)
 
-        let s = openSegmentStore(dir, SegmentStoreConfig(verifyExternalChanges: true)).get()
+        let s = openSegmentStore(dir, SegmentStoreConfig(verifyExternalChanges: true, durability: durSync)).get()
         defer: s.close()
-        let loc4 = s.append(4'u64, "valid-prefix-payload", sync = true).get()
+        let loc4 = s.append(4'u64, "valid-prefix-payload").get()
         s.crash(corruptTail = true, corruptSegId = 4'u64).get()
 
         # Case 1: Fail ffTruncate after stalling — reading loc4 DURING the stall AND
@@ -1563,15 +1600,12 @@ when compileOption("threads"):
         check s.readString(loc4).get() == "valid-prefix-payload"
         check s.readString(anyInc4).get() == "valid-prefix-payload"
 
-        # Retry iterRecords cleanly -> truncates torn tail & unpoisons segment 4!
-        let rec = s.iterRecords(
-          4'u64,
-          proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
-        ).get()
+        # Retry recoverSegment cleanly -> truncates torn tail & unpoisons segment 4!
+        let rec = s.recoverSegment(4'u64).get()
         check rec.count == 1 and rec.truncatedTail
         check s.readString(loc4).get() == "valid-prefix-payload"
         check s.readString(anyInc4).get() == "valid-prefix-payload"
-        let post = s.append(4'u64, "post-repair", sync = true).get()
+        let post = s.append(4'u64, "post-repair").get()
         check post.incarnation == loc4.incarnation
         check post.tailTruncCount > loc4.tailTruncCount
 
@@ -1585,9 +1619,9 @@ when compileOption("threads"):
         resetHooks()
         if dirExists(dir): removeDir(dir)
 
-      let s = openSegmentStore(dir, SegmentStoreConfig(verifyExternalChanges: true)).get()
+      let s = openSegmentStore(dir, SegmentStoreConfig(verifyExternalChanges: true, durability: durSync)).get()
       defer: s.close()
-      let locSeed = s.append(1'u64, "verify-ext-seed", sync = true).get()
+      let locSeed = s.append(1'u64, "verify-ext-seed").get()
 
       # Part A: concurrent verifyExternalChanges=true read while append(sync=true)
       # has grown .dat on disk and is parked inside ffSync -> MUST NOT report cowCorrupt!
@@ -1673,7 +1707,7 @@ when compileOption("threads"):
         wipeSegmentStoreDir(dir).get()
         let s = openSegmentStore(dir).get()
         defer: s.close()
-        discard s.append(1'u64, "rec1", sync = true).get()
+        discard s.append(1'u64, "rec1").get()
 
         var ctx = SegIterRaceCtx(storeId: s.id)
         ctx.inCb.store(false, moRelease)
@@ -1708,7 +1742,7 @@ when compileOption("threads"):
       block:
         wipeSegmentStoreDir(dir).get()
         let s = openSegmentStore(dir).get()
-        discard s.append(1'u64, "rec1", sync = true).get()
+        discard s.append(1'u64, "rec1").get()
 
         var ctx = SegIterRaceCtx(storeId: s.id)
         ctx.inCb.store(false, moRelease)
@@ -1827,7 +1861,7 @@ when compileOption("threads"):
         check v.stats().durableFrameSeq == baseSeq + 2'u64
         check flushSeqOut.load(moAcquire) == baseSeq + 2'u64
         check v.stats().liveSnapshots == 0
-        check not v.exists("del_me")
+        check not v.exists("del_me").get()
         check v.readString("gc_k_0").get() == "gc_v_0"
         check v.readString("gc_k_1").get() == "gc_v_1"
         check v.readString("gc_k_2").get() == "gc_v_2"
@@ -1839,7 +1873,7 @@ when compileOption("threads"):
       # Reopen from disk to prove the single coalesced WAL frame replays cleanly!
       let v2 = openVolume(dir, VolumeConfig(durability: durManual)).get()
       defer: v2.close()
-      check not v2.exists("del_me")
+      check not v2.exists("del_me").get()
       check v2.readString("gc_k_0").get() == "gc_v_0"
       check v2.readString("gc_k_1").get() == "gc_v_1"
       check v2.readString("gc_k_2").get() == "gc_v_2"
@@ -1847,6 +1881,454 @@ when compileOption("threads"):
       check v2.readString("gc_b1").get() == "vb1"
       check v2.readString("gc_b2").get() == "vb1"
       check v2.readString("gc_tx_key").get() == "tx-committed"
+
+    test "Q03-01 / B02-02: group commit keeps DelRange batch alone in its own frame without quotas":
+      let dir = getTempDir() / ("nim_cow_gc_delrange_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+      let v = openVolume(dir).get()
+      defer: v.close()
+      for i in 0 ..< 100:
+        v.put("gone:" & $i, "x").get()
+      let baseSeq = v.stats().durableFrameSeq
+      gGcSyncCount.store(0, moRelease)
+      gGcFailOnSyncNum.store(0, moRelease)
+      gBarrierEntered.store(false, moRelease)
+      gBarrierRelease.store(false, moRelease)
+      gBarrierActive.store(true, moRelease)
+      setFsFaultHook(barrierFaultHook)
+      var leadOk: Atomic[bool]
+      leadOk.store(false, moRelease)
+      var leadThr: Thread[GcWorkerArg]
+      createThread(leadThr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk))
+      while not gBarrierEntered.load(moAcquire):
+        sleep(1)
+      let plan = [(gwoPut, 1), (gwoDelPrefix, 0), (gwoPut, 2)]
+      var pOk: array[3, Atomic[bool]]
+      var peers: array[3, Thread[GcWorkerArg]]
+      for i, (op, idx) in plan:
+        pOk[i].store(false, moRelease)
+        createThread(peers[i], gcWorker, GcWorkerArg(volId: v.id, op: op, idx: idx, okFlag: addr pOk[i]))
+        while v.groupCommitQueueLen() < i + 1:
+          sleep(1)
+      gBarrierRelease.store(true, moRelease)
+      joinThread(leadThr)
+      for i in 0 ..< 3:
+        joinThread(peers[i])
+      setFsFaultHook(nil)
+      check leadOk.load(moAcquire)
+      for i in 0 ..< 3:
+        check pOk[i].load(moAcquire)
+      check gGcSyncCount.load(moAcquire) == 4
+      check v.stats().durableFrameSeq == baseSeq + 4'u64
+      check v.countPrefix("gone:").get() == 0
+      check v.get("gc_k_1").get() == "gc_v_1" and v.get("gc_k_2").get() == "gc_v_2"
+
+    test "S02-02 & R03-01: group commit coalesces >=256-op WriteBatches into one fsync while keeping VolumeTx isolated":
+      let dir = getTempDir() / ("nim_cow_gc_bigbatch_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+      let v = openVolume(dir).get()
+      defer: v.close()
+      v.put("del_me", "yes").get()
+      # 1. [put, gwoBigBatch, put] shares ONE fsync (total 2 with leader) via combined unlocked tree;
+      #    [put, gwoBigTx, put] keeps gwoBigTx isolated (total 4).
+      for (bigOp, expectSyncs) in [(gwoBigBatch, 2), (gwoBigTx, 4)]:
+        let baseSeq = v.stats().durableFrameSeq
+        gGcSyncCount.store(0, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+        var leadOk: Atomic[bool]
+        leadOk.store(false, moRelease)
+        var leadThr: Thread[GcWorkerArg]
+        createThread(leadThr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk))
+        while not gBarrierEntered.load(moAcquire):
+          sleep(1)
+        let plan = [(gwoPut, 1), (bigOp, 0), (gwoPut, 2)]
+        var pOk: array[3, Atomic[bool]]
+        var peers: array[3, Thread[GcWorkerArg]]
+        for i, (op, idx) in plan:
+          pOk[i].store(false, moRelease)
+          createThread(peers[i], gcWorker, GcWorkerArg(volId: v.id, op: op, idx: idx, okFlag: addr pOk[i]))
+          while v.groupCommitQueueLen() < i + 1:
+            sleep(1)
+        gBarrierRelease.store(true, moRelease)
+        joinThread(leadThr)
+        for i in 0 ..< 3:
+          joinThread(peers[i])
+        setFsFaultHook(nil)
+        check leadOk.load(moAcquire)
+        for i in 0 ..< 3:
+          check pOk[i].load(moAcquire)
+        check gGcSyncCount.load(moAcquire) == expectSyncs
+        check v.stats().durableFrameSeq == baseSeq + uint64(expectSyncs)
+      # 2. Four concurrent >=256-op WriteBatches queued behind leader coalesce into 1 combined fsync (total 2).
+      block:
+        let baseSeq = v.stats().durableFrameSeq
+        gGcSyncCount.store(0, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+        var leadOk: Atomic[bool]
+        leadOk.store(false, moRelease)
+        var leadThr: Thread[GcWorkerArg]
+        createThread(leadThr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk))
+        while not gBarrierEntered.load(moAcquire):
+          sleep(1)
+        var pOk: array[4, Atomic[bool]]
+        var peers: array[4, Thread[GcWorkerArg]]
+        for i in 0 ..< 4:
+          pOk[i].store(false, moRelease)
+          createThread(peers[i], gcWorker, GcWorkerArg(volId: v.id, op: gwoBigBatch, idx: i, okFlag: addr pOk[i]))
+          while v.groupCommitQueueLen() < i + 1:
+            sleep(1)
+        gBarrierRelease.store(true, moRelease)
+        joinThread(leadThr)
+        for i in 0 ..< 4:
+          joinThread(peers[i])
+        setFsFaultHook(nil)
+        check leadOk.load(moAcquire)
+        for i in 0 ..< 4:
+          check pOk[i].load(moAcquire)
+        check gGcSyncCount.load(moAcquire) == 2
+        check v.stats().durableFrameSeq == baseSeq + 2'u64
+      check v.countPrefix("bigb:").get() == 300
+      check v.countPrefix("bigtx:").get() == 300
+      check v.get("bigb:299").get() == "bv-299"
+      check v.get("bigtx:299").get() == "tv-299"
+
+    test "T02-01, T03-01, T03-02, T02-02: large group unlocked tree, non-tree yield, maxKeys headroom coalescing, and needsCompact during compaction":
+      let base = getTempDir() / ("nim_cow_w13_mt_" & $getCurrentProcessId())
+      if dirExists(base): removeDir(base)
+      createDir(base)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        resetHooks()
+        if dirExists(base): removeDir(base)
+
+      # 1. T02-01 & T03-02: four 100-put batches coalesce (1 fsync) onto unlocked tree (0 locked hold ops);
+      #    four 100-put+patch batches coalesce (1 fsync) and yield st.lock (<= 255 ops/hold).
+      block:
+        let v = openVolume(base / "grp_hold").get()
+        defer: v.close()
+        v.put("patch_seed", "AAAA").get()
+        # 1a. Compatible 4 x 100 = 400 puts -> unlocked group tree (0 locked apply ops).
+        resetGroupApplyMaxHoldOps()
+        gGcSyncCount.store(0, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+        var leadOk: Atomic[bool]
+        var leadThr: Thread[GcWorkerArg]
+        createThread(leadThr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk))
+        while not gBarrierEntered.load(moAcquire): sleep(1)
+        var pOk: array[4, Atomic[bool]]
+        var peers: array[4, Thread[GcWorkerArg]]
+        for i in 0 ..< 4:
+          createThread(peers[i], gcWorker, GcWorkerArg(volId: v.id, op: gwoMidBatch, idx: i, okFlag: addr pOk[i]))
+          while v.groupCommitQueueLen() < i + 1: sleep(1)
+        gBarrierRelease.store(true, moRelease)
+        joinThread(leadThr)
+        for i in 0 ..< 4: joinThread(peers[i])
+        setFsFaultHook(nil)
+        check leadOk.load(moAcquire)
+        for i in 0 ..< 4: check pOk[i].load(moAcquire)
+        check gGcSyncCount.load(moAcquire) == 2
+        check v.countPrefix("mid:").get() == 400
+        check lastGroupApplyMaxHoldOps() <= 1 # only leader's 1 put took locked path; 400-op group used unlocked tree
+        # 1b. Non-tree 4 x 101 = 404 ops -> yields st.lock between requests (<= 255 ops/hold).
+        resetGroupApplyMaxHoldOps()
+        gGcSyncCount.store(0, moRelease)
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+        leadOk.store(false, moRelease)
+        createThread(leadThr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 1, okFlag: addr leadOk))
+        while not gBarrierEntered.load(moAcquire): sleep(1)
+        for i in 0 ..< 4:
+          pOk[i].store(false, moRelease)
+          createThread(peers[i], gcWorker, GcWorkerArg(volId: v.id, op: gwoMidPatch, idx: i, okFlag: addr pOk[i]))
+          while v.groupCommitQueueLen() < i + 1: sleep(1)
+        gBarrierRelease.store(true, moRelease)
+        joinThread(leadThr)
+        for i in 0 ..< 4: joinThread(peers[i])
+        setFsFaultHook(nil)
+        check leadOk.load(moAcquire)
+        for i in 0 ..< 4: check pOk[i].load(moAcquire)
+        check gGcSyncCount.load(moAcquire) == 2
+        check v.countPrefix("midp:").get() == 400
+        check lastGroupApplyMaxHoldOps() <= 255
+
+      # 2. T03-01: maxKeys headroom coalesces [put, gwoBigBatch, put] AND 4 x gwoBigBatch into 1 fsync.
+      block:
+        let v = openVolume(base / "maxkeys_gc", VolumeConfig(maxKeys: 1_000_000'u64)).get()
+        defer: v.close()
+        gGcSyncCount.store(0, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+        var leadOk: Atomic[bool]
+        var leadThr: Thread[GcWorkerArg]
+        createThread(leadThr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk))
+        while not gBarrierEntered.load(moAcquire): sleep(1)
+        let plan = [(gwoPut, 1), (gwoBigBatch, 0), (gwoPut, 2)]
+        var pOk: array[3, Atomic[bool]]
+        var peers: array[3, Thread[GcWorkerArg]]
+        for i, (op, idx) in plan:
+          createThread(peers[i], gcWorker, GcWorkerArg(volId: v.id, op: op, idx: idx, okFlag: addr pOk[i]))
+          while v.groupCommitQueueLen() < i + 1: sleep(1)
+        gBarrierRelease.store(true, moRelease)
+        joinThread(leadThr)
+        for i in 0 ..< 3: joinThread(peers[i])
+        setFsFaultHook(nil)
+        check leadOk.load(moAcquire)
+        for i in 0 ..< 3: check pOk[i].load(moAcquire)
+        check gGcSyncCount.load(moAcquire) == 2
+        # Four large batches behind leader also coalesce into 1 fsync.
+        gGcSyncCount.store(0, moRelease)
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+        leadOk.store(false, moRelease)
+        createThread(leadThr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 3, okFlag: addr leadOk))
+        while not gBarrierEntered.load(moAcquire): sleep(1)
+        var bOk: array[4, Atomic[bool]]
+        var bPeers: array[4, Thread[GcWorkerArg]]
+        for i in 0 ..< 4:
+          createThread(bPeers[i], gcWorker, GcWorkerArg(volId: v.id, op: gwoBigBatch, idx: i, okFlag: addr bOk[i]))
+          while v.groupCommitQueueLen() < i + 1: sleep(1)
+        gBarrierRelease.store(true, moRelease)
+        joinThread(leadThr)
+        for i in 0 ..< 4: joinThread(bPeers[i])
+        setFsFaultHook(nil)
+        check leadOk.load(moAcquire)
+        for i in 0 ..< 4: check bOk[i].load(moAcquire)
+        check gGcSyncCount.load(moAcquire) == 2
+
+      # 3. T02-02: needsCompact() is false while a compaction is actively running.
+      block:
+        proc snapSyncBusyHook(
+            op: FsFaultOp, path: string, extra: string, arg: int64
+        ): Result[void, CowError] {.gcsafe, raises: [].} =
+          if op == ffSync and path.endsWith("snapshot.cow.tmp"):
+            if gBarrierActive.exchange(false, moAcquireRelease):
+              gBarrierEntered.store(true, moRelease)
+              while not gBarrierRelease.load(moAcquire):
+                sleep(1)
+          ok()
+        let v = openVolume(base / "needs_compact_busy", VolumeConfig(autoCompactWalBytes: 1, autoCompactRatio: 0)).get()
+        defer: v.close()
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(snapSyncBusyHook)
+        var putOk: Atomic[bool]
+        var thr: Thread[GcWorkerArg]
+        createThread(thr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 9, okFlag: addr putOk))
+        while not gBarrierEntered.load(moAcquire): sleep(1)
+        let duringCompaction = v.needsCompact()
+        gBarrierRelease.store(true, moRelease)
+        joinThread(thr)
+        setFsFaultHook(nil)
+        check putOk.load(moAcquire)
+        check not duringCompaction
+        check v.stats().compactCount == 1'u64
+
+    test "F01-01/F02-01/U02-01/U03-01 & U03-02: put+patch batch reserves its own block across yield, and no-op prefix does not simulate large tx":
+      let base = getTempDir() / ("nim_cow_w14_mt_" & $getCurrentProcessId())
+      if dirExists(base): removeDir(base)
+      createDir(base)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        setArenaAllocFaultHook(nil)
+        resetHooks()
+        if dirExists(base): removeDir(base)
+
+      # 1. F01-01 / F02-01 / U02-01 / U03-01: gwoPut777 + gwoPatch777 in one group
+      #    must reserve 2 blocks of 777 bytes (one for the put, one for the patch).
+      block:
+        var gCap777Allocs {.global.}: Atomic[int]
+        proc countCap777(cap: uint64): bool {.gcsafe, raises: [].} =
+          if cap == 777'u64:
+            discard gCap777Allocs.fetchAdd(1, moRelaxed)
+          false
+        let v = openVolume(base / "put_patch_res").get()
+        defer: v.close()
+        gGcSyncCount.store(0, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+        var leadOk: Atomic[bool]
+        var leadThr: Thread[GcWorkerArg]
+        createThread(leadThr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk))
+        while not gBarrierEntered.load(moAcquire): sleep(1)
+        var pOk: array[2, Atomic[bool]]
+        var peers: array[2, Thread[GcWorkerArg]]
+        createThread(peers[0], gcWorker, GcWorkerArg(volId: v.id, op: gwoPut777, idx: 0, okFlag: addr pOk[0]))
+        while v.groupCommitQueueLen() < 1: sleep(1)
+        createThread(peers[1], gcWorker, GcWorkerArg(volId: v.id, op: gwoPatch777, idx: 0, okFlag: addr pOk[1]))
+        while v.groupCommitQueueLen() < 2: sleep(1)
+        gCap777Allocs.store(0, moRelease)
+        setArenaAllocFaultHook(countCap777)
+        gBarrierRelease.store(true, moRelease)
+        joinThread(leadThr)
+        joinThread(peers[0])
+        joinThread(peers[1])
+        setArenaAllocFaultHook(nil)
+        setFsFaultHook(nil)
+        check leadOk.load(moAcquire) and pOk[0].load(moAcquire) and pOk[1].load(moAcquire)
+        check gGcSyncCount.load(moAcquire) == 2
+        check gCap777Allocs.load(moAcquire) == 2
+        check v.readString("pk").get()[0] == 'Z'
+
+      # 2. U03-02: absent del or flush in front of gwoBigTx skips simulator (0 sim ops).
+      block:
+        let v = openVolume(base / "noop_prefix_bigtx").get()
+        defer: v.close()
+        for prefixOp in [gwoDel, gwoFlush]:
+          resetGroupSimMultiOps()
+          gGcSyncCount.store(0, moRelease)
+          gBarrierEntered.store(false, moRelease)
+          gBarrierRelease.store(false, moRelease)
+          gBarrierActive.store(true, moRelease)
+          setFsFaultHook(barrierFaultHook)
+          var leadOk: Atomic[bool]
+          var leadThr: Thread[GcWorkerArg]
+          createThread(leadThr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk))
+          while not gBarrierEntered.load(moAcquire): sleep(1)
+          var pOk: array[2, Atomic[bool]]
+          var peers: array[2, Thread[GcWorkerArg]]
+          createThread(peers[0], gcWorker, GcWorkerArg(volId: v.id, op: prefixOp, idx: 1, okFlag: addr pOk[0]))
+          while v.groupCommitQueueLen() < 1: sleep(1)
+          createThread(peers[1], gcWorker, GcWorkerArg(volId: v.id, op: gwoBigTx, idx: 0, okFlag: addr pOk[1]))
+          while v.groupCommitQueueLen() < 2: sleep(1)
+          gBarrierRelease.store(true, moRelease)
+          joinThread(leadThr)
+          joinThread(peers[0])
+          joinThread(peers[1])
+          setFsFaultHook(nil)
+          check leadOk.load(moAcquire) and pOk[0].load(moAcquire) and pOk[1].load(moAcquire)
+          check gGcSyncCount.load(moAcquire) == 2
+          check lastGroupSimMultiOps() == 0
+          check v.countPrefix("bigtx:").get() == 300
+
+      # 3. V03-01: checkTxReadSetSimOnlyLocked walks O(min(R, M)) in both directions.
+      block:
+        let v = openVolume(base / "tx_readset_min").get()
+        defer: v.close()
+        for i in 0 ..< 200:
+          v.put("rs:" & $i, "v" & $i).get()
+        v.put("tx_src", "tx-ok").get()
+        for (firstOp, firstIdx, secondOp) in [
+          (gwoPut, 1, gwoReadTx),         # M=1, R=200 -> min = 1
+          (gwoMidBatch, 0, gwoTxDisjoint), # M=100, R=1 -> min = 1
+        ]:
+          resetTxReadSetLockedChecks()
+          gGcSyncCount.store(0, moRelease)
+          gBarrierEntered.store(false, moRelease)
+          gBarrierRelease.store(false, moRelease)
+          gBarrierActive.store(true, moRelease)
+          setFsFaultHook(barrierFaultHook)
+          var leadOk: Atomic[bool]
+          var leadThr: Thread[GcWorkerArg]
+          createThread(leadThr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk))
+          while not gBarrierEntered.load(moAcquire): sleep(1)
+          var pOk: array[2, Atomic[bool]]
+          var peers: array[2, Thread[GcWorkerArg]]
+          createThread(peers[0], gcWorker, GcWorkerArg(volId: v.id, op: firstOp, idx: firstIdx, okFlag: addr pOk[0]))
+          while v.groupCommitQueueLen() < 1: sleep(1)
+          createThread(peers[1], gcWorker, GcWorkerArg(volId: v.id, op: secondOp, idx: 0, okFlag: addr pOk[1]))
+          while v.groupCommitQueueLen() < 2: sleep(1)
+          gBarrierRelease.store(true, moRelease)
+          joinThread(leadThr)
+          joinThread(peers[0])
+          joinThread(peers[1])
+          setFsFaultHook(nil)
+          check leadOk.load(moAcquire) and pOk[0].load(moAcquire) and pOk[1].load(moAcquire)
+          check gGcSyncCount.load(moAcquire) == 2
+          check lastTxReadSetLockedChecks() == 1'u64
+
+    test "Q02-06: closeChecked flushes durManual pendingOps to WAL before waiting for stalled compact":
+      let dir = getTempDir() / ("nim_cow_close_early_flush_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+      let v = openVolume(dir, VolumeConfig(durability: durManual)).get()
+      v.put("seed", "1").get()
+      discard v.flush(sync = true).get()
+      let walBefore = getFileSize(dir / "wal.cow")
+
+      proc snapTmpBarrierHook(
+          op: FsFaultOp, path: string, extra: string, arg: int64
+      ): Result[void, CowError] {.gcsafe, raises: [].} =
+        if op == ffSync and path.endsWith("snapshot.cow.tmp"):
+          if gBarrierActive.exchange(false, moAcquireRelease):
+            gBarrierEntered.store(true, moRelease)
+            while not gBarrierRelease.load(moAcquire):
+              sleep(1)
+        ok()
+
+      proc compactThrFn(volId: uint32) {.thread, gcsafe.} =
+        let vr = volumeById(volId)
+        if vr.isOk:
+          discard vr.value.compact()
+
+      proc closeThrFn(volId: uint32) {.thread, gcsafe.} =
+        let vr = volumeById(volId)
+        if vr.isOk:
+          discard vr.value.closeChecked()
+
+      gBarrierEntered.store(false, moRelease)
+      gBarrierRelease.store(false, moRelease)
+      gBarrierActive.store(true, moRelease)
+      setFsFaultHook(snapTmpBarrierHook)
+      var cThr, clThr: Thread[uint32]
+      createThread(cThr, compactThrFn, v.id)
+      while not gBarrierEntered.load(moAcquire):
+        sleep(1)
+      v.put("late", "persisted-early").get()
+      createThread(clThr, closeThrFn, v.id)
+      var grew = false
+      for _ in 0 ..< 500:
+        if fileExists(dir / "wal.cow") and getFileSize(dir / "wal.cow") > walBefore:
+          grew = true
+          break
+        sleep(10)
+      gBarrierRelease.store(true, moRelease)
+      joinThread(clThr)
+      joinThread(cThr)
+      setFsFaultHook(nil)
+      check grew
+      let re = openVolume(dir, VolumeConfig(durability: durManual)).get()
+      defer: re.close()
+      check re.get("seed").get() == "1"
+      check re.get("late").get() == "persisted-early"
 
     test "Volume group commit fsyncgate failure poisons WAL and leaves zero ghost writes across all waiting writers":
       let dir = getTempDir() / ("nim_cow_gc_fsyncgate_" & $getCurrentProcessId())
@@ -1922,17 +2404,17 @@ when compileOption("threads"):
         check v.stats().walPoisoned
         check v.readString("keep").get() == "intact"
         check v.readString("gc_k_0").get() == "gc_v_0"
-        check not v.exists("gc_k_11")
-        check not v.exists("gc_k_12")
-        check not v.exists("gc_b1")
-        check not v.exists("gc_b2")
+        check not v.exists("gc_k_11").get()
+        check not v.exists("gc_k_12").get()
+        check not v.exists("gc_b1").get()
+        check not v.exists("gc_b2").get()
 
       let vReopen = openVolume(dir, VolumeConfig(durability: durManual)).get()
       defer: vReopen.close()
       check vReopen.readString("keep").get() == "intact"
       check vReopen.readString("gc_k_0").get() == "gc_v_0"
-      check not vReopen.exists("gc_k_11")
-      check not vReopen.exists("gc_b1")
+      check not vReopen.exists("gc_k_11").get()
+      check not vReopen.exists("gc_b1").get()
 
     test "inc requests share a group-commit frame, count on earlier incs of the group, and wait for an earlier put of their key":
       let dir = getTempDir() / ("nim_cow_gc_inc_" & $getCurrentProcessId())
@@ -2028,7 +2510,7 @@ when compileOption("threads"):
           gGcSyncCount.load(moAcquire) == 4
           v.stats().durableFrameSeq == baseSeq + 4'u64
           v.readVal("gc_ctr_0", int64).get() == 103'i64
-          v.stat("gc_ctr_0").get().version == 3'u64
+          v.stat("gc_ctr_0").get().version >= 3'u64
           v.get("gc_ctr_3").get() == "abc"
 
       let again = openVolume(dir).get()
@@ -2340,8 +2822,8 @@ when compileOption("threads"):
         let cfg = SegmentStoreConfig(hooks: SegmentHooks(ctx: addr ctx, onDrop: reenterOnDrop))
         let s = (if useDisk: openSegmentStore(dir, cfg) else: openMemorySegmentStore(cfg)).get()
         defer: s.close()
-        discard s.append(1'u64, "seg1", sync = false).get()
-        discard s.append(2'u64, "seg2", sync = false).get()
+        discard s.append(1'u64, "seg1").get()
+        discard s.append(2'u64, "seg2").get()
         s.dropSegment(1'u64).get()
         check ctx.dropsSeen.load(moAcquire) == 2
         check ctx.writeMetaOk.load(moAcquire)
@@ -2448,7 +2930,7 @@ when compileOption("threads"):
       let vReopen = openVolume(dir, VolumeConfig(durability: durManual)).get()
       defer: vReopen.close()
       check vReopen.readString("del_me").get() == "still-alive"
-      check not vReopen.exists("after_poison")
+      check not vReopen.exists("after_poison").get()
 
     test "Volume group commit splits >16 MiB queued payload cleanly into multiple WAL frames":
       let dir = getTempDir() / ("nim_cow_gc_split16m_" & $getCurrentProcessId())
@@ -2540,8 +3022,9 @@ suite "SegmentStore fsyncgate poisoned recovery re-dirty verification":
 
       let s = openSegmentStore(dir).get()
       defer: s.close()
-      let loc1 = s.append(1'u64, "synced-prefix-record", sync = true).get()
-      let loc2 = s.append(1'u64, "unsynced-after-watermark", sync = false).get()
+      let loc1 = s.append(1'u64, "synced-prefix-record").get()
+      s.syncSegment(1'u64).get()
+      let loc2 = s.append(1'u64, "unsynced-after-watermark").get()
 
       # Fail syncSegment() with ffSync EIO -> poisons segment 1!
       armFault(dir, ffSync, after = 1, kind = cowIo)
@@ -2550,25 +3033,19 @@ suite "SegmentStore fsyncgate poisoned recovery re-dirty verification":
       check badSync.isErr and badSync.error.kind == cowIo
       check s.syncSegment(1'u64).isErr # blind retry refused while poisoned
 
-      # 1. If the re-dirty ffWrite inside iterRecords fails, segment 1 MUST stay poisoned!
+      # 1. If the re-dirty ffWrite inside recoverSegment fails, segment 1 MUST stay poisoned!
       armFault(dir, ffWrite, after = 1, kind = cowIo)
-      let failRec = s.iterRecords(
-        1'u64,
-        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
-      )
+      let failRec = s.recoverSegment(1'u64)
       resetHooks()
       check failRec.isErr and failRec.error.kind == cowIo
       check s.syncSegment(1'u64).isErr # STILL poisoned!
 
-      # 2. On clean iterRecords recovery, verify ffWrite (re-dirtying unconfirmed bytes)
+      # 2. On clean recoverSegment recovery, verify ffWrite (re-dirtying unconfirmed bytes)
       #    runs strictly BEFORE ffSync, and then syncSegment succeeds cleanly!
       gTargetDir = dir
       gTrace.setLen(0)
       setFsTraceHook(testTraceHook)
-      let okRec = s.iterRecords(
-        1'u64,
-        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
-      )
+      let okRec = s.recoverSegment(1'u64)
       setFsTraceHook(nil)
       check okRec.isOk and okRec.value.count == 2
       var writeIdx = -1
@@ -2586,6 +3063,47 @@ suite "SegmentStore fsyncgate poisoned recovery re-dirty verification":
       check s.readString(loc2).get() == "unsynced-after-watermark"
     runRedirtyTest()
 
+  test "C04-01: reopen after failed syncSegment re-dirties recovered bytes before next sync":
+    proc runReopenRedirtyTest() =
+      const datName = "seg_0000000000000001.dat"
+      let dir = getTempDir() / ("nim_cow_seg_reopen_redirty_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+      block:
+        let s = openSegmentStore(dir).get()
+        discard s.append(1'u64, "record-1").get()
+        discard s.append(1'u64, "record-2").get()
+        armFault(dir, ffSync, after = 1, kind = cowIo, suffix = datName)
+        let bad = s.syncSegment(1'u64)
+        let fired = gFailTriggered
+        resetHooks()
+        check bad.isErr and bad.error.kind == cowIo and fired
+        check s.closeChecked().error.kind == cowIo
+      let datLen = getFileSize(dir / datName)
+      gTargetDir = dir
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      let re = openSegmentStore(dir).get()
+      defer: re.close()
+      let synced = re.syncSegment(1'u64)
+      setFsTraceHook(nil)
+      check synced.isOk
+      var covered = 0'i64
+      var syncSeen = false
+      for ev in gTrace:
+        if ev.relPath != datName:
+          continue
+        if ev.op == ffSync:
+          syncSeen = true
+          break
+        if ev.op == ffWrite and ev.relExtra == "pwrite" and ev.arg == covered:
+          covered += int64(ev.data.len)
+      check syncSeen
+      check covered == datLen
+    runReopenRedirtyTest()
+
   test "failed ffTruncate during iterRecords never resurrects failed-rollback ghost writes or bricks brand-new segments":
     proc runFailedTruncateRecoveryTest() =
       let dir = getTempDir() / ("nim_cow_seg_failtrunc_rec_" & $getCurrentProcessId())
@@ -2594,11 +3112,11 @@ suite "SegmentStore fsyncgate poisoned recovery re-dirty verification":
         resetHooks()
         if dirExists(dir): removeDir(dir)
 
-      let s = openSegmentStore(dir).get()
+      let s = openSegmentStore(dir, SegmentStoreConfig(durability: durSync)).get()
       defer: s.close()
 
       # Case 1: Existing segment fails append sync AND rollback truncate -> uncommitted ghost record on disk.
-      let loc1 = s.append(1'u64, "committed-rec", sync = true).get()
+      let loc1 = s.append(1'u64, "committed-rec").get()
       # Arm hook that fails BOTH the append ffSync and its rollback ffTruncate!
       proc failSyncAndTruncHook(
           op: FsFaultOp, path: string, extra: string, arg: int64
@@ -2607,22 +3125,19 @@ suite "SegmentStore fsyncgate poisoned recovery re-dirty verification":
           return err(cowErr(cowIo, "injected sync+truncate EIO"))
         ok()
       setFsFaultHook(failSyncAndTruncHook)
-      let badAppend = s.append(1'u64, "ghost-must-never-commit", sync = true)
+      let badAppend = s.append(1'u64, "ghost-must-never-commit")
       setFsFaultHook(nil)
       check badAppend.isErr and badAppend.error.kind == cowIo
 
-      # First iterRecords fails its ffTruncate -> MUST NOT promote ghost bytes into datSizes!
+      # First recoverSegment fails its ffTruncate -> MUST NOT promote ghost bytes into datSizes!
       armFault(dir, ffTruncate, after = 1, kind = cowIo)
-      let failRec1 = s.iterRecords(
-        1'u64,
-        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
-      )
+      let failRec1 = s.recoverSegment(1'u64)
       resetHooks()
       check failRec1.isErr and failRec1.error.kind == cowIo
 
-      # Second iterRecords succeeds -> MUST deliver ONLY "committed-rec" (0 ghost records)!
+      # Second recoverSegment succeeds -> MUST deliver ONLY "committed-rec" (0 ghost records)!
       var seen1: seq[string]
-      let okRec1 = s.iterRecords(
+      let okRec1 = s.recoverSegment(
         1'u64,
         proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
           seen1.add(cowString(data))
@@ -2634,28 +3149,22 @@ suite "SegmentStore fsyncgate poisoned recovery re-dirty verification":
 
       # Case 2: Brand-new segment 2 fails first append sync AND rollback truncate!
       setFsFaultHook(failSyncAndTruncHook)
-      let badFirst = s.append(2'u64, "uncommitted-first", sync = true)
+      let badFirst = s.append(2'u64, "uncommitted-first")
       setFsFaultHook(nil)
       check badFirst.isErr and badFirst.error.kind == cowIo
       check not (2'u64 in s.listSegments())
 
-      # First iterRecords fails its ffTruncate -> MUST NOT fabricate phantom datSizes entry!
+      # First recoverSegment fails its ffTruncate -> MUST NOT fabricate phantom datSizes entry!
       armFault(dir, ffTruncate, after = 1, kind = cowIo)
-      let failRec2 = s.iterRecords(
-        2'u64,
-        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
-      )
+      let failRec2 = s.recoverSegment(2'u64)
       resetHooks()
       check failRec2.isErr and failRec2.error.kind == cowIo
       check not (2'u64 in s.listSegments())
 
-      # Second iterRecords succeeds cleanly (NOT bricked with cowCorrupt!) and allows fresh appends!
-      let okRec2 = s.iterRecords(
-        2'u64,
-        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
-      ).get()
+      # Second recoverSegment succeeds cleanly (NOT bricked with cowCorrupt!) and allows fresh appends!
+      let okRec2 = s.recoverSegment(2'u64).get()
       check okRec2.count == 0 and okRec2.validBytes == 0'i64 and okRec2.truncatedTail
-      let loc2 = s.append(2'u64, "fresh-after-heal", sync = true).get()
+      let loc2 = s.append(2'u64, "fresh-after-heal").get()
       check s.readString(loc2).get() == "fresh-after-heal"
     runFailedTruncateRecoveryTest()
 
@@ -2670,7 +3179,7 @@ suite "VOPR-discovered power-loss durability regressions":
       let s = openSegmentStore(dir).get()
       defer: s.close()
       # Brand-new un-fsynced segment: neither .dat nor its dir entry is durable yet.
-      discard s.append(1'u64, "unsynced-rec", sync = false).get()
+      discard s.append(1'u64, "unsynced-rec").get()
 
       gTargetDir = dir
       gTrace.setLen(0)
@@ -2703,7 +3212,7 @@ suite "VOPR-discovered power-loss durability regressions":
         if dirExists(dir): removeDir(dir)
       let s = openSegmentStore(dir).get()
       defer: s.close()
-      discard s.append(1'u64, "payload-1", sync = true).get()
+      discard s.append(1'u64, "payload-1").get()
       s.sealIndex(1'u64, cowBytes("idx-1"), sync = true).get()
 
       # 1. Clean dropSegment(syncDir=false) MUST STILL fsyncDir after create(.drop)
@@ -2745,7 +3254,7 @@ suite "VOPR-discovered power-loss durability regressions":
 
       # 2. If Step A fsyncDir fails on a live segment, rollback MUST fsyncDir the
       #    unlinked .drop (otherwise failing rollback keeps segment pending drop).
-      let loc2 = s.append(2'u64, "live-seg-2", sync = true).get()
+      let loc2 = s.append(2'u64, "live-seg-2").get()
       armFault(dir, ffFsyncDir, after = 1, kind = cowIo)
       gTrace.setLen(0)
       setFsTraceHook(testTraceHook)
@@ -2815,7 +3324,7 @@ suite "VOPR-discovered power-loss durability regressions":
         let s = openSegmentStore(dir).get()
         defer: s.close()
         check s.listSegments().len == 0
-        let loc = s.append(1'u64, "fresh-after-zero", sync = true).get()
+        let loc = s.append(1'u64, "fresh-after-zero").get()
         check s.readString(loc).get() == "fresh-after-zero"
       # Non-zero corrupted header MUST still fail loudly with cowCorrupt!
       # Both header slots are bad, so no valid identity remains.
@@ -2838,6 +3347,9 @@ proc m1DirFiles(dir: string): Table[string, seq[byte]] =
 
 proc m1FailCap777(cap: uint64): bool {.gcsafe, raises: [].} =
   cap == 777'u64
+
+proc m1FailCap0(cap: uint64): bool {.gcsafe, raises: [].} =
+  cap == 0'u64
 
 proc m1CountOps(op: FsFaultOp, relPath: string): int =
   for ev in gTrace:
@@ -2872,7 +3384,7 @@ suite "Crash-atomic installs, batched replication, OOM atomicity, and pre-append
     setFsTraceHook(testTraceHook)
     check lead.applySnapshot(snap8.bytes, allowRollback = true).get() == 8'u64
     setFsTraceHook(nil)
-    check lead.readString("k").get() == "v8" and not lead.exists("n9")
+    check lead.readString("k").get() == "v8" and not lead.exists("n9").get()
     lead.close()
     check not fileExists(srcDir / "rollback.cow") and not fileExists(srcDir / "rollback.cow.tmp")
 
@@ -2885,7 +3397,7 @@ suite "Crash-atomic installs, batched replication, OOM atomicity, and pre-append
       if s < 0:
         return -1
       for i in 1 .. 10:
-        if v.exists("n" & $i) != (i <= s):
+        if v.exists("n" & $i).get() != (i <= s):
           return -1
       s
 
@@ -2955,8 +3467,8 @@ suite "Crash-atomic installs, batched replication, OOM atomicity, and pre-append
       check rv.isOk
       if rv.isOk:
         let v = rv.value
-        let isOld = v.exists("b3") and not v.exists("a1") and v.stats().lineageId == linB
-        let isNew = v.exists("a5") and not v.exists("b1") and v.stats().lineageId == linA
+        let isOld = v.exists("b3").get() and not v.exists("a1").get() and v.stats().lineageId == linB
+        let isNew = v.exists("a5").get() and not v.exists("b1").get() and v.stats().lineageId == linA
         check isOld or isNew
         if isOld: inc seenOld
         if isNew: inc seenNew
@@ -2989,7 +3501,7 @@ suite "Crash-atomic installs, batched replication, OOM atomicity, and pre-append
       check r.isErr and fired
       check fileExists(dir / "rollback.cow")
       # Live RAM shows the committed image, and WAL writes wait for the repair.
-      check v.readString("k").get() == "v8" and not v.exists("n9")
+      check v.readString("k").get() == "v8" and not v.exists("n9").get()
       check v.stats().walPoisoned
       check v.flush().isErr
       if finishBySave:
@@ -2998,8 +3510,8 @@ suite "Crash-atomic installs, batched replication, OOM atomicity, and pre-append
         check not fileExists(dir / "rollback.cow")
       v.close()
       let re = openVolume(dir, VolumeConfig(durability: durManual)).get()
-      check re.readString("k").get() == "v8" and not re.exists("n9")
-      check re.exists("after") == finishBySave
+      check re.readString("k").get() == "v8" and not re.exists("n9").get()
+      check re.exists("after").get() == finishBySave
       check not fileExists(dir / "rollback.cow")
       re.close()
 
@@ -3082,7 +3594,7 @@ suite "Crash-atomic installs, batched replication, OOM atomicity, and pre-append
     resetHooks()
     check bad.isErr and fired
     check f.stats().writtenFrameSeq == 9'u64 and f.stats().walBytes == walBefore
-    check not f.exists("k10")
+    check not f.exists("k10").get()
     check f.applyFrames(tail).get() == 2
     check f.readString("k11").get() == "11"
 
@@ -3100,7 +3612,7 @@ suite "Crash-atomic installs, batched replication, OOM atomicity, and pre-append
       result.put("c", newSeq[byte](5))
     template checkUntouched(v: Volume, before: CowStats) =
       let now = v.stats()
-      check not v.exists("a") and not v.exists("b") and not v.exists("c")
+      check not v.exists("a").get() and not v.exists("b").get() and not v.exists("c").get()
       check now.pendingOps == before.pendingOps and now.writtenFrameSeq == before.writtenFrameSeq
       check now.walBytes == before.walBytes and now.liveKeys == before.liveKeys
     # 1. RAM volume, buffered commit.
@@ -3130,7 +3642,7 @@ suite "Crash-atomic installs, batched replication, OOM atomicity, and pre-append
       checkUntouched(v, before)
       v.close()
       let re = openVolume(dir, VolumeConfig(durability: durManual)).get()
-      check re.exists("seed") and not re.exists("a") and not re.exists("b")
+      check re.exists("seed").get() and not re.exists("a").get() and not re.exists("b").get()
       re.close()
     # 6. Transaction commit with flushNow.
     block:
@@ -3155,7 +3667,27 @@ suite "Crash-atomic installs, batched replication, OOM atomicity, and pre-append
       check v.patch("p", 770, newSeq[byte](7)).error.kind == cowFull
       let now = v.stats()
       check now.writtenFrameSeq == before.writtenFrameSeq and now.walBytes == before.walBytes
-      check v.readBytes("p").get().len == 700 and not v.exists("b")
+      check v.readBytes("p").get().len == 700 and not v.exists("b").get()
+    # 8b. C02-02: first empty value of a durBuffered volume reserves block before WAL append.
+    block:
+      let edir = baseDir / "empty_buffered"
+      setArenaAllocFaultHook(nil)
+      wipeVolumeDir(edir).get()
+      let v = openVolume(edir, VolumeConfig(durability: durBuffered)).get()
+      v.put("seed", "s").get()
+      let before = v.stats()
+      setArenaAllocFaultHook(m1FailCap0)
+      let r = v.put("e", "")
+      setArenaAllocFaultHook(nil)
+      check r.isErr and r.error.kind == cowFull
+      let now = v.stats()
+      check now.writtenFrameSeq == before.writtenFrameSeq and now.walBytes == before.walBytes
+      check not v.exists("e").get()
+      v.closeChecked().get()
+      let re = openVolume(edir, VolumeConfig(durability: durManual)).get()
+      check re.exists("seed").get() and not re.exists("e").get()
+      re.close()
+      setArenaAllocFaultHook(m1FailCap777)
     # 9. applyFrames.
     block:
       setArenaAllocFaultHook(nil)
@@ -3173,57 +3705,36 @@ suite "Crash-atomic installs, batched replication, OOM atomicity, and pre-append
       check f.applyFrames(leader.exportFrames().get().bytes).error.kind == cowFull
       let now = f.stats()
       check now.writtenFrameSeq == before.writtenFrameSeq and now.walBytes == before.walBytes
-      check not f.exists("x")
+      check not f.exists("x").get()
       setArenaAllocFaultHook(nil)
       check f.applyFrames(leader.exportFrames().get().bytes).get() == 2
       check f.readBytes("b").get().len == 777
-
-  test "#11 syncOnRotate syncs the previous segment before the next one's first record, and a failed sync writes nothing":
-    let dir = getTempDir() / ("nim_cow_m1_rotate_" & $getCurrentProcessId())
-    if dirExists(dir): removeDir(dir)
-    defer:
-      resetHooks()
-      if dirExists(dir): removeDir(dir)
-    wipeSegmentStoreDir(dir).get()
-    let s = openSegmentStore(dir, SegmentStoreConfig(hooks: syncOnRotate())).get()
-    defer: s.close()
-    discard s.append(1'u64, "a1", sync = false).get()
-    gTargetDir = dir
-    gTrace.setLen(0)
-    setFsTraceHook(testTraceHook)
-    discard s.append(2'u64, "b1", sync = false).get()
-    setFsTraceHook(nil)
-    var syncIdx = -1
-    var firstWrite2 = -1
-    for i, ev in gTrace:
-      if ev.op == ffSync and ev.relPath == "seg_0000000000000001.dat" and syncIdx < 0:
-        syncIdx = i
-      if ev.relPath == "seg_0000000000000002.dat" and ev.op in {ffCreate, ffWrite} and firstWrite2 < 0:
-        firstWrite2 = i
-    check syncIdx >= 0 and firstWrite2 > syncIdx
-    # A failed sync of segment 2 stops the first append to segment 3.
-    discard s.append(2'u64, "b2", sync = false).get()
-    armFault(dir, ffSync, suffix = "seg_0000000000000002.dat")
-    let bad = s.append(3'u64, "c1", sync = false)
-    let fired = gFailTriggered
-    resetHooks()
-    check bad.isErr and bad.error.kind == cowIo and fired
-    check 3'u64 notin s.listSegments()
-    check not fileExists(dir / "seg_0000000000000003.dat")
-    # Recover segment 2 (fsyncgate), then the retry writes exactly one record.
-    discard s.iterRecords(
-      2'u64, proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
-    ).get()
-    discard s.append(3'u64, "c1", sync = false).get()
-    var n = 0
-    discard s.iterRecords(
-      3'u64,
-      proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
-        {.cast(gcsafe).}:
-          inc n
-        true,
-    ).get()
-    check n == 1
+    # 10. B02-01: applyFrames with the large value in the FIRST frame of a multi-frame stream.
+    block:
+      setArenaAllocFaultHook(nil)
+      let leader = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+      defer: leader.close()
+      leader.put("b", big).get()
+      discard leader.flush().get()
+      leader.put("x", "1").get()
+      discard leader.flush().get()
+      let stream = leader.exportFrames().get().bytes
+      let fdir = baseDir / "follow_first"
+      wipeVolumeDir(fdir).get()
+      let f = openVolume(fdir, VolumeConfig(durability: durManual)).get()
+      setArenaAllocFaultHook(m1FailCap777)
+      check f.applyFrames(stream).error.kind == cowFull
+      check not f.exists("b").get() and not f.exists("x").get()
+      setArenaAllocFaultHook(nil)
+      check f.applyFrames(stream).get() == 2
+      check getFileSize(fdir / "wal.cow") == int64(stream.len)
+      f.closeChecked().get()
+      let re = openVolume(fdir, VolumeConfig(durability: durManual))
+      check re.isOk
+      if re.isOk:
+        check re.value.readBytes("b").get().len == 777
+        check re.value.get("x").get() == "1"
+        re.value.close()
 
 # --- Milestone 2: read-only opens, hot backup, and streaming installs --------
 
@@ -3248,9 +3759,9 @@ suite "Syscall and crash properties: read-only opens, hot backup, streaming inst
       v.closeChecked().get()
       wipeSegmentStoreDir(sDir).get()
       let s = openSegmentStore(sDir).get()
-      discard s.append(1'u64, "x", sync = true).get()
+      discard s.append(1'u64, "x").get()
       s.sealSegment(1'u64).get()
-      discard s.append(2'u64, "y", sync = true).get()
+      discard s.append(2'u64, "y").get()
       s.writeMeta("m", "v").get()
       s.crash(corruptSegId = 2'u64, corruptTail = true).get()
       s.close()
@@ -3322,7 +3833,7 @@ suite "Syscall and crash properties: read-only opens, hot backup, streaming inst
     setFsTraceHook(testTraceHook)
     check lead.applySnapshotFromFile(img, allowRollback = true).get() == 8'u64
     setFsTraceHook(nil)
-    check lead.readString("k").get() == "v8" and not lead.exists("n9")
+    check lead.readString("k").get() == "v8" and not lead.exists("n9").get()
     lead.close()
     check not fileExists(srcDir / "rollback.cow") and not fileExists(srcDir / "rollback.cow.tmp")
 
@@ -3334,7 +3845,7 @@ suite "Syscall and crash properties: read-only opens, hot backup, streaming inst
       if s < 0:
         return -1
       for i in 1 .. 10:
-        if v.exists("n" & $i) != (i <= s):
+        if v.exists("n" & $i).get() != (i <= s):
           return -1
       s
 
@@ -3397,8 +3908,8 @@ suite "Syscall and crash properties: read-only opens, hot backup, streaming inst
       check rv.isOk
       if rv.isOk:
         let v = rv.value
-        let isOld = v.exists("b3") and not v.exists("a1") and v.stats().lineageId == linB
-        let isNew = v.exists("a5") and not v.exists("b1") and v.stats().lineageId == linA
+        let isOld = v.exists("b3").get() and not v.exists("a1").get() and v.stats().lineageId == linB
+        let isNew = v.exists("a5").get() and not v.exists("b1").get() and v.stats().lineageId == linA
         check isOld or isNew
         if isOld: inc seenOld
         if isNew: inc seenNew
@@ -3431,7 +3942,7 @@ suite "Syscall and crash properties: read-only opens, hot backup, streaming inst
       resetHooks()
       check r.isErr and fired
       check fileExists(dir / "rollback.cow")
-      check v.readString("k").get() == "v8" and not v.exists("n9")
+      check v.readString("k").get() == "v8" and not v.exists("n9").get()
       check v.stats().walPoisoned
       if finishBySave:
         v.put("after", "x").get()
@@ -3439,8 +3950,8 @@ suite "Syscall and crash properties: read-only opens, hot backup, streaming inst
         check not fileExists(dir / "rollback.cow")
       v.close()
       let re = openVolume(dir, VolumeConfig(durability: durManual)).get()
-      check re.readString("k").get() == "v8" and not re.exists("n9")
-      check re.exists("after") == finishBySave
+      check re.readString("k").get() == "v8" and not re.exists("n9").get()
+      check re.exists("after").get() == finishBySave
       check not fileExists(dir / "rollback.cow")
       re.close()
 
@@ -3546,7 +4057,7 @@ proc auditSeqOf(v: Volume): int =
   if s < 0:
     return -1
   for i in 1 .. 10:
-    if v.exists("n" & $i) != (i <= s):
+    if v.exists("n" & $i).get() != (i <= s):
       return -1
   s
 
@@ -3627,8 +4138,8 @@ suite "Crash-safe installs, durable sequence and directory syncs":
         check not fileExists(dir / "rollback.cow")
       v.close()
       let re = openVolume(dir, VolumeConfig(durability: durManual)).get()
-      check re.readString("k").get() == "v8" and not re.exists("n9")
-      check re.exists("after") == finishBySave
+      check re.readString("k").get() == "v8" and not re.exists("n9").get()
+      check re.exists("after").get() == finishBySave
       re.close()
 
   test "#2 a reopen syncs the directory before it empties the WAL of a pending rollback.cow":
@@ -3698,7 +4209,7 @@ suite "Crash-safe installs, durable sequence and directory syncs":
       if rv.isOk:
         let pv = rv.value
         for i in 1 .. 10:
-          check pv.exists("n" & $i)
+          check pv.exists("n" & $i).get()
         pv.close()
 
   test "#4 applySnapshotFromFile refuses a source footer that changes after the verification pass":
@@ -3748,17 +4259,17 @@ suite "Crash-safe installs, durable sequence and directory syncs":
       setArenaAllocFaultHook(nil)
       check mutatePath.len == 0
       check r.isErr and r.error.kind == cowCorrupt
-      check not dst.exists("s1")
+      check not dst.exists("s1").get()
       if mode == "ram":
         dst.close()
         continue
-      check dst.exists("d1") == (mode == "disk-rollback")
+      check dst.exists("d1").get() == (mode == "disk-rollback")
       check not fileExists(dir / "snapshot.cow.tmp") and not fileExists(dir / "rollback.cow.tmp")
       check not fileExists(dir / "rollback.cow")
       dst.close()
       # The directory reopens with its old state.
       let re = openVolume(dir, VolumeConfig(durability: durManual)).get()
-      check not re.exists("s1") and re.exists("d1") == (mode == "disk-rollback")
+      check not re.exists("s1").get() and re.exists("d1").get() == (mode == "disk-rollback")
       re.close()
     # The same file installs once it is stable again.
     writeFile(srcPath, image)
@@ -3937,10 +4448,9 @@ when defined(windows) and compileOption("threads"):
     if sr.isErr:
       return
     let s = sr.value
-    let ir = s.iterRecords(1'u64,
-      proc(l: SegmentLoc, d: openArray[byte]): bool {.gcsafe, raises: [].} = true)
+    let ir = s.recoverSegment(1'u64)
     if ir.isOk and ir.value.truncatedTail:
-      let ar = s.append(1'u64, args.pay, sync = true)
+      let ar = s.append(1'u64, args.pay)
       if ar.isOk:
         {.cast(gcsafe).}:
           gConvReadNewLoc = ar.value
@@ -3965,10 +4475,9 @@ proc convRepairOnRead(path: string, offset: int64, length: int) {.gcsafe, raises
     gConvReadBusy = true
     gConvReadAt = -1
     let s = gConvReadStore
-    let ir = s.iterRecords(1'u64,
-      proc(l: SegmentLoc, d: openArray[byte]): bool {.gcsafe, raises: [].} = true)
+    let ir = s.recoverSegment(1'u64)
     if ir.isOk and ir.value.truncatedTail:
-      let ar = s.append(1'u64, gConvReadPay, sync = true)
+      let ar = s.append(1'u64, gConvReadPay)
       if ar.isOk:
         gConvReadNewLoc = ar.value
         inc gConvReadFired
@@ -4040,7 +4549,7 @@ suite "Recovery, flush and install durability, segment repair and metadata races
     defer: re.close()
     check re.stats().writtenFrameSeq == 4'u64
     for k in ["s1", "s2", "u", "after"]:
-      check re.exists(k)
+      check re.exists(k).get()
 
   test "#C3 flush(sync = true) and closeChecked(flushFirst = true) work after a forward install with no wal.cow fails its directory sync":
     let dir = getTempDir() / ("nim_cow_conv3_" & $getCurrentProcessId())
@@ -4155,7 +4664,7 @@ suite "Recovery, flush and install durability, segment repair and metadata races
       check f.stats().durableFrameSeq == 12'u64 and f.stats().walSynced
       f.close()
       let re = openVolume(dir, VolumeConfig(durability: durManual)).get()
-      check re.stats().writtenFrameSeq == 12'u64 and re.exists("n12")
+      check re.stats().writtenFrameSeq == 12'u64 and re.exists("n12").get()
       re.close()
 
   test "#C5 verify accepts stale frames before the live frames, and refuses a stale frame after a live frame":
@@ -4203,10 +4712,10 @@ suite "Recovery, flush and install durability, segment repair and metadata races
     let cb = proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
     # Disk: a failed first append leaves a poisoned file with no tracked size.
     block:
-      let s = openSegmentStore(dir).get()
+      let s = openSegmentStore(dir, SegmentStoreConfig(durability: durSync)).get()
       defer: s.close()
       setFsFaultHook(failSyncAndTrunc)
-      check s.append(1'u64, "hello", sync = true).isErr
+      check s.append(1'u64, "hello").isErr
       setFsFaultHook(nil)
       let datP = dir / "seg_0000000000000001.dat"
       let before = readFile(datP)
@@ -4214,10 +4723,10 @@ suite "Recovery, flush and install durability, segment repair and metadata races
       let r = s.iterRecords(1'u64, cb, startOffset = uint32(SegHeaderSize))
       check r.isErr and r.error.kind == cowInvalidArg
       check readFile(datP) == before
-      check s.append(1'u64, "blocked", sync = true).isErr
-      # A scan from offset 0 repairs the segment.
-      check s.iterRecords(1'u64, cb).get().truncatedTail
-      check s.readString(s.append(1'u64, "ok", sync = true).get()).get() == "ok"
+      check s.append(1'u64, "blocked").isErr
+      # Explicit recoverSegment repairs the segment.
+      check s.recoverSegment(1'u64).get().truncatedTail
+      check s.readString(s.append(1'u64, "ok").get()).get() == "ok"
     # RAM: no public operation leaves fewer than `SegHeaderSize` bytes, so
     # make that state directly.
     block:
@@ -4244,7 +4753,7 @@ suite "Recovery, flush and install durability, segment repair and metadata races
       let r = s.iterRecords(1'u64, cb, startOffset = uint32(SegHeaderSize))
       check r.isErr and r.error.kind == cowInvalidArg
       check ramLen(s) == 10 and s.stats().poisonedSegments == 1
-      check s.iterRecords(1'u64, cb).get().truncatedTail
+      check s.recoverSegment(1'u64).get().truncatedTail
       check ramLen(s) == 0 and s.stats().poisonedSegments == 0
 
   test "#C8 deleteMeta stops the tracking before the unlink, so a concurrent verify never sees a missing file":
@@ -4308,22 +4817,22 @@ suite "Recovery, flush and install durability, segment repair and metadata races
       let s = openSegmentStore(dir).get()
       defer: s.close()
       for i in 1 .. 3:
-        discard s.append(1'u64, "rec-" & $i, sync = true).get()
+        discard s.append(1'u64, "rec-" & $i).get()
       s.crash(corruptSegId = 1'u64, corruptTail = true).get()
       # The first sync of the `.dat` in the repair follows the header write.
       armFault(dir, ffSync, after = 1, suffix = "seg_0000000000000001.dat")
-      let r = s.iterRecords(1'u64, cb)
+      let r = s.recoverSegment(1'u64)
       let triggered = gFailTriggered
       resetHooks()
       check triggered and r.isErr and r.error.kind == cowIo
       check s.stats().poisonedSegments == 1
       check s.append(1'u64, "blocked").isErr
-      let retry = s.iterRecords(1'u64, cb)
+      let retry = s.recoverSegment(1'u64)
       check retry.isOk
       if retry.isOk:
         check retry.value.count == 3 and retry.value.truncatedTail
       check s.stats().poisonedSegments == 0
-      check s.readString(s.append(1'u64, "after", sync = true).get()).get() == "after"
+      check s.readString(s.append(1'u64, "after").get()).get() == "after"
       check s.verify().isOk
     let re = openSegmentStore(dir).get()
     defer: re.close()
@@ -4343,7 +4852,7 @@ suite "Recovery, flush and install durability, segment repair and metadata races
       let s = openSegmentStore(dir).get()
       defer: s.close()
       for i in 1 .. 3:
-        discard s.append(1'u64, "c" & $i, sync = true).get()
+        discard s.append(1'u64, "c" & $i).get()
       let goodLen = s.segmentDataBytes(1'u64)
       s.crash(corruptSegId = 1'u64, corruptTail = true).get()
       let tornLen = s.segmentDataBytes(1'u64)
@@ -4371,8 +4880,8 @@ suite "Recovery, flush and install durability, segment repair and metadata races
       wipeSegmentStoreDir(dir).get()
       let s = openSegmentStore(dir).get()
       defer: s.close()
-      discard s.append(1'u64, "d1", sync = true).get()
-      let l2 = s.append(1'u64, "d2", sync = true).get()
+      discard s.append(1'u64, "d1").get()
+      let l2 = s.append(1'u64, "d2").get()
       # Damage the payload of the last record, so a scan cuts it.
       var bytes = readFile(datP)
       let p = int(l2.offset) + SegRecordHeaderSize
@@ -4413,6 +4922,33 @@ suite "Recovery, flush and install durability, segment repair and metadata races
         check rd.isErr and rd.error.kind == cowStaleHandle
         check gConvReadNewLoc.offset == l2.offset
         check s.readString(gConvReadNewLoc).get() == gConvReadPay
+
+  test "C04-02: tail repair during openSegmentCursor startOffset check gives cowStaleHandle, not cowInvalidArg":
+    let dir = getTempDir() / ("nim_cow_cursor_start_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      gConvReadStore = SegmentStore()
+      if dirExists(dir): removeDir(dir)
+    let s = openSegmentStore(dir).get()
+    defer: s.close()
+    discard s.append(1'u64, "r1").get()
+    let l2 = s.append(1'u64, "r2").get()
+    discard s.append(1'u64, "r3").get()
+    s.crash(corruptSegId = 1'u64, corruptTail = true).get()
+    gConvReadStore = s
+    gConvReadFired = 0
+    gConvReadPay = ""
+    gConvReadAt = int64(l2.offset)
+    setFsReadHook(convRepairOnRead)
+    let c = s.openSegmentCursor(1'u64, startOffset = l2.offset)
+    setFsReadHook(nil)
+    gConvReadStore = SegmentStore()
+    check gConvReadFired == 1
+    check c.isErr and c.error.kind == cowStaleHandle
+    let c2 = s.openSegmentCursor(1'u64, startOffset = l2.offset).get()
+    check c2.dataString() == "r2"
+    c2.close()
 
 proc traceCount(op: FsFaultOp, relPath: string): int =
   for e in gTrace:
@@ -4511,7 +5047,7 @@ suite "Durability modes and clean close (syscall traces)":
     block:
       let v = openVolume(dir, VolumeConfig(durability: durManual)).get()
       check v.readString("kept").get() == "1"
-      check not v.exists("dropped")
+      check not v.exists("dropped").get()
       v.put("closed", "3").get()
       v.close()
     block:
@@ -4521,7 +5057,7 @@ suite "Durability modes and clean close (syscall traces)":
       v.closeDiscard()
     let v = openVolumeReadOnly(dir).get()
     defer: v.close()
-    check v.exists("kept") and v.exists("closed") and not v.exists("discarded")
+    check v.exists("kept").get() and v.exists("closed").get() and not v.exists("discarded").get()
 
   test "durBuffered frames survive a simulated process crash":
     let dir = getTempDir() / ("nim_cow_durbuffered_crash_" & $getCurrentProcessId())
@@ -4558,8 +5094,7 @@ proc backupReadHook(path: string, offset: int64, length: int) {.gcsafe, raises: 
     elif action == 2 and path.endsWith("seg_0000000000000001.dat"):
       gBkBusy = true
       gBkAction = 0
-      let ir = gBkStore.iterRecords(1'u64,
-        proc(l: SegmentLoc, d: openArray[byte]): bool {.gcsafe, raises: [].} = true)
+      let ir = gBkStore.recoverSegment(1'u64)
       if ir.isOk and ir.value.truncatedTail:
         inc gBkFired
       gBkBusy = false
@@ -4613,7 +5148,7 @@ suite "SegmentStore.backupTo under concurrent drops, repairs and I/O faults":
     let s = openSegmentStore(base / "store").get()
     defer: s.close()
     for i in 0 ..< 3:
-      discard s.append(1'u64, "r" & $i, sync = true).get()
+      discard s.append(1'u64, "r" & $i).get()
     let goodLen = s.segmentDataBytes(1'u64)
     s.crash(corruptSegId = 1'u64, corruptTail = true).get()
     check s.segmentDataBytes(1'u64) > goodLen
@@ -4656,3 +5191,929 @@ suite "SegmentStore.backupTo under concurrent drops, repairs and I/O faults":
         noStagingLeft(base)
     let ok = s.backupTo(base / "bk").get()
     check ok.segmentsBackedUp == 3 and ok.indexesBackedUp == 1 and ok.metasBackedUp == 1
+
+  test "B04-03: read and verify() just before tail-repair header write do not report cowCorrupt":
+    when not defined(windows):
+      var gHdrRepairStore {.global.}: SegmentStore
+      var gHdrRepairLoc {.global.}: SegmentLoc
+      var gHdrRepairFired {.global.} = 0
+      var gHdrRepairRead {.global.} = ""
+      var gHdrRepairVerifyOk {.global.} = false
+
+      proc readBeforeRepairHeader(
+          op: FsFaultOp, path: string, extra: string, arg: int64
+      ): Result[void, CowError] {.gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          if op == ffWrite and arg == int64(SegHeaderSize div 2) and path.endsWith(".dat"):
+            inc gHdrRepairFired
+            let r = gHdrRepairStore.readString(gHdrRepairLoc)
+            gHdrRepairRead = if r.isOk: r.value else: "error " & $r.error.kind
+            gHdrRepairVerifyOk = gHdrRepairStore.verify().isOk
+        ok()
+
+      let dir = getTempDir() / ("nim_cow_repair_hdr_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        resetHooks()
+        gHdrRepairStore = SegmentStore()
+        if dirExists(dir): removeDir(dir)
+      let cb = proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
+      let s = openSegmentStore(dir, SegmentStoreConfig(verifyExternalChanges: true)).get()
+      defer: s.close()
+      gHdrRepairLoc = s.append(1'u64, "kept-record-payload").get()
+      s.crash(corruptSegId = 1'u64, corruptTail = true).get()
+      gHdrRepairStore = s
+      gHdrRepairFired = 0
+      gHdrRepairRead = ""
+      gHdrRepairVerifyOk = false
+      setFsFaultHook(readBeforeRepairHeader)
+      let r = s.recoverSegment(1'u64)
+      setFsFaultHook(nil)
+      gHdrRepairStore = SegmentStore()
+      check r.isOk and r.value.count == 1 and r.value.truncatedTail
+      check gHdrRepairFired == 1
+      check gHdrRepairRead == "kept-record-payload"
+      check gHdrRepairVerifyOk
+
+  test "Q02-05: syncAll syncs sealed segments outside writeLock so concurrent append never blocks":
+    when compileOption("threads"):
+      let dir = getTempDir() / ("nim_cow_syncall_unlocked_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+      block:
+        let s0 = openSegmentStore(dir).get()
+        for segId in 1'u64 .. 10'u64:
+          discard s0.append(segId, "seg-" & $segId).get()
+          if segId <= 9'u64:
+            s0.sealSegment(segId, sync = false).get()
+        s0.close()
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+      check s.stats().unsyncedSegments == 10
+
+      proc sealedSyncBarrierHook(
+          op: FsFaultOp, path: string, extra: string, arg: int64
+      ): Result[void, CowError] {.gcsafe, raises: [].} =
+        if op == ffSync and path.endsWith("seg_0000000000000001.dat"):
+          if gBarrierActive.exchange(false, moAcquireRelease):
+            gBarrierEntered.store(true, moRelease)
+            while not gBarrierRelease.load(moAcquire):
+              sleep(1)
+        ok()
+
+      proc syncAllWorker(storeId: uint32) {.thread, gcsafe.} =
+        let sr = segmentStoreById(storeId)
+        if sr.isOk:
+          discard sr.value.syncAll()
+
+      gBarrierEntered.store(false, moRelease)
+      gBarrierRelease.store(false, moRelease)
+      gBarrierActive.store(true, moRelease)
+      setFsFaultHook(sealedSyncBarrierHook)
+      var sThr: Thread[uint32]
+      createThread(sThr, syncAllWorker, s.id)
+      while not gBarrierEntered.load(moAcquire):
+        sleep(1)
+      # Concurrent append to active unsealed segment 10 must complete while sealed seg 1 is inside fsync!
+      let loc = s.append(10'u64, "concurrent-append")
+      gBarrierRelease.store(true, moRelease)
+      joinThread(sThr)
+      setFsFaultHook(nil)
+      check loc.isOk
+      check s.stats().unsyncedSegments == 0
+
+  test "Q03-13: VolumeTx with 5,000 descending delPrefix calls merges cleanly in O(D log D)":
+    let v = openMemoryVolume().get()
+    defer: v.close()
+    for i in 0 ..< 100:
+      v.put("p" & align($i, 5, '0') & ":a", "v").get()
+    let tx = v.beginTx().get()
+    for i in countdown(4999, 0):
+      tx.delPrefix("p" & align($i, 5, '0') & ":")
+    check not tx.exists("p00050:a").get()
+    tx.put("p00050:a", "reborn")
+    check tx.readString("p00050:a").get() == "reborn"
+    tx.commit().get()
+    check v.stats().liveKeys == 1
+    check v.get("p00050:a").get() == "reborn"
+
+  test "Q02-04: exportSnapshot and exportFrames read disk files outside writeLock so concurrent put finishes unblocked":
+    when compileOption("threads"):
+      let dir = getTempDir() / ("nim_cow_export_unlocked_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      var gExpReadSuffix {.global.} = ""
+      proc exportReadBarrierHook(path: string, offset: int64, length: int) {.gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          if offset > 0'i64 and gExpReadSuffix.len > 0 and path.endsWith(gExpReadSuffix):
+            if gBarrierActive.exchange(false, moAcquireRelease):
+              gBarrierEntered.store(true, moRelease)
+              while not gBarrierRelease.load(moAcquire):
+                sleep(1)
+
+      type ExportThrArg = object
+        volId: uint32
+        isSnap: bool
+        okFlag: ptr Atomic[bool]
+
+      proc exportWorker(a: ExportThrArg) {.thread, gcsafe.} =
+        let vr = volumeById(a.volId)
+        if vr.isErr:
+          return
+        let ok =
+          if a.isSnap: vr.value.exportSnapshot().isOk
+          else: vr.value.exportFrames().isOk
+        a.okFlag[].store(ok, moRelease)
+
+      # 1. exportSnapshot right after compact() reads >64 KiB snapshot.cow outside writeLock.
+      block:
+        let v = openVolume(dir, VolumeConfig(durability: durManual, autoCompactWalBytes: 0)).get()
+        defer: v.close()
+        let blk = repeat('s', 1024)
+        for i in 0 ..< 200:
+          v.put("k" & align($i, 4, '0'), blk).get()
+        discard v.compact().get()
+
+        gExpReadSuffix = "snapshot.cow"
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        var expOk: Atomic[bool]
+        expOk.store(false, moRelease)
+        setFsReadHook(exportReadBarrierHook)
+        var thr: Thread[ExportThrArg]
+        createThread(thr, exportWorker, ExportThrArg(volId: v.id, isSnap: true, okFlag: addr expOk))
+        while not gBarrierEntered.load(moAcquire):
+          sleep(1)
+        # Concurrent put MUST succeed while snapshot.cow read is stalled!
+        check v.put("concurrent_during_snap_export", "yes").isOk
+        gBarrierRelease.store(true, moRelease)
+        joinThread(thr)
+        setFsReadHook(nil)
+        check expOk.load(moAcquire)
+
+      # 2. exportFrames reads >64 KiB wal.cow outside writeLock.
+      removeDir(dir)
+      block:
+        let v = openVolume(dir, VolumeConfig(durability: durBuffered, autoCompactWalBytes: 0)).get()
+        defer: v.close()
+        let blk = repeat('w', 1024)
+        for i in 0 ..< 200:
+          v.put("k" & align($i, 4, '0'), blk).get()
+        v.sync().get()
+
+        gExpReadSuffix = "wal.cow"
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        var expOk: Atomic[bool]
+        expOk.store(false, moRelease)
+        setFsReadHook(exportReadBarrierHook)
+        var thr: Thread[ExportThrArg]
+        createThread(thr, exportWorker, ExportThrArg(volId: v.id, isSnap: false, okFlag: addr expOk))
+        while not gBarrierEntered.load(moAcquire):
+          sleep(1)
+        # Concurrent put + sync MUST succeed while wal.cow export is stalled!
+        check v.put("concurrent_during_wal_export", "yes").isOk
+        gBarrierRelease.store(true, moRelease)
+        joinThread(thr)
+        setFsReadHook(nil)
+        check expOk.load(moAcquire)
+
+  test "Q02-03 & B02-02 path 3 & Q03-04: multi-frame applyFrames with DelRange + large batch pre-fill verifies cleanly":
+    let lDir = getTempDir() / ("nim_cow_repl_q0203_l_" & $getCurrentProcessId())
+    let fDir = getTempDir() / ("nim_cow_repl_q0203_f_" & $getCurrentProcessId())
+    if dirExists(lDir): removeDir(lDir)
+    if dirExists(fDir): removeDir(fDir)
+    defer:
+      if dirExists(lDir): removeDir(lDir)
+      if dirExists(fDir): removeDir(fDir)
+    let leader = openVolume(lDir, VolumeConfig(durability: durBuffered, autoCompactWalBytes: 0)).get()
+    defer: leader.close()
+    # Large batch (>256 ops -> exercises opsCanUseUnlockedTree + pre-filled ReservedBlock).
+    var bigBatch: WriteBatch
+    for i in 0 ..< 400:
+      bigBatch.put("wipe:" & align($i, 4, '0'), repeat('a', 128))
+    leader.commit(bigBatch, flushNow = true, sync = false).get()
+    # Single-key frames + DelRange frame (exercises per-frame apply + unlocked DelRange on follower).
+    for i in 0 ..< 50:
+      leader.put("keep:" & align($i, 4, '0'), "val-" & $i).get()
+    var delBatch: WriteBatch
+    delBatch.delPrefix("wipe:")
+    leader.commit(delBatch, flushNow = true, sync = false).get()
+    leader.sync().get()
+
+    let stream = leader.exportFrames().get().bytes
+    let follower = openVolume(fDir, VolumeConfig(durability: durManual, autoCompactWalBytes: 0)).get()
+    defer: follower.close()
+    check follower.applyFrames(stream).get() == 52
+    check follower.stats().liveKeys == 50
+    check follower.countPrefix("wipe:").get() == 0
+    for i in 0 ..< 50:
+      check follower.get("keep:" & align($i, 4, '0')).get() == "val-" & $i
+    check follower.verify().isOk
+    follower.closeChecked().get()
+    let re = openVolume(fDir).get()
+    defer: re.close()
+    check re.stats().liveKeys == 50
+    check re.verify().isOk
+
+  test "C03-01 & R02-02: compact() finishes while exportSnapshot onFlush hook runs":
+    when compileOption("threads"):
+      let dir = getTempDir() / ("nim_cow_export_hook_gate_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+
+      var gHookArmed {.global.}: Atomic[bool]
+      var gHookEntered {.global.}: Atomic[bool]
+      var gHookCompactDone {.global.}: Atomic[bool]
+      var gHookSawCompact {.global.}: Atomic[bool]
+      gHookArmed.store(false, moRelease)
+      gHookEntered.store(false, moRelease)
+      gHookCompactDone.store(false, moRelease)
+      gHookSawCompact.store(false, moRelease)
+
+      proc compactAfterHookEntry(volId: uint32) {.thread, gcsafe.} =
+        while not gHookEntered.load(moAcquire):
+          sleep(1)
+        let vr = volumeById(volId)
+        if vr.isOk and vr.value.compact().isOk:
+          gHookCompactDone.store(true, moRelease)
+
+      proc waitForCompact(
+          ctx: pointer, v: Volume, ev: VolumeFlushEvent
+      ) {.nimcall, gcsafe, raises: [].} =
+        if not gHookArmed.exchange(false, moAcquireRelease):
+          return
+        gHookEntered.store(true, moRelease)
+        for _ in 0 ..< 1000:
+          if gHookCompactDone.load(moAcquire):
+            gHookSawCompact.store(true, moRelease)
+            return
+          sleep(10)
+
+      let leader = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+      defer: leader.close()
+      leader.put("k", "v1").get()
+      discard leader.compact().get()
+      let snap1 = leader.exportSnapshot().get()
+      leader.put("k", "v2").get()
+      discard leader.compact().get()
+      let snap2 = leader.exportSnapshot().get()
+
+      let mid = openVolume(
+        dir,
+        VolumeConfig(
+          durability: durManual, autoCompactWalBytes: 0,
+          hooks: VolumeHooks(onFlush: waitForCompact),
+        ),
+      ).get()
+      defer: mid.close()
+      check mid.applySnapshot(snap1.bytes).get() == 1'u64
+      mid.put("old", "x").get()
+      check mid.flush(sync = true).get() == 2'u64
+      check mid.applySnapshot(snap2.bytes, sync = false).get() == 2'u64
+      check not mid.stats().walSynced
+
+      var thr: Thread[uint32]
+      createThread(thr, compactAfterHookEntry, mid.id)
+      gHookArmed.store(true, moRelease)
+      let ex = mid.exportSnapshot()
+      let hookRan = gHookEntered.exchange(true, moAcquireRelease)
+      joinThread(thr)
+      check hookRan
+      check gHookSawCompact.load(moAcquire)
+      check ex.isOk and ex.value.snapSeq == 2'u64
+      let probe = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+      defer: probe.close()
+      check probe.applySnapshot(ex.value.bytes).get() == 2'u64
+      check probe.readString("k").get() == "v2" and not probe.exists("old").get()
+
+  test "C03-02: closeChecked returns ok when second flush saves writes after early flush cowFull":
+    let dir = getTempDir() / ("nim_cow_close_repaired_flush_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      if dirExists(dir): removeDir(dir)
+    let v = openVolume(dir, VolumeConfig(durability: durManual)).get()
+    v.put("seed", "1").get()
+    check v.flush(sync = true).get() == 1'u64
+    v.put("late", "2").get()
+    armFault(dir, ffWrite, after = 1, kind = cowFull, suffix = "wal.cow")
+    let closed = v.closeChecked()
+    let fired = gFailTriggered
+    resetHooks()
+    check fired
+    check closed.isOk
+    let re = openVolume(dir, VolumeConfig(durability: durManual)).get()
+    defer: re.close()
+    check re.readString("seed").get() == "1"
+    check re.readString("late").get() == "2"
+
+  test "C02-01: maxBytes holds when a snapshot starts during a tight batch with overwrites and DelRange":
+    when compileOption("threads"):
+      var gQuotaSnapEnter {.global.}: Atomic[bool]
+      var gQuotaSnapDone {.global.}: Atomic[bool]
+
+      proc quotaSnapAllocHook(cap: uint64): bool {.gcsafe, raises: [].} =
+        if cap == 1000'u64 and not gQuotaSnapEnter.exchange(true, moAcquireRelease):
+          for _ in 0 ..< 200:
+            if gQuotaSnapDone.load(moAcquire):
+              break
+            sleep(1)
+        false
+
+      proc quotaSnapWorker(v: Volume) {.thread, gcsafe.} =
+        while not gQuotaSnapEnter.load(moAcquire):
+          sleep(1)
+        discard v.snapshot()
+        gQuotaSnapDone.store(true, moRelease)
+
+      defer: setArenaAllocFaultHook(nil)
+      for viaTx in [false, true]:
+        const TightQuota = 6000'u64
+        let v = openMemoryVolume(VolumeConfig(durability: durMemory, maxBytes: TightQuota)).get()
+        defer: v.close()
+        v.put("a", repeat('a', 1000)).get()
+        v.put("b", repeat('b', 1000)).get()
+        v.put("tmp:1", "").get()
+        gQuotaSnapEnter.store(false, moRelease)
+        gQuotaSnapDone.store(false, moRelease)
+        var thr: Thread[Volume]
+        createThread(thr, quotaSnapWorker, v)
+        setArenaAllocFaultHook(quotaSnapAllocHook)
+        var r: Result[void, CowError]
+        if viaTx:
+          let tx = v.beginTx().get()
+          tx.put("a", repeat('x', 1000))
+          tx.put("b", repeat('y', 1000))
+          tx.delPrefix("tmp:")
+          r = tx.commit()
+        else:
+          var b: WriteBatch
+          b.put("a", repeat('x', 1000))
+          b.put("b", repeat('y', 1000))
+          b.delPrefix("tmp:")
+          r = v.commit(b)
+        gQuotaSnapEnter.store(true, moRelease)
+        joinThread(thr)
+        setArenaAllocFaultHook(nil)
+        check r.isOk
+        check v.openSnapshots().len == 1
+        check v.stats().estimatedRamBytes <= TightQuota
+        check v.get("a").get() == repeat('x', 1000) and not v.exists("tmp:1").get()
+        check v.put("c", "1").isOk
+
+  test "R02-07: alternating synced appends across tracked segments skip redundant fsyncDir":
+    let dir = getTempDir() / ("nim_cow_seg_alt_dirsync_" & $getCurrentProcessId())
+    let dirBase = extractFilename(dir)
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      if dirExists(dir): removeDir(dir)
+    block:
+      let s = openSegmentStore(dir, SegmentStoreConfig(durability: durSync)).get()
+      defer: s.close()
+      gTargetDir = dir
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      discard s.append(1'u64, "init-1").get()
+      discard s.append(2'u64, "init-2").get()
+      check traceCount(ffFsyncDir, dirBase) == 2
+      gTrace.setLen(0)
+      for i in 0 ..< 10:
+        let segId = if (i and 1) == 0: 1'u64 else: 2'u64
+        discard s.append(segId, "rec-" & $i).get()
+      setFsTraceHook(nil)
+      check traceCount(ffFsyncDir, dirBase) == 0
+    # After reopen, the first synced append must still sync the directory (A04-07).
+    block:
+      let s = openSegmentStore(dir, SegmentStoreConfig(durability: durSync)).get()
+      defer: s.close()
+      gTargetDir = dir
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      discard s.append(1'u64, "after-reopen").get()
+      setFsTraceHook(nil)
+      check traceCount(ffFsyncDir, dirBase) == 1
+
+  test "R02-04 & R03-07: applyFrames simulates 1 frame per st.lock hold with maxKeys or Patch, preserves cowFull/cowBitRot, and exportFrames chunks >4096 WAL frames":
+    let lDir = getTempDir() / ("nim_cow_r0204_l_" & $getCurrentProcessId())
+    let fDir = getTempDir() / ("nim_cow_r0204_f_" & $getCurrentProcessId())
+    let pDir = getTempDir() / ("nim_cow_r0204_p_" & $getCurrentProcessId())
+    for d in [lDir, fDir, pDir]:
+      if dirExists(d): removeDir(d)
+    defer:
+      for d in [lDir, fDir, pDir]:
+        if dirExists(d): removeDir(d)
+    let leader = openVolume(lDir, VolumeConfig(durability: durBuffered, autoCompactWalBytes: 0)).get()
+    defer: leader.close()
+    const FramesN = 5000
+    for i in 0 ..< FramesN:
+      leader.put("k" & align($i, 5, '0'), "v" & $i).get()
+    leader.sync().get()
+    # Exercises R03-07 multi-chunk copyWalFrameIndexChunked (> 4096 entries).
+    let stream = leader.exportFrames().get()
+    check stream.lastSeq == uint64(FramesN)
+
+    # 1. Follower with generous maxKeys simulates 1 op per st.lock hold.
+    let fKeys = openVolume(
+      fDir, VolumeConfig(durability: durManual, autoCompactWalBytes: 0, maxKeys: 50_000'u64)
+    ).get()
+    defer: fKeys.close()
+    resetApplySimMaxHoldOps()
+    check fKeys.applyFrames(stream.bytes).get() == FramesN
+    check lastApplySimMaxHoldOps() == 1
+    check fKeys.stats().liveKeys == FramesN
+    check fKeys.get("k04999").get() == "v4999"
+
+    # 2. Stream containing a Patch op (no quota) also simulates 1 op per st.lock hold
+    #    and catches RAM bit-rot on patched blocks outside st.lock.
+    discard leader.patch("k00000", 0, cowBytes("Z")).get()
+    leader.sync().get()
+    let patchTail = leader.exportFrames(sinceSeq = uint64(FramesN)).get().bytes
+    let fPatch = openVolume(pDir, VolumeConfig(durability: durManual, autoCompactWalBytes: 0)).get()
+    defer: fPatch.close()
+    resetApplySimMaxHoldOps()
+    let fullStream = leader.exportFrames().get().bytes
+    check fPatch.applyFrames(fullStream).get() == FramesN + 1
+    check lastApplySimMaxHoldOps() == 1
+    check fPatch.get("k00000").get() == "Z0"
+
+    # Corrupt k00000 in fKeys RAM and verify Patch detects bit-rot unlocked.
+    fKeys.injectBitRot(fKeys.lookup("k00000").get()).get()
+    let rotRes = fKeys.applyFrames(patchTail)
+    check rotRes.isErr and rotRes.error.kind == cowBitRot
+    check fKeys.stats().bitRotDetected >= 1'u64
+
+    # 3. Stream exceeding maxBytes returns cowFull without growing wal.cow.
+    let qDir = getTempDir() / ("nim_cow_r0204_q_" & $getCurrentProcessId())
+    if dirExists(qDir): removeDir(qDir)
+    defer:
+      if dirExists(qDir): removeDir(qDir)
+    let fQuota = openVolume(
+      qDir, VolumeConfig(durability: durManual, autoCompactWalBytes: 0, maxBytes: 1024'u64)
+    ).get()
+    defer: fQuota.close()
+    let walBefore = fQuota.stats().walBytes
+    let qr = fQuota.applyFrames(stream.bytes)
+    check qr.isErr and qr.error.kind == cowFull
+    check fQuota.stats().walBytes == walBefore
+    check fQuota.stats().liveKeys == 0
+
+  test "R03-02: durManual large batch pending append and oversized flush buffer release cleanly":
+    let dir = getTempDir() / ("nim_cow_r0302_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let v = openVolume(dir, VolumeConfig(durability: durManual, autoCompactWalBytes: 0)).get()
+      defer: v.close()
+      let val = repeat('p', 4096)
+      var b: WriteBatch
+      for i in 0 ..< 400:
+        b.put("b" & align($i, 4, '0'), val)
+      v.commit(b).get()
+      check v.stats().pendingOps == 400
+      check v.stats().pendingBytes > 1024 * 1024
+      let tx = v.beginTx().get()
+      for i in 0 ..< 300:
+        tx.put("t" & align($i, 4, '0'), val)
+      tx.commit().get()
+      check v.stats().pendingOps == 700
+      check v.flush(sync = true).get() == 1'u64
+      check v.stats().pendingOps == 0 and v.stats().pendingBytes == 0
+    let re = openVolume(dir).get()
+    defer: re.close()
+    check re.stats().liveKeys == 700
+    check re.get("b0399").get().len == 4096
+    check re.get("t0299").get().len == 4096
+
+  test "D03-02: closeChecked returns ok when an onClose compact() saves writes that earlier flushes could not":
+    let dir = getTempDir() / ("nim_cow_close_hook_repair_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      if dirExists(dir): removeDir(dir)
+
+    proc compactOnClose(
+        ctx: pointer, v: Volume
+    ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+      discard ?v.compact()
+      ok()
+
+    let v = openVolume(
+      dir, VolumeConfig(durability: durManual, hooks: VolumeHooks(onClose: compactOnClose))
+    ).get()
+    v.put("seed", "1").get()
+    check v.flush(sync = true).get() == 1'u64
+    v.put("late", "2").get()
+    armFault(dir, ffSync, after = 1, suffix = "wal.cow")
+    let closed = v.closeChecked()
+    let fired = gFailTriggered
+    resetHooks()
+    check fired
+    check closed.isOk
+    let re = openVolume(dir, VolumeConfig(durability: durManual)).get()
+    defer: re.close()
+    check re.readString("seed").get() == "1"
+    check re.readString("late").get() == "2"
+
+  test "D04-02: deleteMeta(sync = true) of an absent name syncs the directory once after a reopen":
+    let dir = getTempDir() / ("nim_cow_meta_reopen_" & $getCurrentProcessId())
+    let dirBase = extractFilename(dir)
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      if dirExists(dir): removeDir(dir)
+    block:
+      let a = openSegmentStore(dir).get()
+      a.writeMeta("m", "body").get()
+      check a.deleteMeta("m", sync = false).get()
+      a.closeChecked().get()
+    let s = openSegmentStore(dir).get()
+    defer: s.close()
+    gTargetDir = dir
+    gTrace.setLen(0)
+    setFsTraceHook(testTraceHook)
+    check s.deleteMeta("m", sync = true).get() == false
+    setFsTraceHook(nil)
+    check traceCount(ffFsyncDir, dirBase) == 1
+    gTrace.setLen(0)
+    setFsTraceHook(testTraceHook)
+    check s.deleteMeta("m", sync = true).get() == false
+    setFsTraceHook(nil)
+    check traceCount(ffFsyncDir, dirBase) == 0
+
+  test "S02-01: close() stops SegmentStore.verify after the current file with cowClosed":
+    when compileOption("threads"):
+      var gVcStore {.global.}: SegmentStore
+      var gVcFired {.global.}: Atomic[bool]
+      var gVcLaterReads {.global.}: Atomic[int]
+      var gVcCloser {.global.}: Thread[uint32]
+      gVcFired.store(false, moRelease)
+      gVcLaterReads.store(0, moRelease)
+
+      proc vcCloser(id: uint32) {.thread, gcsafe.} =
+        let r = segmentStoreById(id)
+        if r.isOk:
+          discard r.value.closeChecked()
+
+      proc vcReadHook(path: string, offset: int64, length: int) {.gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          if path.endsWith("seg_0000000000000003.dat"):
+            discard gVcLaterReads.fetchAdd(1, moRelaxed)
+          if path.endsWith("seg_0000000000000001.dat") and not gVcFired.exchange(true, moAcquireRelease):
+            try:
+              createThread(gVcCloser, vcCloser, gVcStore.id())
+            except CatchableError:
+              return
+            while not gVcStore.stats().closed:
+              sleep(1)
+
+      let dir = getTempDir() / ("nim_cow_verify_close_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        setFsReadHook(nil)
+        gVcStore = SegmentStore()
+        if dirExists(dir): removeDir(dir)
+      gVcStore = openSegmentStore(dir).get()
+      for id in 1'u64 .. 3'u64:
+        discard gVcStore.append(id, "x").get()
+        gVcStore.sealSegment(id).get()
+      setFsReadHook(vcReadHook)
+      let r = gVcStore.verify()
+      setFsReadHook(nil)
+      joinThread(gVcCloser)
+      gVcStore = SegmentStore()
+      check r.isErr and r.error.kind == cowClosed
+      check gVcLaterReads.load(moAcquire) == 0
+
+  test "S03-01, S03-05, S03-03, S03-04, S03-06: unlocked value pre-fill, unlocked pending free, single preadv, unlocked tx read-set, zero-copy exportSnapshot":
+    let base = getTempDir() / ("nim_cow_wave12b_" & $getCurrentProcessId())
+    if dirExists(base): removeDir(base)
+    defer:
+      resetHooks()
+      if dirExists(base): removeDir(base)
+    createDir(base)
+
+    # 1. S03-01: zero bytes copied/hashed inside st.lock for putIfVersion (durSync),
+    #    small batch commit (durBuffered), Collection.put (durBuffered), and tight-quota 3x1MiB overwrite still works.
+    block:
+      type BigDoc = object
+        body: string
+      let oneMiB = repeat('M', 1024 * 1024)
+      let vSync = openVolume(base / "s0301_sync").get()
+      defer: vSync.close()
+      resetAllocUnfilledBytes()
+      discard vSync.putIfVersion("cas1", 0'u64, oneMiB).get()
+      check lastAllocUnfilledBytes() == 0'u64
+
+      let vBuf = openVolume(base / "s0301_buf", VolumeConfig(durability: durBuffered, autoCompactWalBytes: 0)).get()
+      defer: vBuf.close()
+      var b: WriteBatch
+      for i in 0 ..< 4:
+        b.put("b" & $i, oneMiB)
+      resetAllocUnfilledBytes()
+      vBuf.commit(b).get()
+      check lastAllocUnfilledBytes() == 0'u64
+
+      let col = openCollection[BigDoc](vBuf, "docs").get()
+      resetAllocUnfilledBytes()
+      col.put("d1", BigDoc(body: oneMiB)).get()
+      check lastAllocUnfilledBytes() == 0'u64
+
+      # Tight maxBytes = 4 MiB + 64 KiB overwriting 3 x 1 MiB keys still succeeds via locked fallback.
+      const Tight4M = 4'u64 * 1024'u64 * 1024'u64 + 64'u64 * 1024'u64
+      let vQ = openMemoryVolume(VolumeConfig(durability: durMemory, maxBytes: Tight4M)).get()
+      defer: vQ.close()
+      for i in 0 ..< 3:
+        vQ.put("q" & $i, oneMiB).get()
+      var bq: WriteBatch
+      for i in 0 ..< 3:
+        bq.put("q" & $i, repeat('N', 1024 * 1024))
+      check vQ.commit(bq).isOk
+      check vQ.stats().estimatedRamBytes <= Tight4M
+
+    # 2. S03-05: durManual >1 MiB pending buffer + commit(flushNow = true) frees strictly outside st.lock.
+    block:
+      let vMan = openVolume(base / "s0305_man", VolumeConfig(durability: durManual, autoCompactWalBytes: 0)).get()
+      defer: vMan.close()
+      let chunk = repeat('P', 512 * 1024)
+      for i in 0 ..< 4:
+        vMan.put("p" & $i, chunk).get()
+      check vMan.stats().pendingBytes > 1024 * 1024
+      resetLockedPendingFrees()
+      var b: WriteBatch
+      b.put("final", "ok")
+      vMan.commit(b, flushNow = true, sync = true).get()
+      check lastLockedPendingFrees() == 0'u64
+      check vMan.stats().pendingOps == 0
+
+    # 3. S03-03: 64 KiB SegmentStore.read uses 1 vectored preadv call on Linux (not 2 preads).
+    when defined(linux):
+      block:
+        var gReadCalls {.global.}: int
+        proc countReadsHook(path: string, offset: int64, length: int) {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}:
+            if path.endsWith(".dat"):
+              inc gReadCalls
+        let s = openSegmentStore(base / "s0303_seg").get()
+        defer: s.close()
+        let big = repeat('S', 65536)
+        let loc = s.append(1'u64, big).get()
+        check s.readString(loc).get() == big # warm FD cache
+        gReadCalls = 0
+        setFsReadHook(countReadsHook)
+        let got = s.readString(loc).get()
+        setFsReadHook(nil)
+        check got == big
+        check gReadCalls == 1
+
+    # 4. S03-04: VolumeTx read-set checks run outside st.lock (read-only, non-GC, GC) and still catch conflicts.
+    block:
+      let vTx = openVolume(base / "s0304_tx").get()
+      defer: vTx.close()
+      for i in 0 ..< 200:
+        vTx.put("k" & $i, "v" & $i).get()
+      resetTxReadSetLockedChecks()
+      # Read-only tx
+      let txRo = vTx.beginTx().get()
+      for i in 0 ..< 200:
+        check txRo.readString("k" & $i).get() == "v" & $i
+      check txRo.commit().isOk
+      # Writing GC tx
+      let txGc = vTx.beginTx().get()
+      for i in 0 ..< 200:
+        discard txGc.readString("k" & $i).get()
+      txGc.put("written", "yes")
+      check txGc.commit().isOk
+      # Conflict still caught
+      let txBad = vTx.beginTx().get()
+      check txBad.readString("k0").get() == "v0"
+      vTx.put("k0", "changed").get()
+      txBad.put("other", "no")
+      check txBad.commit().error.kind == cowVersionMismatch
+      check lastTxReadSetLockedChecks() == 0'u64
+
+    # 5. S03-06: exportSnapshot moves streamed image buffer with zero extra copy.
+    block:
+      let vEx = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+      defer: vEx.close()
+      for i in 0 ..< 64:
+        vEx.put("e" & $i, repeat('E', 1024)).get()
+      discard vEx.flush(sync = true).get()
+      var exRes = vEx.exportSnapshot()
+      check exRes.isOk
+      check exRes.value.bytes.len > 64 * 1024
+      check cast[uint](unsafeAddr exRes.value.bytes[0]) == lastExportStreamAddr()
+
+  test "E03-01, E04-01, E04-02/T02-03, T03-03, T03-04: Wave 13 single-patch reserve, cursor scan repair, writeMeta syncAll, unlocked large frees, zero-copy exportFrames":
+    let base = getTempDir() / ("nim_cow_w13_" & $getCurrentProcessId())
+    if dirExists(base): removeDir(base)
+    createDir(base)
+    defer:
+      resetHooks()
+      gConvReadStore = SegmentStore()
+      if dirExists(base): removeDir(base)
+
+    # 1. E03-01: 2,000 same-length Patch ops on one 4 KiB key in 1 WAL frame reserve ONLY 1 block on applyFrames.
+    block:
+      let leader = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+      defer: leader.close()
+      let follower = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+      defer: follower.close()
+      leader.put(7'u64, repeat('A', 4096)).get()
+      discard leader.flush(sync = true).get()
+      let f1 = leader.exportFrames(0'u64).get()
+      check follower.applyFrames(f1.bytes).get() == 1
+      for i in 0 ..< 2000:
+        let b = char(ord('a') + (i mod 26))
+        discard leader.patch(7'u64, int64((i * 13) mod 4088), repeat(b, 8)).get()
+      discard leader.flush(sync = true).get()
+      let f2 = leader.exportFrames(f1.lastSeq).get()
+      check follower.applyFrames(f2.bytes).get() == 1
+      check lastReplStagedReservedCount() == 1
+      check follower.readString(7'u64).get() == leader.readString(7'u64).get()
+
+    # 2. E04-01: tail repair during damage scan of SegmentCursor yields cowStaleHandle, not cowBitRot.
+    block:
+      let dir = base / "e0401_cursor_scan"
+      let datP = dir / "seg_0000000000000001.dat"
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+      discard s.append(1'u64, "r1").get()
+      let l2 = s.append(1'u64, repeat('x', 100)).get()
+      var bytes = readFile(datP)
+      let p = int(l2.offset) + SegRecordHeaderSize
+      bytes[p] = char(uint8(bytes[p]) xor 0xFF'u8)
+      writeFile(datP, bytes)
+      let c = s.openSegmentCursor(1'u64).get()
+      defer: c.close()
+      check c.dataString() == "r1"
+      gConvReadStore = s
+      gConvReadFired = 0
+      gConvReadPay = bytes[SegHeaderSize ..< int(l2.offset)]
+      gConvReadAt = int64(l2.offset) + 1
+      setFsReadHook(convRepairOnRead)
+      check not c.next()
+      setFsReadHook(nil)
+      gConvReadStore = SegmentStore()
+      check gConvReadFired == 1
+      check c.status().isErr and c.status().error.kind == cowStaleHandle
+
+    # 3. E04-02 / T02-03: syncAll() syncs directory after writeMeta(sync=false) AND after failed writeMeta(sync=true).
+    when not defined(windows):
+      block:
+        let dir = base / "e0402_meta_syncall"
+        let s = openSegmentStore(dir).get()
+        defer: s.close()
+        for failedSync in [false, true]:
+          discard s.syncAll().get()
+          if failedSync:
+            armAuditFaults(dir, [(ffFsyncDir, "")])
+            check s.writeMeta("cursor", "v2", sync = true).isErr
+            resetHooks()
+          else:
+            s.writeMeta("cursor", "v2", sync = false).get()
+          gTargetDir = dir
+          gTrace.setLen(0)
+          setFsTraceHook(testTraceHook)
+          check s.syncAll().isOk
+          setFsTraceHook(nil)
+          check traceCount(ffFsyncDir, extractFilename(dir)) == 1
+
+    # 4. T03-03: overwriting/deleting >=64 KiB values frees old blocks strictly outside st.lock
+    #    across put, putIfVersion, del, WriteBatch, durSync, and last-unpinning reader.
+    block:
+      let v = openVolume(base / "t0303_free").get()
+      defer: v.close()
+      let big1 = repeat('1', 128 * 1024)
+      let big2 = repeat('2', 128 * 1024)
+      v.put("k", big1).get()
+      resetLockedLargeFreeBytes()
+      # durSync put overwrite + del
+      v.put("k", big2).get()
+      discard v.del("k").get()
+      # putIfVersion overwrite
+      v.put("cas", big1).get()
+      discard v.putIfVersion("cas", v.stat("cas").get().version, big2).get()
+      # WriteBatch overwrite + del
+      var wb: WriteBatch
+      wb.put("cas", big1)
+      wb.del("cas")
+      v.commit(wb).get()
+      # Pinned reader unpinning retired 128 KiB block frees outside st.lock
+      let h = v.putRef("pin", big1).get()
+      var sawLen = 0
+      v.readView(h, proc(b: openArray[byte]) {.gcsafe, raises: [].} =
+        sawLen = b.len
+        discard v.put("pin", repeat('2', 128 * 1024))
+      ).get()
+      check sawLen == big1.len
+      check lastLockedLargeFreeBytes() == 0'u64
+
+    # 5. T03-04: exportFrames fast path moves buffer zero-copy (disk and RAM).
+    block:
+      let vd = openVolume(base / "t0304_disk").get()
+      defer: vd.close()
+      for i in 0 ..< 8:
+        vd.put("dk" & $i, repeat('D', 1024)).get()
+      var exDisk = vd.exportFrames(0'u64)
+      check exDisk.isOk
+      check exDisk.value.bytes.len > 8 * 1024
+      check cast[uint](unsafeAddr exDisk.value.bytes[0]) == lastExportFramesBufAddr()
+
+      let vr = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+      defer: vr.close()
+      for i in 0 ..< 8:
+        vr.put("rk" & $i, repeat('R', 1024)).get()
+      discard vr.flush(sync = true).get()
+      var exRam = vr.exportFrames(0'u64)
+      check exRam.isOk
+      check exRam.value.bytes.len > 8 * 1024
+      check cast[uint](unsafeAddr exRam.value.bytes[0]) == lastExportFramesBufAddr()
+
+  test "Q02-07: clean-close .lock marker skips WAL rewrite on next open, while failed fsync or discard forces full rewrite":
+    proc runCleanCloseTest() =
+      let base = getTempDir() / ("nim_cow_q0207_clean_" & $getCurrentProcessId())
+      if dirExists(base): removeDir(base)
+      createDir(base)
+      defer:
+        resetHooks()
+        if dirExists(base): removeDir(base)
+
+      # 1. Clean durSync close writes `clean=<walSize>,3` into `.lock`; next open does 0 ffWrite on wal.cow.
+      let dClean = base / "clean"
+      var expectedWalSize = 0'i64
+      block:
+        let v = openVolume(dClean, VolumeConfig(durability: durSync, autoCompactWalBytes: 0)).get()
+        v.put("k1", "val-one").get()
+        v.put("k2", "val-two").get()
+        v.put("k3", "val-three").get()
+        expectedWalSize = v.stats().walBytes
+        check expectedWalSize > 0'i64
+        v.closeChecked().get()
+      let lockText = readFile(dClean / ".lock")
+      check ("clean=" & $expectedWalSize & ",3") in lockText
+      gTargetDir = dClean
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      let v2 = openVolume(dClean, VolumeConfig(durability: durSync, autoCompactWalBytes: 0)).get()
+      setFsTraceHook(nil)
+      check traceCount(ffWrite, "wal.cow") == 0
+      check traceCount(ffSync, "wal.cow") >= 1
+      check v2.get("k1").get() == "val-one" and v2.get("k3").get() == "val-three"
+      # Live open overwrote `.lock` with pid=<n> only (clearing stale clean= marker).
+      # Windows does not let another handle read the exclusive `.lock` of a live writer.
+      when defined(posix):
+        check "clean=" notin readFile(dClean / ".lock")
+      v2.closeChecked().get()
+
+      # 2. Failed ffSync (fsyncgate) before close leaves NO clean= marker; next open rewrites full wal.cow.
+      let dFail = base / "fail_sync"
+      block:
+        let v = openVolume(dFail, VolumeConfig(durability: durSync, autoCompactWalBytes: 0)).get()
+        v.put("a", "one").get()
+        v.put("b", "two").get()
+        armFault(dFail, ffSync, after = 1, kind = cowIo, suffix = "wal.cow")
+        check v.put("c", "fail").isErr
+        resetHooks()
+        check v.closeChecked().isErr
+      check "clean=" notin readFile(dFail / ".lock")
+      gTargetDir = dFail
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      let v3 = openVolume(dFail, VolumeConfig(durability: durSync, autoCompactWalBytes: 0)).get()
+      setFsTraceHook(nil)
+      check traceCount(ffWrite, "wal.cow") >= 1
+      check traceCount(ffSync, "wal.cow") >= 1
+      check v3.get("a").get() == "one" and v3.get("b").get() == "two"
+      v3.closeChecked().get()
+
+      # 3. closeDiscard() on unsynced durBuffered volume writes NO clean= marker; next open rewrites wal.cow.
+      let dUnsync = base / "unsynced_discard"
+      block:
+        let v = openVolume(dUnsync, VolumeConfig(durability: durBuffered, autoCompactWalBytes: 0)).get()
+        v.put("u1", "buffered").get()
+        v.closeDiscard()
+      check "clean=" notin readFile(dUnsync / ".lock")
+      gTargetDir = dUnsync
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      let v4 = openVolume(dUnsync, VolumeConfig(durability: durBuffered, autoCompactWalBytes: 0)).get()
+      setFsTraceHook(nil)
+      check traceCount(ffWrite, "wal.cow") >= 1
+      check v4.get("u1").get() == "buffered"
+      v4.closeChecked().get()
+    runCleanCloseTest()

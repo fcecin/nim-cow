@@ -121,7 +121,8 @@ withMemoryVolume(vol):
         To check membership without raising, write <code>"milk" in vol</code>. When you want a fallback value for
         a missing key, call <code>vol.getOrDefault("milk", "0")</code> (which returns <code>"0"</code> if
         <code>"milk"</code> is absent while still raising <code>CowException</code> for real storage errors). To
-        remove a key, call <code>vol.delete("eggs")</code>; deleting a missing key is a harmless no-op.
+        remove a key, call <code>vol.delete("eggs")</code>; deleting a missing key is a harmless no-op, and
+        <code>vol.len</code> returns the live key count (shorthand for <code>vol.stats().liveKeys</code>).
       </p>
 
       <pre><code>import cow/sugar
@@ -166,8 +167,8 @@ error kind: cowNotFound</code></pre>
       </p>
 
       <p>
-        When you run <code>vol["eggs"] = "6"</code> on a disk volume, <code>nim-cow</code> seals the change into
-        one frame with a CRC32C checksum, appends it to a
+        When you run <code>vol["eggs"] = "6"</code> on a disk volume (the default <code>durSync</code> mode),
+        <code>nim-cow</code> seals the change into one frame with a CRC32C checksum, appends it to a
         <a href="https://en.wikipedia.org/wiki/Write-ahead_logging">write-ahead log</a> (<code>wal.cow</code>),
         asks the operating system to commit the bytes to disk, and only then updates memory. When the line
         returns, the six eggs are safe on disk.
@@ -273,7 +274,7 @@ milk: false</code></pre>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/diagrams.js?v=38504fce"></script>
     <script src="assets/book.js?v=ecbcc2bc"></script>
   </body>
 </html>

@@ -130,8 +130,9 @@ bit-rot caught: true</code></pre>
         log shipping from Clara's primary volume to Sofia's standby follower volume on the far ridge takes two
         calls: <code>clara.exportFrames(sinceSeq = ...)</code> exports raw checksummed frames after the last
         sequence Sofia saw, and <code>sofia.applyFrames(batch.bytes)</code> verifies and applies them in order.
-        In production services, mount your shipper hook at <code>priority = -10</code> inside Chapter 9's
-        <code>VolumeMux</code> so frames ship before compaction runs.
+        In production services, place your shipper hook first inside Chapter 9's
+        <code>chainVolumeHooks</code> so frames ship before compaction runs and the shipper stays active through
+        the final close flush.
       </p>
 
       <p>
@@ -276,8 +277,10 @@ issues found offline: 0</code></pre>
         You can run the same checks straight from a shell without writing Nim code. <code>nimble cowctl</code>
         builds <code>tools/cowctl.nim</code> into <code>build/cowctl</code>. <code>cowctl verify</code> scrubs a
         stopped directory and exits with status <code>1</code> if it finds any issue; <code>cowctl dump</code>
-        prints each key and value as a JSON line (tuple keys as tuples, CBOR values as JSON); and
-        <code>cowctl wal</code> lists each WAL frame with its UTC timestamp and operations. Because a running
+        prints each key and value as a JSON line (tuple keys as tuples, CBOR values as JSON);
+        <code>cowctl wal</code> lists each WAL frame with its UTC timestamp and operations; and
+        <code>recover-wal</code>, <code>restore</code>, and <code>seg-drop</code> handle offline recovery when a
+        scrub reports damage. Because a running
         writer holds the directory lock, inspect a live volume by calling <code>vol.backupTo(path)</code> in the
         service and pointing <code>cowctl</code> at the backup.
       </p>
@@ -315,7 +318,7 @@ issues            none
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/diagrams.js?v=38504fce"></script>
     <script src="assets/book.js?v=ecbcc2bc"></script>
   </body>
 </html>

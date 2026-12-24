@@ -12,20 +12,16 @@
 
 # --- Lookups & O(1) MVCC Snapshots -------------------------------------------
 
-proc exists*(v: Volume, key: string): bool =
-  ## Returns `true` if `key` currently exists in `v` (returns `false` if nil or closed).
+proc exists*(v: Volume, key: CowKey): Result[bool, CowError] =
+  ## Returns whether `key` currently exists in `v`. Returns `cowInvalidArg` on
+  ## a nil handle and `cowClosed` on a closed volume.
   if v.raw.isNil:
-    return false
+    return err(volNilErr())
+  let rawKey = toRawKey(key)
   withLock v.raw.lock:
-    return not v.raw.closed and key in v.raw.entries
-
-proc exists*(v: Volume, key: uint64): bool =
-  ## Big-endian `uint64` key overload of `exists`.
-  v.exists(cowKey(key))
-
-proc exists*(v: Volume, key: int64): bool =
-  ## Signed `int64` key overload of `exists`.
-  v.exists(cowKey(key))
+    if v.raw.closed:
+      return err(volClosedErr())
+    return ok(rawKey in v.raw.entries)
 
 type PinnedLiveRoot = object
   root: BTreeNode[string, LiveEntry]
@@ -47,12 +43,15 @@ proc pinLiveRoot(st: ptr VolumeState): Opt[PinnedLiveRoot] {.gcsafe.} =
     )
 
 proc unpinLiveRoot(st: ptr VolumeState, pin: PinnedLiveRoot) {.gcsafe.} =
+  var releaseArena = false
   withLock st.lock:
-    if st.closed or st.stateEpoch != pin.epoch:
-      releaseNodeCow(pin.root, nil, nil)
-    else:
+    if not st.closed and st.stateEpoch == pin.epoch:
       dec st.activeRootPins
-      releaseNodeCow(pin.root, addr st.arena, arenaReleaseEntry)
+      releaseArena = true
+  if releaseArena:
+    reclaimDetachedRootUnlocked(st, pin.root, pin.epoch)
+  else:
+    releaseNodeCow(pin.root, nil, nil)
 
 proc keys*(v: Volume): seq[string] =
   ## Returns all live keys in lexicographic binary byte order (lock-free during
@@ -135,7 +134,7 @@ proc countRange*(
     stopKey = Opt.none(string),
 ): Result[int, CowError] =
   ## Counts live keys in half-open byte range `[startKey, stopKey)` (O(1) when
-  ## unbounded, lock-free B-tree traversal over a pinned CoW root otherwise).
+  ## unbounded, O(log N) over a pinned CoW root via B-tree subtree counts otherwise).
   if v.raw.isNil:
     return err(volNilErr())
   if startKey.isNone and stopKey.isNone:
@@ -174,16 +173,17 @@ proc countPrefix*(v: Volume, prefix: string): Result[int, CowError] =
   let (startKey, stopKey) = prefixOptBounds(prefix)
   v.countRange(startKey = startKey, stopKey = stopKey)
 
-proc stat*(v: Volume, key: string): Result[EntryMeta, CowError] =
-  ## Returns metadata (`BlockRef`, version, byte size, CRC32C, `bindSeq`) for
-  ## `key`. Give it to `putIfEntry` for an ABA-free conditional write.
+proc stat*(v: Volume, key: CowKey): Result[EntryMeta, CowError] =
+  ## Returns metadata (`BlockRef`, persisted monotonic `version`, byte size,
+  ## CRC32C) for `key`. Pass `version` to `putIfVersion` for ABA-free CAS.
   if v.raw.isNil:
     return err(volNilErr())
+  let rawKey = toRawKey(key)
   withLock v.raw.lock:
     if v.raw.closed:
       return err(volClosedErr())
     var ent: LiveEntry
-    if not v.raw.entries.tryGet(key, ent):
+    if not v.raw.entries.tryGet(rawKey, ent):
       return err(volKeyNotFoundErr())
     let hdr = v.raw.arena.slots[int(ent.slot)].hdr
     return ok(
@@ -192,29 +192,12 @@ proc stat*(v: Volume, key: string): Result[EntryMeta, CowError] =
         version: ent.version,
         size: hdr.len,
         crc: hdr.crc,
-        bindSeq: ent.bindSeq,
       )
     )
 
-proc stat*(v: Volume, key: uint64): Result[EntryMeta, CowError] =
-  ## Big-endian `uint64` key overload of `stat`.
-  v.stat(cowKey(key))
-
-proc stat*(v: Volume, key: int64): Result[EntryMeta, CowError] =
-  ## Signed `int64` key overload of `stat`.
-  v.stat(cowKey(key))
-
-proc lookup*(v: Volume, key: string): Result[BlockRef, CowError] =
+proc lookup*(v: Volume, key: CowKey): Result[BlockRef, CowError] =
   ## Returns the current immutable `BlockRef` handle for `key` (stateless value, never closed).
   ok((?v.stat(key)).handle)
-
-proc lookup*(v: Volume, key: uint64): Result[BlockRef, CowError] =
-  ## Returns the current immutable `BlockRef` handle for big-endian `uint64` `key`.
-  v.lookup(cowKey(key))
-
-proc lookup*(v: Volume, key: int64): Result[BlockRef, CowError] =
-  ## Returns the current immutable `BlockRef` handle for signed `int64` `key`.
-  v.lookup(cowKey(key))
 
 proc snapshot*(v: Volume): Result[SnapId, CowError] =
   ## Takes a **true O(1)** Copy-on-Write MVCC snapshot of the entire live volume
@@ -242,6 +225,30 @@ proc findLiveSnapLocked(st: ptr VolumeState, snap: SnapId): Result[SnapData, Cow
     return err(staleSnapErr())
   ok(sd)
 
+proc openSnapshots*(v: Volume): seq[OpenSnapshotInfo] =
+  ## Returns diagnostic metadata (snapshot ID, age in ms, frame sequence, and
+  ## active cursor count) for every currently open user `SnapId` on `v`.
+  ## Useful for spotting leaked snapshots that pin overwritten blocks in RAM.
+  if v.raw.isNil:
+    return
+  withLock v.raw.lock:
+    if v.raw.closed or v.raw.liveSnapshotCount == 0:
+      return
+    let nowNs = getMonoTime().ticks
+    for i in 0 ..< v.raw.snapshots.len:
+      let sl = v.raw.snapshots[i]
+      let sd = sl.data
+      if not sd.isNil and not sd.releasedByUser:
+        let ageMs = if nowNs >= sd.openedAtNs: (nowNs - sd.openedAtNs) div 1_000_000'i64 else: 0'i64
+        result.add(
+          OpenSnapshotInfo(
+            snapId: SnapId(fVolId: v.raw.id, fSlot: uint32(i), fSnap: sl.id),
+            ageMs: ageMs,
+            frameSeq: sd.frameSeq,
+            activeCursors: sd.activeCursors,
+          )
+        )
+
 proc releaseSnapshot*(v: Volume, snap: SnapId): Result[void, CowError] =
   ## Releases `snap` and reclaims any CoW blocks/nodes no longer referenced.
   ## If cursors opened via `openCursorAt` are still live on `snap`, reclamation
@@ -250,11 +257,22 @@ proc releaseSnapshot*(v: Volume, snap: SnapId): Result[void, CowError] =
     return err(volNilErr())
   if snap.isNil or snap.volId != v.raw.id:
     return err(invalidSnapErr())
-  withLock v.raw.lock:
-    let sd = ?findLiveSnapLocked(v.raw, snap)
+  let st = v.raw
+  retainVolumeRef(st)
+  defer:
+    dropVolumeRef(st)
+  var deadRoot: BTreeNode[string, LiveEntry] = nil
+  var deadEpoch = 0'u64
+  var deadSd: SnapData = nil
+  withLock st.lock:
+    let sd = ?findLiveSnapLocked(st, snap)
     sd.releasedByUser = true
-    reclaimSnapshotIfUnusedLocked(v.raw, snap.fSlot, snap.fSnap)
-    return ok()
+    detachSnapshotIfUnusedLocked(st, snap.fSlot, snap.fSnap, deadRoot, deadEpoch, deadSd)
+  if not deadRoot.isNil:
+    reclaimDetachedRootUnlocked(st, deadRoot, deadEpoch)
+  if not deadSd.isNil:
+    releaseSnapMem(deadSd)
+  ok()
 
 proc pinSnapCursor(st: ptr VolumeState, snap: SnapId): Result[SnapData, CowError] {.gcsafe.} =
   if snap.isNil or snap.volId != st.id:
@@ -277,9 +295,8 @@ proc lookupEntryAt(
   let sd = ?pinSnapCursor(st, snap)
   defer:
     unpinSnapshot(st, snap.fSlot, snap.fSnap, sd)
-  var cur = initBorrowedCursor[string, LiveEntry](sd.root)
-  if cur.seek(key) and cur.key() == key:
-    let ent = cur.val()
+  var ent: LiveEntry
+  if tryGetNode(sd.root, key, ent):
     if not outCrc.isNil:
       # The pinned snapshot keeps the block alive, so its header is valid.
       withLock st.lock:
@@ -289,53 +306,26 @@ proc lookupEntryAt(
     return ok((true, ent))
   ok((false, LiveEntry()))
 
-proc lookupAt*(v: Volume, snap: SnapId, key: string): Result[BlockRef, CowError] =
+proc lookupAt*(v: Volume, snap: SnapId, key: CowKey): Result[BlockRef, CowError] =
   ## Looks up `key` as it existed inside frozen MVCC snapshot `snap` in O(log K).
-  let (existed, ent) = ?lookupEntryAt(v, snap, key)
+  let (existed, ent) = ?lookupEntryAt(v, snap, toRawKey(key))
   if not existed:
     return err(volKeyNotFoundSnapErr())
   ok(entryHandle(v.raw.id, ent))
 
-proc lookupAt*(v: Volume, snap: SnapId, key: uint64): Result[BlockRef, CowError] =
-  ## Looks up big-endian `uint64` `key` inside frozen MVCC snapshot `snap`.
-  v.lookupAt(snap, cowKey(key))
-
-proc lookupAt*(v: Volume, snap: SnapId, key: int64): Result[BlockRef, CowError] =
-  ## Looks up signed `int64` `key` inside frozen MVCC snapshot `snap`.
-  v.lookupAt(snap, cowKey(key))
-
-proc existsAt*(v: Volume, snap: SnapId, key: string): Result[bool, CowError] =
+proc existsAt*(v: Volume, snap: SnapId, key: CowKey): Result[bool, CowError] =
   ## Returns whether `key` exists inside frozen MVCC snapshot `snap`. A stale
   ## or released `snap` returns `cowStaleHandle`, never `ok(false)`.
-  ok((?lookupEntryAt(v, snap, key)).existed)
+  ok((?lookupEntryAt(v, snap, toRawKey(key))).existed)
 
-proc existsAt*(v: Volume, snap: SnapId, key: uint64): Result[bool, CowError] =
-  ## Big-endian `uint64` key overload of `existsAt`.
-  v.existsAt(snap, cowKey(key))
-
-proc existsAt*(v: Volume, snap: SnapId, key: int64): Result[bool, CowError] =
-  ## Signed `int64` key overload of `existsAt`.
-  v.existsAt(snap, cowKey(key))
-
-proc statAt*(v: Volume, snap: SnapId, key: string): Result[EntryMeta, CowError] =
+proc statAt*(v: Volume, snap: SnapId, key: CowKey): Result[EntryMeta, CowError] =
   ## Returns the metadata (`BlockRef`, version, size, CRC32C) that `key` had
   ## inside frozen MVCC snapshot `snap`.
   var crc = 0'u32
-  let (existed, ent) = ?lookupEntryAt(v, snap, key, addr crc)
+  let (existed, ent) = ?lookupEntryAt(v, snap, toRawKey(key), addr crc)
   if not existed:
     return err(volKeyNotFoundSnapErr())
-  ok(EntryMeta(
-    handle: entryHandle(v.raw.id, ent), version: ent.version, size: ent.size, crc: crc,
-    bindSeq: ent.bindSeq,
-  ))
-
-proc statAt*(v: Volume, snap: SnapId, key: uint64): Result[EntryMeta, CowError] =
-  ## Big-endian `uint64` key overload of `statAt`.
-  v.statAt(snap, cowKey(key))
-
-proc statAt*(v: Volume, snap: SnapId, key: int64): Result[EntryMeta, CowError] =
-  ## Signed `int64` key overload of `statAt`.
-  v.statAt(snap, cowKey(key))
+  ok(EntryMeta(handle: entryHandle(v.raw.id, ent), version: ent.version, size: ent.size, crc: crc))
 
 proc keysAt*(v: Volume, snap: SnapId): Result[seq[string], CowError] =
   ## Returns all keys inside frozen MVCC snapshot `snap` in sorted byte order.
@@ -402,10 +392,9 @@ proc `=destroy`(obj: VolumeCursorObj) =
 proc checkBounds(c: VolumeCursor) {.inline.} =
   if not c.cur.valid:
     return
-  let k = c.cur.key()
-  if c.bounds.hasStart and k < c.bounds.startKey:
+  if c.bounds.hasStart and c.cur.cmpKey(c.bounds.startKey) < 0:
     c.cur.valid = false
-  elif c.bounds.hasStop and not (k < c.bounds.stopKey):
+  elif c.bounds.hasStop and c.cur.cmpKey(c.bounds.stopKey) >= 0:
     c.cur.valid = false
 
 proc initVolumeCursor(
@@ -592,7 +581,7 @@ proc seek*(c: VolumeCursor, target: string): bool =
       discard c.cur.seekLt(c.bounds.stopKey)
     else:
       if c.cur.seek(target):
-        if c.cur.key() != target:
+        if c.cur.cmpKey(target) != 0:
           discard c.cur.prev()
       else:
         discard c.cur.seekLast()
@@ -653,13 +642,22 @@ proc countRangeAt*(
     withLock v.raw.lock:
       let sd = ?findLiveSnapLocked(v.raw, snap)
       return ok(sd.count)
-  let c = ?v.openCursorAt(snap, startKey = startKey, stopKey = stopKey, reverse = false)
-  defer: c.close()
-  var cnt = 0
-  while c.valid():
-    inc cnt
-    discard c.next()
-  ok(cnt)
+  let st = v.raw
+  retainVolumeRef(st)
+  defer:
+    dropVolumeRef(st)
+  let sd = ?pinSnapCursor(st, snap)
+  defer:
+    unpinSnapshot(st, snap.fSlot, snap.fSnap, sd)
+  ok(
+    countRangeNode(
+      sd.root,
+      hasStart = startKey.isSome,
+      startKey = startKey.get(""),
+      hasStop = stopKey.isSome,
+      stopKey = stopKey.get(""),
+    )
+  )
 
 proc countRangeAt*(
     v: Volume, snap: SnapId, startKey, stopKey: string
@@ -742,10 +740,11 @@ proc visitPinnedBlock(
   ## Runs the unlocked part of a pinned read: verifies the block CRC32C (when
   ## `pin.doVerify`), calls `visitor` with `[offset, offset + len)`, and unpins.
   var corrupt = false
+  var deadHdr: ptr BlockHeader = nil
   try:
     let dp = dataPtr(pin.hdr)
     if pin.doVerify:
-      let actualCrc = crc32(dp, int(pin.hdr.len))
+      let actualCrc = crc32c(dp, int(pin.hdr.len))
       if actualCrc != pin.expectedCrc:
         corrupt = true
     if not corrupt:
@@ -758,7 +757,9 @@ proc visitPinnedBlock(
     withLock st.lock:
       if corrupt:
         inc st.bitRotDetected
-      st.arena.unpinReader(pin.slot, pin.hdr)
+      deadHdr = st.arena.unpinReaderDeferred(pin.slot, pin.hdr)
+    if not deadHdr.isNil:
+      freeHeader(deadHdr)
   if corrupt:
     return err(blockBitRotErr())
   ok()
@@ -787,7 +788,7 @@ proc readView*(
 
 proc readKeyView*(
     v: Volume,
-    key: string,
+    key: CowKey,
     visitor: proc(bytes: openArray[byte]) {.gcsafe, raises: [].},
 ): Result[void, CowError] =
   ## Atomically looks up `key` and pins its block in ONE lock acquisition, then
@@ -795,6 +796,7 @@ proc readKeyView*(
   ## (never returns `cowStaleHandle` under concurrent overwrites).
   if v.raw.isNil:
     return err(volNilErr())
+  let rawKey = toRawKey(key)
   let st = v.raw
   retainVolumeRef(st)
   defer:
@@ -804,7 +806,7 @@ proc readKeyView*(
     if st.closed:
       return err(volClosedErr())
     var ent: LiveEntry
-    if not st.entries.tryGet(key, ent):
+    if not st.entries.tryGet(rawKey, ent):
       return err(volKeyNotFoundErr())
     let h = entryHandle(st.id, ent)
     pin = ?pinBlockLocked(st, h)
@@ -820,25 +822,91 @@ proc readBytes*(v: Volume, h: BlockRef): Result[seq[byte], CowError] =
   )
   ok(outBuf)
 
-proc readBytes*(v: Volume, key: string): Result[seq[byte], CowError] =
-  ## Atomically looks up and reads `key`'s bytes after verifying its CRC32C.
-  ## The lookup and the pin of the block are one critical section, so a
-  ## concurrent overwrite never gives `cowStaleHandle`.
+const SmallReadInlineCap = 256
+  ## Payloads up to 256 bytes are copied into a stack buffer inside the single
+  ## lookup `st.lock` hold (eliminating the second mutex acquire/release for
+  ## `unpinReader` while still running CRC32C strictly outside `st.lock`, and
+  ## without pinning the B-tree root which would force CoW copies on concurrent
+  ## writers).
+
+proc readKeyInlineOrPin(
+    st: ptr VolumeState,
+    key: string,
+    inlineBuf: var array[SmallReadInlineCap, byte],
+    inlineLen: var int,
+    expectedCrc: var uint32,
+    doVerify: var bool,
+    pin: var PinnedBlock,
+): Result[bool, CowError] {.gcsafe.} =
+  ## Returns `ok(true)` when `key`'s payload (<= 256 B) was copied into
+  ## `inlineBuf` under one lock hold, or `ok(false)` with `pin` populated for
+  ## larger payloads to read unlocked via `visitPinnedBlock`.
+  withLock st.lock:
+    if st.closed:
+      return err(volClosedErr())
+    var ent: LiveEntry
+    if not st.entries.tryGet(key, ent):
+      return err(volKeyNotFoundErr())
+    let h = entryHandle(st.id, ent)
+    let hdr = ?st.arena.resolveSlot(h)
+    doVerify = st.verifyOnRead
+    expectedCrc = hdr.crc
+    if hdr.len <= uint32(SmallReadInlineCap):
+      inlineLen = int(hdr.len)
+      if inlineLen > 0:
+        copyMem(addr inlineBuf[0], dataPtr(hdr), inlineLen)
+      return ok(true)
+    pin = ?pinBlockLocked(st, h)
+  ok(false)
+
+proc checkInlineCrc(
+    st: ptr VolumeState,
+    inlineBuf: array[SmallReadInlineCap, byte],
+    inlineLen: int,
+    expectedCrc: uint32,
+    doVerify: bool,
+): Result[void, CowError] {.inline, gcsafe.} =
+  if doVerify:
+    let actualCrc =
+      if inlineLen > 0: crc32c(inlineBuf.toOpenArray(0, inlineLen - 1))
+      else: crc32c(default(array[0, byte]))
+    if actualCrc != expectedCrc:
+      withLock st.lock:
+        inc st.bitRotDetected
+      return err(blockBitRotErr())
+  ok()
+
+proc readBytesImpl(v: Volume, key: string): Result[seq[byte], CowError] =
+  if v.raw.isNil:
+    return err(volNilErr())
+  let st = v.raw
+  retainVolumeRef(st)
+  defer:
+    dropVolumeRef(st)
+  var inlineBuf: array[SmallReadInlineCap, byte]
+  var inlineLen = 0
+  var expectedCrc = 0'u32
+  var doVerify = false
+  var pin: PinnedBlock
+  if ?readKeyInlineOrPin(st, key, inlineBuf, inlineLen, expectedCrc, doVerify, pin):
+    ?checkInlineCrc(st, inlineBuf, inlineLen, expectedCrc, doVerify)
+    var outBuf = newSeq[byte](inlineLen)
+    if inlineLen > 0:
+      copyMem(addr outBuf[0], addr inlineBuf[0], inlineLen)
+    return ok(outBuf)
   var outBuf: seq[byte]
-  ?v.readKeyView(
-    key,
+  ?visitPinnedBlock(
+    st, pin, 0'u32, pin.hdr.len,
     proc(bytes: openArray[byte]) {.gcsafe, raises: [].} =
       outBuf = @bytes,
   )
   ok(outBuf)
 
-proc readBytes*(v: Volume, key: uint64): Result[seq[byte], CowError] =
-  ## Atomically looks up and reads big-endian `uint64` `key`'s bytes.
-  v.readBytes(cowKey(key))
-
-proc readBytes*(v: Volume, key: int64): Result[seq[byte], CowError] =
-  ## Atomically looks up and reads signed `int64` `key`'s bytes.
-  v.readBytes(cowKey(key))
+proc readBytes*(v: Volume, key: CowKey): Result[seq[byte], CowError] =
+  ## Atomically looks up and reads `key`'s bytes after verifying its CRC32C.
+  ## The lookup and the pin (or small-payload copy) are one critical section,
+  ## so a concurrent overwrite never gives `cowStaleHandle`.
+  readBytesImpl(v, toRawKey(key))
 
 proc readString*(v: Volume, h: BlockRef): Result[string, CowError] =
   ## Reads `h` as raw string bytes after verifying its CRC32C (single copy).
@@ -850,37 +918,41 @@ proc readString*(v: Volume, h: BlockRef): Result[string, CowError] =
   )
   ok(outStr)
 
-proc readString*(v: Volume, key: string): Result[string, CowError] =
-  ## Atomically looks up and reads `key` as a string after verifying its CRC32C (single copy).
+proc readStringImpl(v: Volume, key: string): Result[string, CowError] =
+  if v.raw.isNil:
+    return err(volNilErr())
+  let st = v.raw
+  retainVolumeRef(st)
+  defer:
+    dropVolumeRef(st)
+  var inlineBuf: array[SmallReadInlineCap, byte]
+  var inlineLen = 0
+  var expectedCrc = 0'u32
+  var doVerify = false
+  var pin: PinnedBlock
+  if ?readKeyInlineOrPin(st, key, inlineBuf, inlineLen, expectedCrc, doVerify, pin):
+    ?checkInlineCrc(st, inlineBuf, inlineLen, expectedCrc, doVerify)
+    var outStr = newString(inlineLen)
+    if inlineLen > 0:
+      copyMem(addr outStr[0], addr inlineBuf[0], inlineLen)
+    return ok(outStr)
   var outStr: string
-  ?v.readKeyView(
-    key,
+  ?visitPinnedBlock(
+    st, pin, 0'u32, pin.hdr.len,
     proc(bytes: openArray[byte]) {.gcsafe, raises: [].} =
       outStr = cowString(bytes),
   )
   ok(outStr)
 
-proc readString*(v: Volume, key: uint64): Result[string, CowError] =
-  ## Atomically looks up and reads big-endian `uint64` `key` as a string.
-  v.readString(cowKey(key))
+proc readString*(v: Volume, key: CowKey): Result[string, CowError] =
+  ## Atomically looks up and reads `key` as a string after verifying its CRC32C (single copy).
+  readStringImpl(v, toRawKey(key))
 
-proc readString*(v: Volume, key: int64): Result[string, CowError] =
-  ## Atomically looks up and reads signed `int64` `key` as a string.
-  v.readString(cowKey(key))
-
-proc get*(v: Volume, key: string): Result[string, CowError] =
+proc get*(v: Volume, key: CowKey): Result[string, CowError] =
   ## Returns the value of `key` as a `string`: the bytes that `put(key, ...)`
   ## stored, after the CRC32C check. A missing key gives `cowNotFound`. It
   ## is `readString(key)`, the read that pairs with `put`.
-  v.readString(key)
-
-proc get*(v: Volume, key: uint64): Result[string, CowError] =
-  ## `get` under the big-endian `uint64` key `cowKey(key)`.
-  v.readString(cowKey(key))
-
-proc get*(v: Volume, key: int64): Result[string, CowError] =
-  ## `get` under the signed `int64` key `cowKey(key)`.
-  v.readString(cowKey(key))
+  readStringImpl(v, toRawKey(key))
 
 proc podFromSlot[T](src: ptr byte): T {.inline, gcsafe, raises: [].} =
   ## Copies POD bytes into `result` safely for both fixed-size arrays / `distinct`
@@ -947,32 +1019,21 @@ template readPodViaKeyView(T: typedesc, callExpr: untyped): untyped =
   else:
     ok(podFromSlot[T](addr slot[0]))
 
-proc readVal*[T](v: Volume, key: string): Result[T, CowError] =
+proc readVal*[T](v: Volume, key: CowKey): Result[T, CowError] =
   ## Atomically looks up `key` and reads a POD value (see `validatePodType`)
   ## without TOCTOU `cowStaleHandle` races under concurrent overwrites.
-  template invoke(cb: untyped): untyped = v.readKeyView(key, cb)
+  let rawKey = toRawKey(key)
+  template invoke(cb: untyped): untyped = v.readKeyView(rawKey, cb)
   readPodViaKeyView(T, invoke)
-
-proc readVal*[T](v: Volume, key: uint64): Result[T, CowError] =
-  ## Atomically looks up big-endian `uint64` `key` and reads a POD value.
-  readVal[T](v, cowKey(key))
-
-proc readVal*[T](v: Volume, key: int64): Result[T, CowError] =
-  ## Atomically looks up signed `int64` `key` and reads a POD value.
-  readVal[T](v, cowKey(key))
 
 # Snapshot-pinned reads (`*At`): the snapshot stays pinned until the block is pinned.
 
-proc readKeyViewAt*(
+proc readKeyViewAtImpl(
     v: Volume,
     snap: SnapId,
     key: string,
     visitor: proc(bytes: openArray[byte]) {.gcsafe, raises: [].},
 ): Result[void, CowError] =
-  ## Looks up `key` inside frozen MVCC snapshot `snap` and pins its block
-  ## while the snapshot is pinned (so a concurrent `releaseSnapshot` cannot
-  ## make the read fail), then verifies CRC32C and calls `visitor` zero-copy
-  ## outside the volume lock.
   if v.raw.isNil:
     return err(volNilErr())
   let st = v.raw
@@ -982,18 +1043,52 @@ proc readKeyViewAt*(
   let sd = ?pinSnapCursor(st, snap)
   defer:
     unpinSnapshot(st, snap.fSlot, snap.fSnap, sd)
-  var cur = initBorrowedCursor[string, LiveEntry](sd.root)
-  if not (cur.seek(key) and cur.key() == key):
+  var ent: LiveEntry
+  if not tryGetNode(sd.root, key, ent):
     return err(volKeyNotFoundSnapErr())
-  let ent = cur.val()
+  var inlineBuf: array[SmallReadInlineCap, byte]
+  var inlineLen = 0
+  var expectedCrc = 0'u32
+  var doVerify = false
+  var inlined = false
   var pin: PinnedBlock
   withLock st.lock:
     if st.closed:
       return err(volClosedErr())
-    pin = ?pinBlockLocked(st, entryHandle(st.id, ent))
+    let h = entryHandle(st.id, ent)
+    let hdr = ?st.arena.resolveSlot(h)
+    doVerify = st.verifyOnRead
+    expectedCrc = hdr.crc
+    if hdr.len <= uint32(SmallReadInlineCap):
+      inlineLen = int(hdr.len)
+      if inlineLen > 0:
+        copyMem(addr inlineBuf[0], dataPtr(hdr), inlineLen)
+      inlined = true
+    else:
+      pin = ?pinBlockLocked(st, h)
+  if inlined:
+    ?checkInlineCrc(st, inlineBuf, inlineLen, expectedCrc, doVerify)
+    if inlineLen == 0:
+      var empty: array[0, byte]
+      visitor(empty)
+    else:
+      visitor(inlineBuf.toOpenArray(0, inlineLen - 1))
+    return ok()
   visitPinnedBlock(st, pin, 0'u32, pin.hdr.len, visitor)
 
-proc readBytesAt*(v: Volume, snap: SnapId, key: string): Result[seq[byte], CowError] =
+proc readKeyViewAt*(
+    v: Volume,
+    snap: SnapId,
+    key: CowKey,
+    visitor: proc(bytes: openArray[byte]) {.gcsafe, raises: [].},
+): Result[void, CowError] =
+  ## Looks up `key` inside frozen MVCC snapshot `snap` and pins its block
+  ## while the snapshot is pinned (so a concurrent `releaseSnapshot` cannot
+  ## make the read fail), then verifies CRC32C and calls `visitor` zero-copy
+  ## outside the volume lock.
+  readKeyViewAtImpl(v, snap, toRawKey(key), visitor)
+
+proc readBytesAt*(v: Volume, snap: SnapId, key: CowKey): Result[seq[byte], CowError] =
   ## Reads `key`'s bytes as they were inside frozen MVCC snapshot `snap`.
   var outBuf: seq[byte]
   ?v.readKeyViewAt(
@@ -1004,15 +1099,7 @@ proc readBytesAt*(v: Volume, snap: SnapId, key: string): Result[seq[byte], CowEr
   )
   ok(outBuf)
 
-proc readBytesAt*(v: Volume, snap: SnapId, key: uint64): Result[seq[byte], CowError] =
-  ## Big-endian `uint64` key overload of `readBytesAt`.
-  v.readBytesAt(snap, cowKey(key))
-
-proc readBytesAt*(v: Volume, snap: SnapId, key: int64): Result[seq[byte], CowError] =
-  ## Signed `int64` key overload of `readBytesAt`.
-  v.readBytesAt(snap, cowKey(key))
-
-proc readStringAt*(v: Volume, snap: SnapId, key: string): Result[string, CowError] =
+proc readStringAt*(v: Volume, snap: SnapId, key: CowKey): Result[string, CowError] =
   ## Reads `key` as a string as it was inside frozen MVCC snapshot `snap`.
   var outStr: string
   ?v.readKeyViewAt(
@@ -1023,40 +1110,17 @@ proc readStringAt*(v: Volume, snap: SnapId, key: string): Result[string, CowErro
   )
   ok(outStr)
 
-proc readStringAt*(v: Volume, snap: SnapId, key: uint64): Result[string, CowError] =
-  ## Big-endian `uint64` key overload of `readStringAt`.
-  v.readStringAt(snap, cowKey(key))
-
-proc readStringAt*(v: Volume, snap: SnapId, key: int64): Result[string, CowError] =
-  ## Signed `int64` key overload of `readStringAt`.
-  v.readStringAt(snap, cowKey(key))
-
-proc getAt*(v: Volume, snap: SnapId, key: string): Result[string, CowError] =
+proc getAt*(v: Volume, snap: SnapId, key: CowKey): Result[string, CowError] =
   ## Returns the value that `key` had in the frozen MVCC snapshot `snap`, as
   ## a `string`. It is `readStringAt(snap, key)`.
   v.readStringAt(snap, key)
 
-proc getAt*(v: Volume, snap: SnapId, key: uint64): Result[string, CowError] =
-  ## `getAt` under the big-endian `uint64` key `cowKey(key)`.
-  v.readStringAt(snap, cowKey(key))
-
-proc getAt*(v: Volume, snap: SnapId, key: int64): Result[string, CowError] =
-  ## `getAt` under the signed `int64` key `cowKey(key)`.
-  v.readStringAt(snap, cowKey(key))
-
-proc readValAt*[T](v: Volume, snap: SnapId, key: string): Result[T, CowError] =
+proc readValAt*[T](v: Volume, snap: SnapId, key: CowKey): Result[T, CowError] =
   ## Reads a POD value (see `validatePodType`) that `key` had inside frozen
   ## MVCC snapshot `snap`.
-  template invoke(cb: untyped): untyped = v.readKeyViewAt(snap, key, cb)
+  let rawKey = toRawKey(key)
+  template invoke(cb: untyped): untyped = v.readKeyViewAt(snap, rawKey, cb)
   readPodViaKeyView(T, invoke)
-
-proc readValAt*[T](v: Volume, snap: SnapId, key: uint64): Result[T, CowError] =
-  ## Big-endian `uint64` key overload of `readValAt`.
-  readValAt[T](v, snap, cowKey(key))
-
-proc readValAt*[T](v: Volume, snap: SnapId, key: int64): Result[T, CowError] =
-  ## Signed `int64` key overload of `readValAt`.
-  readValAt[T](v, snap, cowKey(key))
 
 # Handle-only convenience reads (auto-resolve `h.volId` across OS threads)
 
@@ -1081,4 +1145,92 @@ proc readVal*[T](h: BlockRef): Result[T, CowError] =
   if vr.isErr:
     return cowErrResult[T](vr.error)
   readVal[T](vr.value, h)
+
+# Snapshot-consistent value range/prefix scans (eliminates scanRange -> cowStaleHandle TOCTOU)
+
+proc scanRangeBytes*(
+    v: Volume,
+    startKey = Opt.none(string),
+    stopKey = Opt.none(string),
+    reverse = false,
+    limit = 0,
+): Result[seq[tuple[key: string, val: seq[byte]]], CowError] =
+  ## Returns `(key, bytes)` pairs in half-open byte range `[startKey, stopKey)`
+  ## read atomically from a single pinned MVCC snapshot, avoiding TOCTOU
+  ## `cowStaleHandle` errors under concurrent overwrites or deletes.
+  if v.raw.isNil:
+    return err(volNilErr())
+  if limit < 0:
+    return err(negativeScanLimitErr())
+  let cur = ?v.openCursor(startKey = startKey, stopKey = stopKey, reverse = reverse)
+  defer:
+    cur.close()
+  var outItems: seq[tuple[key: string, val: seq[byte]]]
+  while cur.valid():
+    let k = cur.key()
+    let data = ?v.readBytes(cur.handle())
+    outItems.add((k, data))
+    if limit > 0 and outItems.len >= limit:
+      break
+    discard cur.next()
+  ok(outItems)
+
+proc scanRangeBytes*(
+    v: Volume,
+    startKey, stopKey: string,
+    reverse = false,
+    limit = 0,
+): Result[seq[tuple[key: string, val: seq[byte]]], CowError] =
+  ## Snapshot-consistent bounded `[startKey, stopKey)` value scan returning bytes.
+  v.scanRangeBytes(Opt.some(startKey), Opt.some(stopKey), reverse = reverse, limit = limit)
+
+proc scanPrefixBytes*(
+    v: Volume, prefix: string, reverse = false, limit = 0
+): Result[seq[tuple[key: string, val: seq[byte]]], CowError] =
+  ## Snapshot-consistent prefix value scan returning bytes.
+  let (startKey, stopKey) = prefixOptBounds(prefix)
+  v.scanRangeBytes(startKey = startKey, stopKey = stopKey, reverse = reverse, limit = limit)
+
+proc scanRangeStrings*(
+    v: Volume,
+    startKey = Opt.none(string),
+    stopKey = Opt.none(string),
+    reverse = false,
+    limit = 0,
+): Result[seq[tuple[key: string, val: string]], CowError] =
+  ## Returns `(key, string)` pairs in half-open byte range `[startKey, stopKey)`
+  ## read atomically from a single pinned MVCC snapshot, avoiding TOCTOU
+  ## `cowStaleHandle` errors under concurrent overwrites or deletes.
+  if v.raw.isNil:
+    return err(volNilErr())
+  if limit < 0:
+    return err(negativeScanLimitErr())
+  let cur = ?v.openCursor(startKey = startKey, stopKey = stopKey, reverse = reverse)
+  defer:
+    cur.close()
+  var outItems: seq[tuple[key: string, val: string]]
+  while cur.valid():
+    let k = cur.key()
+    let data = ?v.readString(cur.handle())
+    outItems.add((k, data))
+    if limit > 0 and outItems.len >= limit:
+      break
+    discard cur.next()
+  ok(outItems)
+
+proc scanRangeStrings*(
+    v: Volume,
+    startKey, stopKey: string,
+    reverse = false,
+    limit = 0,
+): Result[seq[tuple[key: string, val: string]], CowError] =
+  ## Snapshot-consistent bounded `[startKey, stopKey)` value scan returning strings.
+  v.scanRangeStrings(Opt.some(startKey), Opt.some(stopKey), reverse = reverse, limit = limit)
+
+proc scanPrefixStrings*(
+    v: Volume, prefix: string, reverse = false, limit = 0
+): Result[seq[tuple[key: string, val: string]], CowError] =
+  ## Snapshot-consistent prefix value scan returning strings.
+  let (startKey, stopKey) = prefixOptBounds(prefix)
+  v.scanRangeStrings(startKey = startKey, stopKey = stopKey, reverse = reverse, limit = limit)
 

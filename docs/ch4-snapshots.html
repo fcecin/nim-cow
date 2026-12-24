@@ -163,8 +163,9 @@ market: 09</code></pre>
       <h2 id="guarding-updates-with-versions">Guarding updates with versions</h2>
 
       <p>
-        Every key in a volume tracks a monotonic version number that increments on every write. Calling
-        <code>vol.stat("eggs").get().version</code> reads that current version.
+        Every key in a volume carries a volume-wide monotonic revision number that advances on every write and is
+        persisted across compactions and reopens — so it never resets to <code>1</code> after a key is deleted and
+        recreated. Calling <code>vol.stat("eggs").get().version</code> reads that current revision.
       </p>
 
       <p>
@@ -216,8 +217,9 @@ final eggs: 14</code></pre>
         If another writer changes a read key before commit, <code>withTx</code> discards the staged writes and
         retries the block on a fresh snapshot up to <code>maxRetries</code> times (default <code>16</code>, after
         which it raises <code>CowException</code> with <code>cowVersionMismatch</code>). Keep two boundaries in
-        mind: <code>withTx</code> validates point reads on raw <code>Volume</code> keys (not range-scan
-        predicates), and the body of a transaction may run more than once, so keep external side effects outside
+        mind: <code>withTx</code> validates point reads on raw <code>Volume</code> keys and typed
+        <code>Collection[T]</code> records (Chapter 6 shows multi-collection transactions), not range-scan
+        predicates; and the body of a transaction may run more than once, so keep external side effects outside
         the block until it commits.
       </p>
 
@@ -264,7 +266,7 @@ order: 9</code></pre>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/diagrams.js?v=38504fce"></script>
     <script src="assets/book.js?v=ecbcc2bc"></script>
   </body>
 </html>

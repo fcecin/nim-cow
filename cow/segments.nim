@@ -38,8 +38,6 @@ const
   SegIdxMagic* = [byte('C'), byte('I'), byte('D'), byte('X')]
   SegMetaMagic* = [byte('C'), byte('M'), byte('E'), byte('T')]
   SegFormatVersion* = 1'u32
-  DirtyRingCap = 64
-    ## Recent dirty appends that a store keeps for `onBeforeAppend` checks.
   SegHeaderSlotSize* = 28
     ## One `.dat` header slot is `[4B "CSEG"][4B version][4B flags]
     ## [8B unique incarnation][4B tailTruncCount][4B headerCrc of slot bytes 0..23]`.
@@ -157,6 +155,8 @@ type
 
   ReadFdBox = object
     segId: uint64
+    isIdx: bool    # false = `.dat`, true = `.idx`
+    cachedSize: int64
     file: OsFile
     refs: int      # 1 while cached in `readFds`, +1 per concurrent unlocked reader
     detached: bool # true once evicted, dropped, or closed
@@ -204,7 +204,7 @@ type
     ## Every callback runs **outside** the store's internal lock, so hooks may
     ## freely invoke `s.syncSegment()`, `s.dropSegment()`, `s.sealIndex()`,
     ## `s.totalBytes()`, `s.listSegments()`, etc. without deadlocking. Compose
-    ## multiple independent policies with `SegmentMux` (`cow/hooks.nim`).
+    ## multiple hooks with `chainSegmentHooks` (`cow/hooks.nim`).
     ##
     ## Threading contract: if `onClose` joins a background worker thread owned
     ## by the hook, that worker thread must exit by dropping its handle copy
@@ -246,16 +246,20 @@ type
     hasUnsyncedDropUnlink: bool
     inFlightAppendSegId: uint64
     inFlightAppendTargetSize: uint64
+    repairPrevIdent: SegIdentity
+      ## Identity the `.dat` header of `inFlightAppendSegId` may still show
+      ## while a POSIX tail repair writes the incremented header slot.
     poisonedSegs: CVec[uint64]
     pendingDrops: CVec[uint64]
-    metaDirSynced: bool ## `false` after a `deleteMeta` unlink until a directory sync succeeds.
-    dirtyEpoch: uint64 ## Count of appends that left their segment not synced.
-    dirtyRing: array[DirtyRingCap, uint64] ## `dirtyRing[e mod DirtyRingCap]` is the segment of dirty append `e`.
+    metaDirSynced: bool ## `false` after an open, a `writeMeta` rename, or a `deleteMeta` unlink until a directory sync succeeds.
+    syncEachAppend: bool ## `true` when opened with `durSync`. Set once at open.
     readOnly: bool ## Set once at open; never changes.
     verifyExternalChanges: bool
+    verifyIndexesOnOpen: bool
     targetSegmentBytes: uint64 ## `appendAuto` rotation size. Set once at open (never `0`).
     sealOnRotate: bool ## `appendAuto` seals a full segment. Set once at open.
     readFds: CVec[ptr ReadFdBox] # Tiny LRU capped at maxOpenReadFds
+    readFdEpoch: uint64 ## Bumped when a drop, re-seal, or scan detaches cached read descriptors.
     maxOpenReadFds: int
     activeReads: int
     activeIters: int
@@ -270,8 +274,9 @@ type
     ramData: CVec[RamSegEntry]
     ramIdx: CVec[RamSegEntry]
     ramMeta: CVec[RamMetaEntry]
-    # Monotonic in-memory metadata epoch
+    # Monotonic in-memory metadata epochs
     nextDatEpoch: uint64
+    segChangeEpoch: Atomic[uint64] ## Bumped on drop, shrink, tail repair, refresh, or close (fast cursor check).
     hooks: SegmentHooks
 
 static:
@@ -344,8 +349,8 @@ func isEmpty*(h: SegmentHooks): bool {.inline.} =
     h.onClose.isNil and h.onDestroy.isNil
 
 proc destroy*(h: var SegmentHooks) {.inline, gcsafe.} =
-  ## Idempotently destroys an unconsumed `SegmentHooks` (e.g. a `mux.toHooks()`
-  ## or `chainSegmentHooks(...)` value aborted before calling `openSegmentStore`).
+  ## Idempotently destroys an unconsumed `SegmentHooks` (e.g. a
+  ## `chainSegmentHooks(...)` value aborted before calling `openSegmentStore`).
   let d = h.onDestroy
   let c = h.ctx
   h = default(SegmentHooks)

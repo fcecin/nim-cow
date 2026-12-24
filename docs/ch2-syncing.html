@@ -55,7 +55,8 @@
       <p>
         A disk volume starts in the <code>durSync</code> mode of Chapter 1: each write reaches disk before the
         call returns, and the volume automatically compacts <code>wal.cow</code> into <code>snapshot.cow</code>
-        once the log grows past 16 MiB. To trade some of that safety for speed, pick another mode in a
+        once the log grows past <code>max(16 MiB, 2 × estimated snapshot size)</code> (set
+        <code>autoCompactRatio: 0</code> for a strict 16 MiB limit). To trade some of that safety for speed, pick another mode in a
         <code>VolumeConfig</code>, the optional third argument of <code>withVolume</code>:
       </p>
 
@@ -86,7 +87,7 @@
         <li>
           <code>autoCompactWalBytes: 64 * 1024</code> watches the size of <code>wal.cow</code> after each sync
           and writes a fresh <code>snapshot.cow</code> once <code>wal.cow</code> reaches
-          <code>max(autoCompactWalBytes, liveBytes * autoCompactRatio)</code> (the default ratio is 2, and
+          <code>max(autoCompactWalBytes, estimatedSnapshotBytes * autoCompactRatio)</code> (the default ratio is 2, and
           <code>autoCompactRatio: 0</code> enforces a strict byte cap regardless of live data size). If a
           compaction fails, the sync still succeeds, and the volume tries again after <code>wal.cow</code> grows
           by another <code>autoCompactWalBytes</code>.
@@ -94,10 +95,11 @@
       </ul>
 
       <p>
-        In the program below, <code>wipeVolumeDir("harvest")</code> acquires <code>./harvest/.lock</code> first
-        and clears only <code>nim-cow</code>'s own files (<code>snapshot.cow</code>, <code>wal.cow</code>, and
-        temporary files) without touching unrelated files, so re-running the example always starts from a clean
-        folder. Deleting data is always a separate statement like this one, never an option of an open call.
+        In the program below, <code>wipeVolumeDir("harvest").get()</code> (calling <code>.get()</code> unwraps
+        the core <code>Result</code>) acquires <code>./harvest/.lock</code> first and clears only
+        <code>nim-cow</code>'s own files (<code>snapshot.cow</code>, <code>wal.cow</code>, and temporary files)
+        without touching unrelated files, so re-running the example always starts from a clean folder. Deleting
+        data is always a separate statement like this one, never an option of an open call.
       </p>
 
       <pre><code>import cow/sugar
@@ -258,7 +260,7 @@ market: 6</code></pre>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/diagrams.js?v=38504fce"></script>
     <script src="assets/book.js?v=ecbcc2bc"></script>
   </body>
 </html>

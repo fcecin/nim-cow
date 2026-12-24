@@ -566,12 +566,14 @@ suite "RFC 8949 CBOR codec":
     let rawRec = v.readBytes(encodeTuple("shapes", "d", "a")).get()
     check cowCborToJson(rawRec).get()["radius"].getFloat == 2.0
     let cat = cowCborToJson(v.readBytes(encodeTuple("shapes", "m")).get()).get()
-    check cat["formatVer"].getInt == 1
+    check cat["formatVer"].getInt == 2
     check cat["entries"][0]["name"].getStr == "by_kind"
-    v.put(encodeTuple("future", "m"), cbMap([("formatVer", cowEncode(99'u32))])).get()
-    check openCollection[CbShape](v, "future").error.kind == cowUnsupportedFormat
-    check openCollection[CbShape](v, "future", autoSyncIndexes = true).error.kind == cowUnsupportedFormat
-    check openCollection[CbShape](v, "future", readOnly = true).error.kind == cowUnsupportedFormat
+    for badVer in [1'u32, 99'u32]:
+      let ns = "ver_" & $badVer
+      v.put(encodeTuple(ns, "m"), cbMap([("formatVer", cowEncode(badVer))])).get()
+      check openCollection[CbShape](v, ns).error.kind == cowUnsupportedFormat
+      check openCollection[CbShape](v, ns, autoSyncIndexes = true).error.kind == cowUnsupportedFormat
+      check openCollection[CbShape](v, ns, readOnly = true).error.kind == cowUnsupportedFormat
 
   test "inheritable non-RootObj types get valid m_type RTTI, and pure inheritable types are untouched":
     var child = cowDecode[PrivInhChild](cowEncode(makePrivInhChild(42, "alpha"))).get()

@@ -29,7 +29,7 @@
       <div class="part-break" id="part-3">
         <p class="part-num">Part III</p>
         <p class="part-title">Systems and production</p>
-        <p class="part-summary">Non-raising Result APIs, zero-copy binary reads, object serialization, staged writes, quotas, live hook pipelines, failure guards, chaos verification, and replication.</p>
+        <p class="part-summary">Non-raising Result APIs, zero-copy binary reads, object serialization, quotas, hook chains, failure guards, chaos verification, and replication.</p>
       </div>
 
       <div class="chapter-break" id="ch-8">
@@ -119,10 +119,10 @@ else:
         Plain fixed-size Nim objects with no heap strings or sequences (such as
         <code>Tally</code> below) can be stored as raw host-native POD bytes with zero serialization overhead via
         <code>vol.putVal</code> and read back with <code>vol.readVal(1'u64, Tally)</code> (passing the type last
-        enables method-call syntax, equivalent to <code>readVal[Tally](vol, 1'u64)</code>). <code>putVal</code> and <code>readVal</code> reject pointers,
-        <code>cstring</code>, and OS handles at compile time, and store raw host-ABI memory; use
-        <code>cowEncode</code> / <code>putEncoded</code> below whenever records must be portable across
-        architectures or evolve over time.
+        enables method-call syntax, equivalent to <code>readVal[Tally](vol, 1'u64)</code>). <code>putVal</code>
+        and <code>readVal</code> reject pointers, <code>cstring</code>, OS handles, and inheritable objects at
+        compile time, and store raw host-ABI memory; use <code>cowEncode</code> / <code>putEncoded</code> below
+        whenever records must be portable across architectures or evolve over time.
       </p>
 
       <p>
@@ -172,12 +172,15 @@ zero-copy bytes: 10</code></pre>
         you want to store an ordinary Nim object containing strings, sequences, or nested fields under a single
         key without opening a full <code>Collection[T]</code>, call <code>cowEncode(note)</code> (or fallible
         <code>cowEncodeResult(note)</code> to enforce a byte budget and return <code>Result</code> errors instead
-        of asserting on pathological inputs) to serialize <code>note</code> into portable RFC 8949 CBOR
-        bytes, <code>cowInspectObject(raw)</code> to list its stored field names offline without the original Nim
-        type definition, and <code>cowDecode[HarvestNote](raw).get()</code> to decode it back.
-        <code>cowCborToDiag(raw)</code> renders the record in RFC 8949 diagnostic notation (while
-        <code>cowCborToJson</code> returns a <code>std/json</code> node), and any standard CBOR library can decode
-        the same bytes.
+        of asserting on pathological inputs) to serialize <code>note</code> into portable RFC 8949 CBOR bytes,
+        and <code>cowDecode[HarvestNote](raw).get()</code> to decode it back.
+      </p>
+
+      <p>
+        To inspect stored bytes offline without the original Nim type definition, call
+        <code>cowInspectObject(raw)</code> to list field names, <code>cowCborToDiag(raw)</code> to render RFC
+        8949 diagnostic notation, or <code>cowCborToJson(raw)</code> for a <code>std/json</code> node. Any
+        standard CBOR library can decode the same bytes.
       </p>
 
       <pre><code>import cow/sugar
@@ -211,70 +214,39 @@ as CBOR: {"season": "autumn-2061", "baskets": [12, 18, 9]}
 season: autumn-2061
 baskets: @[12, 18, 9]</code></pre>
 
-      <h2 id="zero-copy-staged-writes">Zero-copy staged writes</h2>
+      <h2 id="validating-before-publishing">Validating before publishing</h2>
 
       <p>
-        A CRC32C checksum verifies that bytes arrived uncorrupted; it cannot tell you that four-hundred-degree milk
-        is nonsense. When receiving an incoming payload that must be inspected before publishing,
-        <code>vol.alloc(data)</code> allocates a temporary scratch block directly in C memory and returns a
-        <code>BlockRef</code> handle without adding a key or touching the WAL.
-      </p>
-
-      <p>
-        Inspect the staged bytes in place via <code>vol.readView</code>. If validation passes,
-        <code>vol.link(h, key)</code> promotes that block into the live map with zero byte copy (releasing the
-        scratch pin and queueing a WAL entry so you do not call <code>release</code> afterward). If validation
-        fails, <code>vol.release(h)</code> frees the scratch block cleanly without ever making it visible to
-        readers.
+        A CRC32C checksum verifies that bytes arrived uncorrupted; it cannot tell you that 400 °C milk
+        is nonsense. Validate incoming payloads in ordinary Nim memory before touching the volume, then call
+        <code>vol.putRef(key, payload)</code> to commit and immediately receive the new <code>BlockRef</code>
+        handle — ready to share via <code>vol.clone</code> or inspect zero-copy via <code>vol.readView</code>
+        without a second lookup. Rejected payloads never allocate an arena slot, touch the WAL, or become visible
+        to readers.
       </p>
 
       <pre><code>import cow/sugar
 
-proc stageAndCheck(vol: Volume, key, payload: string) =
-  let h = vol.alloc(payload).get()
-  var valid = false
-  vol.readView(
-    h,
-    proc(raw: openArray[byte]) {.gcsafe, raises: [].} =
-      valid = cowString(raw) == "milk: 4C"
-  ).get()
-  if valid:
-    discard vol.link(h, key).get()
-  else:
-    vol.release(h).get()
+proc checkAndPublish(vol: Volume, key, payload: string): Result[BlockRef, CowError] =
+  if payload != "milk: 4C":
+    return err(CowError(kind: cowInvalidArg, msg: "impossible milk temperature"))
+  vol.putRef(key, payload)
 
 withMemoryVolume(vol):
-  stageAndCheck(vol, "delivery:1", "milk: 4C")
-  stageAndCheck(vol, "delivery:2", "milk: 400C")
-
-  echo "delivery:1 = ", vol["delivery:1"]
+  let h1 = checkAndPublish(vol, "delivery:1", "milk: 4C").get()
+  let bad = checkAndPublish(vol, "delivery:2", "milk: 400C")
+  echo "rejected 400C: ", bad.isErr and bad.error.kind == cowInvalidArg
+  echo "delivery:1 = ", vol.readString(h1).get()
   echo "live keys: ", vol.len</code></pre>
 
       <p>
-        Save the program as <code>barn_staging.nim</code> and run <code>nim c -r barn_staging.nim</code>. The
+        Save the program as <code>barn_validate.nim</code> and run <code>nim c -r barn_validate.nim</code>. The
         program prints:
       </p>
 
-      <pre class="output"><code>delivery:1 = milk: 4C
+      <pre class="output"><code>rejected 400C: true
+delivery:1 = milk: 4C
 live keys: 1</code></pre>
-
-      <figure class="tv" id="staging-tv" aria-label="Animated diagram of zero-copy staged writes with alloc, readView, link, and release">
-        <div class="story-bars" id="staging-bars">
-          <div class="story-bar" data-beat="0" title="vol.alloc() scratch block"></div>
-          <div class="story-bar" data-beat="1" title="Inspect with readView"></div>
-          <div class="story-bar" data-beat="2" title="link() or release()"></div>
-          <div class="story-bar" data-beat="3" title="Final live map state"></div>
-        </div>
-        <svg id="staging-svg" viewBox="0 0 608 208" role="img" aria-label="Scratch block in C memory promoting into live Volume map or releasing"></svg>
-        <div class="tv-foot">
-          <figcaption id="staging-caption"></figcaption>
-          <label class="tv-switch">
-            <input type="checkbox" id="staging-mode" />
-            <span class="tv-switch-track" aria-hidden="true"></span>
-            <span>400C reading</span>
-          </label>
-        </div>
-      </figure>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
@@ -294,7 +266,7 @@ live keys: 1</code></pre>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/diagrams.js?v=38504fce"></script>
     <script src="assets/book.js?v=ecbcc2bc"></script>
   </body>
 </html>

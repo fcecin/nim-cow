@@ -32,6 +32,65 @@
         <p class="part-summary">Release history for <code>nim-cow</code> and this guide.</p>
       </div>
 
+      <h2 id="v0-2-0">0.2.0</h2>
+      <p class="ver-meta">2026-12-24 · Multi-collection transactions, O(log N) counts, and format v2</p>
+
+      <p>
+        Architectural hardening and API consolidation release (breaking pre-1.0 API and format changes from
+        <code>0.1.0</code>).
+      </p>
+
+      <ul>
+        <li>
+          <strong>Multi-collection <code>VolumeTx</code> &amp; point-key unique indexes (<code>cow/index</code>):</strong>
+          all <code>Collection[T]</code> writes now compose on <code>VolumeTx</code> (<code>get</code>,
+          <code>exists</code>, <code>put</code>, <code>del</code>, <code>nextSequence</code>, <code>insert</code>)
+          so updates across multiple collections and raw <code>Volume</code> keys commit in one WAL frame and one
+          <code>fsync</code>. Unique secondary indexes use point keys <code>(ns, "i", idx, gen, value) -&gt; pk</code>
+          that coalesce cleanly into multi-writer group commit.
+        </li>
+        <li>
+          <strong>O(log N) range and collection counts:</strong>
+          B-tree nodes maintain exact subtree counts, making <code>Volume.countRange</code>,
+          <code>Volume.countPrefix</code>, <code>Collection.count()</code>, <code>countExact</code>,
+          <code>countPrefix</code>, and <code>countRange</code> run in O(log N) instead of walking matching keys.
+        </li>
+        <li>
+          <strong>API and durability cleanup:</strong>
+          removed <code>alloc</code>/<code>link</code>/<code>release</code>, <code>putIfEntry</code>,
+          <code>Volume.len</code>, and <code>VolumeMux</code>/<code>SegmentMux</code>/<code>syncOnRotate</code>
+          (replaced by static <code>chainVolumeHooks</code>/<code>chainSegmentHooks</code> and unified
+          <code>SegmentStore</code> <code>durBuffered</code>/<code>durSync</code> durability); moved
+          <code>cow/btree</code> private; unified <code>CowKey = string | uint64</code> (signed integers use
+          explicit <code>cowKey(i)</code>); made <code>exists</code> return <code>Result[bool, CowError]</code>;
+          and made <code>iterRecords</code> strictly read-only with explicit <code>recoverSegment</code> and
+          <code>recoverSegmentStore</code>.
+        </li>
+        <li>
+          <strong>Persisted monotonic versions, full RAM quotas, and clean-close restarts:</strong>
+          <code>putIfVersion</code> now uses volume-wide persisted monotonic revisions (<code>modRev</code>),
+          <code>maxBytes</code> caps total <code>estimatedRamBytes</code> (including B-tree nodes, WAL frame index,
+          and <code>durManual</code> buffers), clean <code>Volume</code> closes stamp
+          <code>clean=&lt;walSize&gt;,&lt;lastFrameSeq&gt;</code> on line 2 of <code>.lock</code> to skip WAL
+          rewrites on reopen, and <code>cowctl</code> adds <code>recover-wal</code>, <code>restore</code>, and
+          <code>seg-drop</code>.
+        </li>
+        <li>
+          <strong>On-disk format bumps (<code>docs/FORMAT.md</code>):</strong>
+          bumped <code>CSNP</code> snapshots from v1 (32-byte header) to v2 (40-byte header with persisted
+          <code>modRev</code>) and <code>Collection</code> catalogs from <code>formatVer = 1</code> to
+          <code>2</code>; <code>0.2.0</code> rejects leftover <code>0.1.0</code> snapshots and catalogs cleanly
+          with <code>cowUnsupportedFormat</code>. <code>CWAL</code> v1, <code>CSEG</code>/<code>CREC</code>/<code>CIDX</code>/<code>CMET</code>
+          v1, and zone map v1 remain unchanged.
+        </li>
+        <li>
+          <strong>Performance &amp; hardening:</strong>
+          right-biased ~97%-fill B-tree splits, unlocked group-commit tree assembly, vectored <code>preadv</code>,
+          O(1)-RAM streaming backup/verify/<code>cowctl</code>, 64 KiB read-ahead, zero-alloc B-tree lookups and
+          cursors, and 170+ crash-model, quota, Windows, and concurrency fixes.
+        </li>
+      </ul>
+
       <h2 id="v0-1-0">0.1.0</h2>
       <p class="ver-meta">2026-12-20 · Initial release</p>
 

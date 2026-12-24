@@ -89,9 +89,11 @@
           atomic manifest files (<code>meta_catalog.meta</code>) beside your segments.
         </li>
         <li>
-          <code>segs.iterRecords(2024'u64, callback)</code> walks every checksummed record in a segment off disk,
-          passing each record's <code>SegmentLoc</code> and raw bytes to your callback (return <code>false</code>
-          to stop early). A walk from a later <code>startOffset</code> never changes the file.
+          <code>segs.iterRecords(2024'u64, callback)</code> walks every checksummed record in a segment off disk
+          without modifying the file, passing each record's <code>SegmentLoc</code> and raw bytes to your callback
+          (return <code>false</code> to stop early). Call <code>segs.recoverSegment(segId)</code> when you want
+          explicit tail repair on a damaged unsealed segment, or <code>recoverSegmentStore(dir)</code> to open a
+          directory by dropping damaged segments cleanly.
         </li>
         <li>
           <code>segs.dropSegment(2022'u64)</code> removes an expired segment and its sidecar index in one
@@ -101,12 +103,13 @@
       </ul>
 
       <p>
-        Just like volume policies, <code>chainSegmentHooks</code> combines two built-in zero-thread segment
-        policies at open time: <code>syncOnRotate()</code> fsyncs each completed segment as writes advance to a
-        new segment ID (and syncs trailing data on clean close), while
-        <code>retentionBudget(maxBytes, syncDir = true)</code> (passing <code>syncDir = true</code> over the
-        <code>false</code> default for strict power-cut directory ordering) automatically drops the oldest
-        non-active segments once disk usage passes your soft cap.
+        <code>SegmentStoreConfig.durability</code> follows the same contract as <code>Volume</code>:
+        <code>durBuffered</code> (default) appends to the OS page cache while <code>appendAuto</code> seals and
+        <code>fsync</code>s rotated segments and clean <code>close()</code> / <code>closeChecked()</code>
+        automatically syncs dirty segments; pass <code>durSync</code> to <code>fsync</code> every append. Add
+        <code>retentionBudget(maxBytes, syncDir = true)</code> from <code>cow/hooks</code> (passing
+        <code>syncDir = true</code> over the <code>false</code> default for strict power-cut directory ordering)
+        to drop the oldest non-active segments automatically once disk usage passes your soft cap.
       </p>
 
       <pre><code>import cow/sugar
@@ -171,8 +174,9 @@ remaining segments: @[2024]</code></pre>
         writers keep running. It copies each segment up to its committed size, verifies the checksum of every
         <code>.idx</code> and <code>.meta</code> file, and atomically renames a staging directory into place so
         the destination never exposes a partial copy. Open the copy with <code>openSegmentStore</code> like any
-        other store. Paired with <code>vol.backupTo(path)</code> on the volume, both halves of the farm support
-        live hot backups.
+        other store. Below, <code>segs.hasIndex(id)</code> checks whether a segment has a sealed <code>.idx</code>
+        sidecar, and <code>copy.verify()</code> scrubs every record checksum in the backup. Paired with
+        <code>vol.backupTo(path)</code> on the volume, both halves of the farm support live hot backups.
       </p>
 
       <pre><code>import std/os
@@ -220,18 +224,23 @@ records in the backup: 300</code></pre>
       </p>
 
       <p>
-        In the program below, each rotated segment is sealed with <code>sealIndex</code> before saving the zone
-        maps via <code>saveZoneMaps</code>. If a segment on disk is later appended to or replaced after its zone
-        map was saved, <code>loadZoneMaps</code> marks that map stale so queries conservatively scan that segment
-        rather than missing new records.
+        In the program below, each rotated segment is sealed with <code>sealIndex</code>, each map calls
+        <code>observeLoc</code> to bind its segment's live size and fingerprint, and <code>saveZoneMaps</code>
+        persists the manifest. That monolithic <code>meta_zonemaps.meta</code> manifest is convenient
+        for small archives or one-shot snapshots; for continuously rotating archives with hundreds or thousands of
+        segments, open with <code>SegmentStoreConfig(sealOnRotate: false)</code>, seal each completed segment's own
+        zone map in O(1) via <code>sealZoneMapIndex</code>, reload sealed maps at startup with
+        <code>loadZoneMapIndexes</code>, and recover the active unsealed segment with <code>rebuildZoneMap</code>.
+        If a segment on disk is later appended to or replaced after its zone
+        map was saved, <code>loadZoneMaps</code> and <code>loadZoneMapIndexes</code> mark that map stale so queries
+        conservatively scan that segment rather than missing new records.
       </p>
 
       <pre><code>import cow/sugar
 import cow/[hooks, zonemap]
 
-let shelfHooks = chainSegmentHooks(
-  syncOnRotate(),
-  retentionBudget(maxBytes = 64'u64 * 1024 * 1024, syncDir = true),
+let shelfHooks = retentionBudget(
+  maxBytes = 64'u64 * 1024 * 1024, syncDir = true
 )
 
 var loc24: SegmentLoc
@@ -404,7 +413,7 @@ withSegmentStore(segs, "shelves_mt"):
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/diagrams.js?v=38504fce"></script>
     <script src="assets/book.js?v=ecbcc2bc"></script>
   </body>
 </html>

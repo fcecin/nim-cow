@@ -6,10 +6,20 @@
 ##   atomic `WriteBatch`, serialized by a per-`(Volume, namespace)` shared lock
 ##   so multiple `Collection` handles across threads never corrupt indexes.
 ## * Keys are FoundationDB tuples (`cow/keyenc`), inspectable via `formatTuple`
-##   without a schema: records live under `(ns, "d", pk)`, index entries under
-##   `(ns, "i", index, gen, value, pk)`, and the catalog under `(ns, "m")`.
+##   without a schema: records live under `(ns, "d", pk)`, non-unique index
+##   entries under `(ns, "i", index, gen, value, pk)` (empty value), unique
+##   index entries under `(ns, "i", index, gen, value)` (storing raw `pk` bytes
+##   as value so uniqueness is a single point read in `VolumeTx`), and the
+##   catalog under `(ns, "m")`.
 ##   Namespace scans use `tupleRange` so a prefix scan of `(ns)` never bleeds
 ##   into a sibling namespace like `ns & "\x00..."`.
+## * Every data write stages through `VolumeTx`: standalone verbs (`put`,
+##   `putBatch`, `del`, `delBatch`, `update`, `putIfAbsent`, `putIfVersion`,
+##   `nextSequence`, `insert`) and caller-composed transactions (`get(tx, pk)`,
+##   `exists(tx, pk)`, `put(tx, pk, val)`, `del(tx, pk)`, `nextSequence(tx)`,
+##   `insert(tx, val)`) share the same serializable read-set path, so
+##   multi-collection updates and raw `Volume` keys commit atomically in one WAL
+##   frame and one `fsync`.
 ## * Persists a versioned, generation-tracked index catalog (`(ns, "m")`)
 ##   recording each index's `(name, version, gen, unique)`. On open, mismatches
 ##   return `cowSchemaMismatch` unless `autoSyncIndexes = true` is passed.
@@ -45,7 +55,7 @@ const
   RebuildBatchSize = 4096
     ## Number of primary records processed per atomic batch during `rebuildIndex`
     ## to keep RAM bounded and well below the 4 GiB WAL frame limit.
-  CatalogFormatVersion = 1'u32
+  CatalogFormatVersion = 2'u32
 
 type
   EncodeProc*[T] = proc(val: T): seq[byte] {.gcsafe, raises: [].}
@@ -91,9 +101,6 @@ type
     gen: uint64
     unique: bool
 
-  UniqueClaim = tuple[idxPos: int, value, pk: string]
-    ## A value that a write gives to `pk` in the unique index `col.indexes[idxPos]`.
-
   IndexCatalog = object
     formatVer: uint32
     nextGen: uint64
@@ -115,14 +122,19 @@ type
     sequenceKey: string ## `(ns, "q")`: the counter of `nextSequence`.
     codec: CollectionCodec[T]
     indexes: seq[IndexDef[T]]
-    nsLock: ptr Lock ## Owned by `VolumeState.nsLocks` (shared across handles and threads).
+    hasUnique: bool
+    nsLock: ptr NsLockBox ## Owned by `VolumeState.nsLocks` (shared across handles and threads).
     lockEpoch: uint64 ## `replaceEpoch` of the volume when this handle took `nsLock`.
+    needAutoCompact: bool ## Set by `commitLocked`; drained after releasing `nsLock`.
     readOnly: bool ## Opened read-only (or on a read-only `Volume`): every write returns `cowReadOnly`.
     catCacheValid: bool
     catCacheVer: uint64
     catCacheSlot: uint32
     catCacheGen: uint64
     catCachePrefixes: seq[string]
+    seqHintValid: bool
+    seqHintCur: uint64
+    seqHintNext: uint64
 
   Collection*[T] = ref CollectionObj[T]
     ## Typed secondary-indexed collection stored under a namespace in a `Volume`.

@@ -456,13 +456,14 @@ proc verifyRecordsBuf(
 func badHeaderSlotErr(slot: int, label: string): CowError =
   ## The other slot still holds the identity, but the header has no second
   ## copy until a writable open repairs the bad slot.
+  ## NOTE: `tools/cowctl.nim` (`segIssueBlocksOpen`) matches `"a writable open repairs it"`.
   cowErr(
     cowCorrupt,
     "header slot " & $slot & " is damaged in " & label & " (a writable open repairs it)",
   )
 
 proc verifySegmentDisk(
-    f: OsFile, path: string, entry: SegSizeEntry, outRecords: var uint64
+    f: OsFile, path: string, entry: SegSizeEntry, prevIdent: SegIdentity, outRecords: var uint64
 ): Result[void, CowError] {.gcsafe.} =
   ## Streams the header and every record of `f` up to `entry.size`.
   let fileLen = ?osFileSize(f)
@@ -471,18 +472,20 @@ proc verifySegmentDisk(
   var hdrBytes: array[SegHeaderSize, byte]
   ?osPreadExact(f, addr hdrBytes[0], SegHeaderSize, 0'i64)
   let parsed = ?parseDataHeaderSlots(hdrBytes, path)
-  if parsed.segIdent != entryIdentity(entry):
+  if parsed.segIdent != entryIdentity(entry) and not isRepairPrevIdent(parsed.segIdent, prevIdent):
     return err(cowErr(cowCorrupt, "segment identity changed in " & path))
   if parsed.tornSlot >= 0:
     return err(badHeaderSlotErr(parsed.tornSlot, path))
   let endPos = int64(entry.size)
   var pos = int64(SegHeaderSize)
   var chunk = newSeq[byte](StreamBufCap)
+  var ra = initReadAheadReader(f, endPos)
   while pos < endPos:
     var recHdr: RecHeader
     var bodyEnd = 0'i64
     let stProbe = ?probeRecordAtDisk(
-      f, pos, endPos, exactRead = true, checkPlatformLimit = false, recHdr, bodyEnd, chunk
+      f, pos, endPos, exactRead = true, checkPlatformLimit = false, recHdr, bodyEnd, chunk,
+      ra = addr ra,
     )
     if stProbe != rpsValid:
       return err(verifyRecProbeErr(stProbe, entry.segId, path, pos, distinctTruncHeader = true))
@@ -548,8 +551,8 @@ proc verifySegmentRam(
   ok()
 
 proc verifySegmentEntryDisk(
-    st: ptr SegmentStoreState, dir: string, entry: SegSizeEntry, sealed: bool,
-    report: var SegmentVerifyReport,
+    st: ptr SegmentStoreState, dir: string, entry: SegSizeEntry, prevIdent: SegIdentity,
+    sealed: bool, report: var SegmentVerifyReport,
 ): Result[void, CowError] {.gcsafe.} =
   let path = datPath(dir, entry.segId)
   let fRes = openOsFile(path, omRead)
@@ -559,7 +562,7 @@ proc verifySegmentEntryDisk(
     return err(trackedDataErr(fRes.error, path))
   var f = fRes.value
   var records = 0'u64
-  let vr = verifySegmentDisk(f, path, entry, records)
+  let vr = verifySegmentDisk(f, path, entry, prevIdent, records)
   closeOsFile(f)
   if vr.isErr:
     returnOrSkipIfSegChanged(st, entry, vr.error)
@@ -577,6 +580,18 @@ proc verifySegmentEntryDisk(
     report.totalBytesChecked += idxBytes
   ok()
 
+proc pinVerifyFile(st: ptr SegmentStoreState): Result[void, CowError] {.gcsafe.} =
+  ## Pins `activeReads` for a single file during `SegmentStore.verify()`.
+  ## Releasing between files lets Windows draining writers (`dropSegment`,
+  ## `sealIndex`, `writeMeta`) and `close()` make progress after at most one file.
+  withLock st.lock:
+    when defined(windows):
+      waitWinReadDrainLocked(st)
+    if st.closed:
+      return err(segClosedErr())
+    inc st.activeReads
+  ok()
+
 proc verify*(s: SegmentStore): Result[SegmentVerifyReport, CowError] =
   ## Scrubs the entire store without modifying disk: verifies every `.dat`
   ## header (both slots; a single damaged slot reports `cowCorrupt` since no
@@ -589,8 +604,9 @@ proc verify*(s: SegmentStore): Result[SegmentVerifyReport, CowError] =
   ## Never truncates or repairs; torn tails past the tracked size (e.g., on a
   ## read-only store) are not scanned. Returns `cowCorrupt`, `cowBitRot`, or
   ## `cowUnsupportedFormat` on the first defect, skipping segments concurrently
-  ## dropped, recreated, or repaired during the scrub. Disk I/O runs unlocked;
-  ## `close()` waits for active scrubs to drain.
+  ## dropped, recreated, or repaired during the scrub. Disk I/O runs unlocked
+  ## one file at a time; `close()` stops an active scrub after its current file
+  ## with `cowClosed`.
   if s.raw.isNil:
     return err(segNilErr())
   let st = s.raw
@@ -598,34 +614,34 @@ proc verify*(s: SegmentStore): Result[SegmentVerifyReport, CowError] =
   defer:
     dropSegRef(st)
   var dir = ""
-  var entries: seq[tuple[entry: SegSizeEntry, sealed: bool]]
+  var entries: seq[tuple[entry: SegSizeEntry, prevIdent: SegIdentity, sealed: bool]]
   var metaNames: seq[string]
   withLock st.lock:
-    when defined(windows):
-      waitWinReadDrainLocked(st)
     if st.closed:
       return err(segClosedErr())
     dir = st.dir.toString()
     for i in 0 ..< st.datSizes.len:
       let e = st.datSizes[i]
-      entries.add((e, findBySegId(st.idxSizes, e.segId) >= 0))
+      entries.add((e, repairPrevIdentLocked(st, e.segId), findBySegId(st.idxSizes, e.segId) >= 0))
     metaNames = snapshotMetaNamesLocked(st)
-    inc st.activeReads
-  defer:
-    releaseActiveRead(st)
 
   var report: SegmentVerifyReport
   for item in entries:
     if dir.len == 0:
       ?verifySegmentRam(st, item.entry, item.sealed, report)
     else:
-      ?verifySegmentEntryDisk(st, dir, item.entry, item.sealed, report)
+      ?pinVerifyFile(st)
+      let vr = verifySegmentEntryDisk(st, dir, item.entry, item.prevIdent, item.sealed, report)
+      releaseActiveRead(st)
+      ?vr
 
   for name in metaNames:
-    var rawBytes: seq[byte]
     if dir.len == 0:
+      var rawBytes: seq[byte]
       var found = false
       withLock st.lock:
+        if st.closed:
+          return err(segClosedErr())
         let i = findRamMetaIdx(st.ramMeta, name)
         if i >= 0:
           rawBytes = st.ramMeta[i].buf.toSeq()
@@ -633,20 +649,35 @@ proc verify*(s: SegmentStore): Result[SegmentVerifyReport, CowError] =
       if not found:
         # Only `deleteMeta` removes a RAM metadata blob.
         continue
+      ?checkTaggedFrame(SegMetaMagic, "segment metadata `" & name & "`", rawBytes, SegTaggedHeaderSize)
+      inc report.metasChecked
+      report.totalBytesChecked += uint64(rawBytes.len)
     else:
-      let r = ?readFileIfExists(metaPath(dir, name))
-      if not r.exists:
-        # Skip a file removed by a concurrent `deleteMeta`; tracked files must exist.
-        var tracked = false
+      var exists = false
+      var metaBytes = 0'u64
+      var tracked = true
+      # Concurrent `deleteMeta` + `writeMeta` can recreate the file after the
+      # first open returned ENOENT; probe once more before reporting cowCorrupt.
+      for _ in 0 ..< 2:
+        ?pinVerifyFile(st)
+        let mr = streamCheckTaggedFrameDisk(
+          metaPath(dir, name), SegMetaMagic, SegTaggedHeaderSize,
+          "segment metadata `" & name & "`", exists, metaBytes,
+        )
+        releaseActiveRead(st)
+        ?mr
+        if exists:
+          break
         withLock st.lock:
           tracked = not st.closed and findMetaSizeLocked(st, name) >= 0
+        if not tracked:
+          break
+      if not exists:
         if tracked:
           return err(cowErr(cowCorrupt, "missing metadata file `meta_" & name & ".meta`"))
         continue
-      rawBytes = r.data
-    ?checkTaggedFrame(SegMetaMagic, "segment metadata `" & name & "`", rawBytes, SegTaggedHeaderSize)
-    inc report.metasChecked
-    report.totalBytesChecked += uint64(rawBytes.len)
+      inc report.metasChecked
+      report.totalBytesChecked += metaBytes
   ok(report)
 
 # --- Offline directory scrub (`scrubSegmentStoreDir`) ---------------------------
@@ -670,11 +701,13 @@ proc scrubSegmentRecordsIo(
   ## end. Returns an error only if an I/O error stops the scrub.
   var pos = int64(SegHeaderSize)
   var chunk = newSeq[byte](StreamBufCap)
+  var ra = initReadAheadReader(f, fileLen)
   while pos < fileLen:
     var recHdr: RecHeader
     var bodyEnd = 0'i64
     case ?probeRecordAtDisk(
-      f, pos, fileLen, exactRead = true, checkPlatformLimit = false, recHdr, bodyEnd, chunk
+      f, pos, fileLen, exactRead = true, checkPlatformLimit = false, recHdr, bodyEnd, chunk,
+      ra = addr ra,
     )
     of rpsTruncHeader:
       if sealed:
@@ -789,11 +822,16 @@ proc scrubSegmentDataIo(
         report.addIssue(ilabel, vb.error.kind, $vb.error)
     else:
       # The data header is damaged, so only the index file's own checksum applies.
-      let raw = ?readFileIfExists(idxFilePath)
-      idxBytes = uint64(raw.data.len)
-      let dr = checkTaggedFrame(SegIdxMagic, "segment index", raw.data, SegIdxHeaderSize)
+      var exists = false
+      let dr = streamCheckTaggedFrameDisk(
+        idxFilePath, SegIdxMagic, SegIdxHeaderSize, "segment index", exists, idxBytes
+      )
       if dr.isErr:
+        if dr.error.kind notin ScrubDefectKinds:
+          return err(dr.error)
         report.addIssue(ilabel, dr.error.kind, $dr.error)
+      elif not exists:
+        report.addIssue(ilabel, cowCorrupt, "segment index truncated")
     inc report.indexesChecked
     report.totalBytesChecked += idxBytes
   ok()
@@ -821,7 +859,7 @@ proc scrubSegmentStoreDir*(dir: string): Result[SegmentVerifyReport, CowError] =
   if dir.len == 0:
     return err(segEmptyDirErr())
   let absDir = ?resolveAbsPath(dir)
-  if not dirExists(absDir):
+  if not ?dirExistsStrict(absDir):
     return err(dirNotFoundErr("segment", absDir))
   var lk = ?acquireDirLockShared(absDir)
   defer: releaseDirLock(lk)
@@ -850,15 +888,24 @@ proc scrubSegmentStoreDir*(dir: string): Result[SegmentVerifyReport, CowError] =
     if segId notin dropSet and segId notin datSet:
       report.issues.add(segMissingSealedDatErr(segId))
   for name in metaNames:
-    let r = ?readFileIfExists(absDir / name)
-    if not r.exists:
-      continue
-    report.totalBytesChecked += uint64(r.data.len)
-    inc report.metasChecked
+    var exists = false
+    var metaBytes = 0'u64
     let label = "`" & name & "`"
-    let cr = checkTaggedFrame(SegMetaMagic, "segment metadata " & label, r.data, SegTaggedHeaderSize)
+    let cr = streamCheckTaggedFrameDisk(
+      absDir / name, SegMetaMagic, SegTaggedHeaderSize,
+      "segment metadata " & label, exists, metaBytes,
+    )
     if cr.isErr:
+      if cr.error.kind notin ScrubDefectKinds:
+        return err(cr.error)
+      report.totalBytesChecked += metaBytes
+      inc report.metasChecked
       report.issues.add(cr.error)
+      continue
+    if not exists:
+      continue
+    report.totalBytesChecked += metaBytes
+    inc report.metasChecked
   ok(report)
 
 proc verifySegmentStoreDir*(dir: string): Result[SegmentVerifyReport, CowError] =
@@ -928,7 +975,7 @@ proc crashImpl(
   ## Fault injection for `cow/testing.crash`. Deterministic power-loss fault
   ## injection: closes open handles and
   ## optionally appends a torn partial record frame to `corruptSegId` (or the
-  ## latest unsealed segment when `corruptSegId == 0`) so `iterRecords` recovery is
+  ## latest unsealed segment when `corruptSegId == 0`) so `recoverSegment` recovery is
   ## exercised cleanly. A read-only store returns `cowReadOnly`.
   if s.raw.isNil:
     return err(segNilErr())

@@ -137,6 +137,83 @@ proc backupTo*(v: Volume, destPath: string, sync = true): Result[uint64, CowErro
     ?fsyncParentDir(dest)
   ok(pin.frameSeq)
 
+proc copySnapshotImage*(
+    srcPath, destPath: string, volDir = "", sync = true
+): Result[uint64, CowError] {.gcsafe.} =
+  ## Internal helper for `cowctl backup`: verifies header + full-file CRC32C of
+  ## an existing `CSNP` snapshot image at `srcPath` and atomically copies it to
+  ## `destPath` through a 64 KiB buffer (O(1) RAM), refusing targets that alias
+  ## `volDir`'s owned files or `srcPath` itself.
+  if destPath.len == 0:
+    return err(cowErr(cowInvalidArg, "backup path is empty"))
+  let dest = ?resolveAbsPath(destPath)
+  if volDir.len > 0:
+    ?checkBackupTargetIo(volDir, dest)
+  else:
+    let srcId = ?pathIdentity(srcPath)
+    let dstId = ?pathIdentity(dest)
+    if srcId.isSome and dstId.isSome and srcId.get() == dstId.get():
+      return err(cowErr(cowInvalidArg, "backup path `" & dest & "` names the source snapshot image"))
+
+  var sf = ?openOsFile(srcPath, omRead)
+  defer: closeOsFile(sf)
+  let fileLen = ?osFileSize(sf)
+  var hdr: SnapshotHeader
+  var hdrBytes: array[SnapHeaderSize, byte]
+  ?streamReadSnapshotHeader(sf, fileLen, hdr, hdrBytes)
+  if fileLen < int64(SnapMinSize):
+    return err(snapTooShortErr())
+
+  var tmpPath = ""
+  var df: OsFile
+  var created = false
+  var createErr = Opt.none(CowError)
+  for _ in 0 ..< MaxStagingCreateRetries:
+    tmpPath = randomStagingPath(dest)
+    let opened = openOsFile(tmpPath, omCreateExclusive)
+    if opened.isOk:
+      df = opened.value
+      created = true
+      break
+    createErr = Opt.some(opened.error)
+    let exists = fileExistsStrict(tmpPath)
+    if exists.isErr or not exists.value:
+      break
+  if not created:
+    return err(createErr.get(cowErr(cowIo, "cannot create backup staging file")))
+
+  var okTmp = false
+  defer:
+    if df.open:
+      closeOsFile(df)
+    if not okTmp:
+      discard unlinkFileSafe(tmpPath)
+
+  ?osWriteAll(df, hdrBytes)
+  var buf = newSeq[byte](StreamBufCap)
+  let bodyEnd = fileLen - 4'i64
+  var crc = snapCrcSeed(hdrBytes)
+  var pos = int64(SnapHeaderSize)
+  while pos < bodyEnd:
+    let n = int(min(bodyEnd - pos, int64(buf.len)))
+    ?osPreadExact(sf, addr buf[0], n, pos)
+    crc = crc32cUpdate(crc, buf.toOpenArray(0, n - 1))
+    ?osWriteAll(df, buf.toOpenArray(0, n - 1))
+    pos += int64(n)
+  var footer: array[4, byte]
+  ?osPreadExact(sf, addr footer[0], 4, bodyEnd)
+  if (not crc) != storedSnapshotCrc(footer):
+    return err(snapChecksumErr())
+  ?osWriteAll(df, footer)
+  if sync:
+    ?osSync(df)
+  closeOsFile(df)
+  ?renameFileAtomic(tmpPath, dest)
+  okTmp = true
+  if sync:
+    ?fsyncParentDir(dest)
+  ok(hdr.lastFrameSeq)
+
 type
   WalExport* = object
     ## WAL frames that `exportFrames` returns.
@@ -157,6 +234,8 @@ type WalExportPlan = object
   startOff: int64
   endOff: int64
   haveFastRange: bool
+  idxLo: int
+  idxHi: int
   frameIdx: seq[WalFrameIndexEntry]
   ramBuf: seq[byte]
   ramFallbackBuf: seq[byte]
@@ -167,10 +246,11 @@ proc planWalExportLocked(
     includeUnsynced: bool,
     maxBytes: int64,
     plan: var WalExportPlan,
+    copyIdxNow = true,
 ): Result[void, CowError] {.gcsafe.} =
-  ## Caller holds `st.writeLock` and `st.lock`. Validates `sinceSeq`, computes
-  ## the export limit and byte-budgeted fast-path WAL slice bounds, and copies
-  ## the minimal RAM slice (for RAM volumes) before `st.lock` is released.
+  ## Caller holds `st.lock`. Validates `sinceSeq`, computes the export limit
+  ## and fast-path WAL slice bounds in O(log F) when `maxBytes <= 0`, and
+  ## records `[idxLo, idxHi)` (copying immediately only when `copyIdxNow`).
   if st.closed:
     return err(volClosedErr())
   if st.walPoisoned:
@@ -208,30 +288,52 @@ proc planWalExportLocked(
     let lo =
       if sinceSeq < high(uint64): lowerBoundWalIndexLocked(st, sinceSeq + 1'u64)
       else: idxLen
-    if lo < idxLen:
-      let copyLen = idxLen - lo
-      plan.frameIdx = newSeq[WalFrameIndexEntry](copyLen)
-      copyMem(addr plan.frameIdx[0], addr st.walFrameIndex.data[lo], copyLen * sizeof(WalFrameIndexEntry))
-    else:
-      plan.frameIdx = @[st.walFrameIndex[idxLen - 1]]
     if lo < idxLen and st.walFrameIndex[lo].seqNo == sinceSeq + 1'u64 and
         st.walFrameIndex[idxLen - 1].seqNo >= plan.targetEndSeq:
-      # Walk the index to the export limit and the byte budget.
       plan.startOff = st.walFrameIndex[lo].fileOff
       var i = lo
       var budgetEnd = plan.targetEndSeq
-      var total = 0'i64
-      while i < idxLen and st.walFrameIndex[i].seqNo <= plan.targetEndSeq:
-        let e = st.walFrameIndex[i]
-        let fl = int64(e.frameLen)
-        if maxBytes > 0'i64 and total > 0'i64 and total + fl > maxBytes:
-          break
-        total += fl
-        budgetEnd = e.seqNo
-        plan.endOff = e.fileOff + fl
-        inc i
+      if maxBytes <= 0'i64:
+        # Unbounded export: binary-search upper bound in O(log F) under `st.lock`.
+        i =
+          if plan.targetEndSeq < high(uint64):
+            lowerBoundWalIndexLocked(st, plan.targetEndSeq + 1'u64)
+          else:
+            idxLen
+        if i > lo:
+          let lastE = st.walFrameIndex[i - 1]
+          budgetEnd = lastE.seqNo
+          plan.endOff = lastE.fileOff + int64(lastE.frameLen)
+      else:
+        var total = 0'i64
+        while i < idxLen and st.walFrameIndex[i].seqNo <= plan.targetEndSeq:
+          let e = st.walFrameIndex[i]
+          let fl = int64(e.frameLen)
+          if total > 0'i64 and total + fl > maxBytes:
+            break
+          total += fl
+          budgetEnd = e.seqNo
+          plan.endOff = e.fileOff + fl
+          inc i
+      plan.idxLo = lo
+      plan.idxHi = i
       plan.targetEndSeq = budgetEnd
-      plan.haveFastRange = true
+      plan.haveFastRange = i > lo
+    elif lo < idxLen:
+      plan.idxLo = lo
+      plan.idxHi = idxLen
+    else:
+      plan.idxLo = idxLen - 1
+      plan.idxHi = idxLen
+
+    if copyIdxNow and plan.idxHi > plan.idxLo:
+      let copyLen = plan.idxHi - plan.idxLo
+      plan.frameIdx = newSeqUninit[WalFrameIndexEntry](copyLen)
+      copyMem(
+        addr plan.frameIdx[0],
+        addr st.walFrameIndex.data[plan.idxLo],
+        copyLen * sizeof(WalFrameIndexEntry),
+      )
 
   if not plan.isDisk:
     if plan.haveFastRange and plan.startOff >= 0'i64 and plan.endOff > plan.startOff and
@@ -242,6 +344,196 @@ proc planWalExportLocked(
     else:
       plan.ramFallbackBuf = st.ramWal.toSeq()
   ok()
+
+proc copyWalFrameIndexChunked(
+    st: ptr VolumeState,
+    plan: var WalExportPlan,
+    stopOnReplacer: bool,
+): bool {.gcsafe.} =
+  ## Copies `st.walFrameIndex[plan.idxLo ..< plan.idxHi]` into `plan.frameIdx`
+  ## in 4,096-entry `st.lock` chunks (allocating `plan.frameIdx` outside
+  ## `st.lock`) so `exportFrames(maxBytes = 0)` over millions of frames never
+  ## stalls concurrent readers. Returns `false` if interrupted by close or
+  ## concurrent file replacement (`stopOnReplacer = true`).
+  let copyLen = plan.idxHi - plan.idxLo
+  if copyLen <= 0:
+    return true
+  const ChunkEntries = 4096
+  plan.frameIdx = newSeqUninit[WalFrameIndexEntry](copyLen)
+  var copied = 0
+  while copied < copyLen:
+    let chunk = min(ChunkEntries, copyLen - copied)
+    var okChunk = true
+    withLock st.lock:
+      if st.closed or (stopOnReplacer and st.diskReplacers > 0) or
+          plan.idxLo + copied + chunk > st.walFrameIndex.len:
+        okChunk = false
+      else:
+        copyMem(
+          addr plan.frameIdx[copied],
+          addr st.walFrameIndex.data[plan.idxLo + copied],
+          chunk * sizeof(WalFrameIndexEntry),
+        )
+    if not okChunk:
+      plan.frameIdx.setLen(0)
+      return false
+    copied += chunk
+    if copied < copyLen:
+      yieldBetweenReleaseBatches()
+  true
+
+proc readFileRangeGatedIo(
+    path: string,
+    startOff, length, exactFileSize: int64,
+    gate: ptr ScrubGate,
+    outBuf: var seq[byte],
+    clampToEof = false,
+): Result[bool, CowError] {.gcsafe.} =
+  ## Reads `[startOff, startOff + length)` from `path` in 64 KiB steps outside
+  ## `writeLock` and `st.lock`, checking `scrubMustStop(gate)` before each step.
+  ## Returns `ok(false)` when `path` does not exist; enforces `fileLen == exactFileSize`
+  ## when `exactFileSize >= 0`. When `clampToEof = true`, stops at `fileLen`
+  ## instead of erroring on a shorter file.
+  if scrubMustStop(gate):
+    return err(scrubStoppedErr())
+  let fOpt = ?openOsFileIfExists(path, omRead)
+  if fOpt.isNone:
+    return ok(false)
+  var f = fOpt.get()
+  defer: closeOsFile(f)
+  let fileLen = ?osFileSize(f)
+  if exactFileSize >= 0'i64 and fileLen != exactFileSize:
+    return err(
+      cowErr(
+        cowCorrupt,
+        "file size changed for `" & path & "` (expected " & $exactFileSize & ", got " & $fileLen & ")",
+      )
+    )
+  if startOff < 0'i64 or length < 0'i64:
+    return err(cowErr(cowCorrupt, "file `" & path & "` is shorter than tracked size"))
+  let effLen =
+    if clampToEof:
+      if startOff >= fileLen: 0'i64 else: min(length, fileLen - startOff)
+    else:
+      if startOff > fileLen - length:
+        return err(cowErr(cowCorrupt, "file `" & path & "` is shorter than tracked size"))
+      length
+  if uint64(effLen) > uint64(high(int)):
+    return err(cowErr(cowUnsupportedFormat, "export slice exceeds platform memory limit"))
+  outBuf = newSeqUninit[byte](int(effLen))
+  var off = 0'i64
+  while off < effLen:
+    if scrubMustStop(gate):
+      return err(scrubStoppedErr())
+    let n = int(min(int64(StreamBufCap), effLen - off))
+    ?osPreadExact(f, addr outBuf[int(off)], n, startOff + off)
+    off += int64(n)
+  ok(true)
+
+proc releaseDiskScrub(st: ptr VolumeState) {.inline, gcsafe.} =
+  withLock st.lock:
+    dec st.diskScrubs
+    if st.diskScrubs == 0:
+      broadcast(st.scrubCond)
+
+when defined(cowFaultHooks):
+  var gLastExportFramesBufAddr: Atomic[uint]
+  var gLastReplStagedReservedCount: Atomic[int]
+
+  proc lastExportFramesBufAddr*(): uint {.gcsafe.} =
+    gLastExportFramesBufAddr.load(moAcquire)
+
+  proc lastReplStagedReservedCount*(): int {.gcsafe.} =
+    gLastReplStagedReservedCount.load(moAcquire)
+
+proc executeWalExportDisk(
+    st: ptr VolumeState,
+    plan: WalExportPlan,
+    sinceSeq: uint64,
+    maxBytes: int64,
+    gate: ptr ScrubGate,
+    releaseScrubAfterIo = false,
+): Result[WalExport, CowError] {.gcsafe.} =
+  ## Reads WAL bytes (under `diskScrubs` when `releaseScrubAfterIo = true`),
+  ## releases `diskScrubs` BEFORE CPU-bound CRC32C slicing so concurrent
+  ## compactions do not wait on CRC work, and surfaces on-disk WAL damage via
+  ## `bitRotDetected` + diagnostic `cowSeqGap` without re-reading the whole WAL.
+  var scrubReleased = not releaseScrubAfterIo
+  defer:
+    if not scrubReleased:
+      releaseDiskScrub(st)
+
+  template releaseScrubNow() =
+    if not scrubReleased:
+      scrubReleased = true
+      releaseDiskScrub(st)
+
+  template fastSliceOk(sl: untyped, bufLen: int): bool =
+    sl.bytesLen > 0 and sl.bytesLen == bufLen and sl.slicedFirstSeq == sinceSeq + 1'u64 and
+      sl.lastSeq == plan.targetEndSeq
+
+  template fallbackSliceOk(sl: untyped): bool =
+    sl.bytes.len > 0 and sl.slicedFirstSeq == sinceSeq + 1'u64 and
+      (sl.lastSeq == plan.targetEndSeq or (sl.budgetCut and sl.lastSeq < plan.targetEndSeq))
+
+  if plan.haveFastRange and plan.startOff >= 0'i64 and plan.endOff > plan.startOff and
+      plan.endOff <= plan.walSize and (plan.endOff - plan.startOff) <= int64(high(int)):
+    var tailBuf: seq[byte]
+    let pr = readFileRangeGatedIo(
+      plan.walFilePath, plan.startOff, plan.endOff - plan.startOff,
+      exactFileSize = -1'i64, gate, tailBuf,
+    )
+    if not gate.isNil and gate.stopped:
+      return err(scrubStoppedErr())
+    if pr.isOk and pr.value:
+      releaseScrubNow()
+      let sliced = sliceWalFramesAfter(
+        tailBuf, sinceSeq, plan.frameIdx, stopAtSeq = plan.targetEndSeq, checkOnly = true
+      )
+      if fastSliceOk(sliced, tailBuf.len):
+        when defined(cowFaultHooks):
+          if tailBuf.len > 0:
+            gLastExportFramesBufAddr.store(cast[uint](addr tailBuf[0]), moRelease)
+        return ok(WalExport(bytes: move(tailBuf), lastSeq: sliced.lastSeq))
+      # Tracked range bytes existed on disk but failed CRC/continuity/identity:
+      # record on-disk damage and avoid re-reading the entire WAL.
+      withLock st.lock:
+        inc st.bitRotDetected
+      let badSeq =
+        if sliced.bytesLen == 0 or sliced.slicedFirstSeq != sinceSeq + 1'u64:
+          sinceSeq + 1'u64
+        else:
+          sliced.lastSeq + 1'u64
+      return err(
+        cowErr(
+          cowSeqGap,
+          "WAL frame #" & $badSeq & " on disk is damaged; call compact() on this volume " &
+          "before a restart, and send a snapshot to the follower",
+        )
+      )
+
+  var walBytes: seq[byte]
+  let fr = readFileRangeGatedIo(
+    plan.walFilePath, 0'i64, plan.walSize, exactFileSize = -1'i64, gate, walBytes,
+    clampToEof = true,
+  )
+  releaseScrubNow()
+  if fr.isErr:
+    return err(fr.error)
+  if not fr.value:
+    walBytes.setLen(0)
+  let sliced = sliceWalFramesAfter(
+    walBytes, sinceSeq, plan.frameIdx, stopAtSeq = plan.targetEndSeq, maxBytes = maxBytes
+  )
+  if not fallbackSliceOk(sliced):
+    return err(
+      cowErr(
+        cowSeqGap,
+        "WAL does not contain continuous frames starting at #" & $(sinceSeq + 1'u64) &
+        "; snapshot catch-up required",
+      )
+    )
+  ok(WalExport(bytes: sliced.bytes, lastSeq: sliced.lastSeq))
 
 proc exportFrames*(
     v: Volume, sinceSeq: uint64 = 0'u64, includeUnsynced = false, maxBytes = 0'i64
@@ -263,75 +555,85 @@ proc exportFrames*(
   ##   `lastSeq == sinceSeq`.
   ##
   ## Uses an in-memory per-frame WAL offset index so incremental shipping reads
-  ## only the requested tail (`O(newBytes)` via `pread`) outside `v.raw.lock`
-  ## (serialized under `writeLock`, so concurrent readers never stall). Returns
-  ## `cowSeqGap` if the leader has already compacted past `sinceSeq`, or if
-  ## `sinceSeq` is after the last written frame.
+  ## only the requested tail (`O(newBytes)` via 64 KiB chunked `pread`) outside
+  ## both `writeLock` and `v.raw.lock` via the scrub gate, so concurrent
+  ## readers and writers never stall. Returns `cowSeqGap` if the leader has
+  ## already compacted past `sinceSeq`, or if `sinceSeq` is after the last
+  ## written frame.
   if v.raw.isNil:
     return err(volNilErr())
-  acquire(v.raw.writeLock)
+  let st = v.raw
+  retainVolumeRef(st)
   defer:
-    release(v.raw.writeLock)
+    dropVolumeRef(st)
 
-  var plan: WalExportPlan
-  withLock v.raw.lock:
-    ?planWalExportLocked(v.raw, sinceSeq, includeUnsynced, maxBytes, plan)
-  if plan.empty:
-    return ok(WalExport(lastSeq: sinceSeq))
-
-  template fastSliceOk(sl: untyped): bool =
-    sl.bytes.len > 0 and sl.slicedFirstSeq == sinceSeq + 1'u64 and
+  template fastSliceOk(sl: untyped, bufLen: int): bool =
+    sl.bytesLen > 0 and sl.bytesLen == bufLen and sl.slicedFirstSeq == sinceSeq + 1'u64 and
       sl.lastSeq == plan.targetEndSeq
 
   template fallbackSliceOk(sl: untyped): bool =
     sl.bytes.len > 0 and sl.slicedFirstSeq == sinceSeq + 1'u64 and
       (sl.lastSeq == plan.targetEndSeq or (sl.budgetCut and sl.lastSeq < plan.targetEndSeq))
 
-  # Unlocked disk I/O & CRC32C verification (under `writeLock`, `v.raw.lock` free).
-  if plan.isDisk:
-    if plan.haveFastRange and plan.startOff >= 0'i64 and plan.endOff > plan.startOff and
-        plan.endOff <= plan.walSize and (plan.endOff - plan.startOff) <= int64(high(int)):
-      var rf = ?openOsFile(plan.walFilePath, omRead)
-      var tailBuf = newSeq[byte](int(plan.endOff - plan.startOff))
-      let pr = osPreadExact(rf, addr tailBuf[0], tailBuf.len, plan.startOff)
-      closeOsFile(rf)
-      if pr.isOk:
-        let sliced = sliceWalFramesAfter(tailBuf, sinceSeq, plan.frameIdx, stopAtSeq = plan.targetEndSeq)
-        if fastSliceOk(sliced):
-          return ok(WalExport(bytes: sliced.bytes, lastSeq: sliced.lastSeq))
-    let walBytes = ?readAllBytes(plan.walFilePath)
-    let sliced = sliceWalFramesAfter(
-      walBytes, sinceSeq, plan.frameIdx, stopAtSeq = plan.targetEndSeq, maxBytes = maxBytes
-    )
-    if not fallbackSliceOk(sliced):
-      return err(
-        cowErr(
-          cowSeqGap,
-          "WAL does not contain continuous frames starting at #" & $(sinceSeq + 1'u64) &
-          "; snapshot catch-up required",
+  const MaxUnlockedDiskExports = 4
+  var gate = ScrubGate(raw: st)
+  for _ in 0 ..< MaxUnlockedDiskExports:
+    var plan: WalExportPlan
+    withLock st.lock:
+      while st.diskReplacers > 0 and not st.closed:
+        wait(st.scrubCond, st.lock)
+      ?planWalExportLocked(
+        st, sinceSeq, includeUnsynced, maxBytes, plan, copyIdxNow = (st.dir.len == 0)
+      )
+      if plan.empty:
+        return ok(WalExport(lastSeq: sinceSeq))
+      if plan.isDisk:
+        inc st.diskScrubs
+    if not plan.isDisk:
+      if plan.ramBuf.len > 0:
+        let sliced = sliceWalFramesAfter(
+          plan.ramBuf, sinceSeq, plan.frameIdx, stopAtSeq = plan.targetEndSeq, checkOnly = true
         )
+        if fastSliceOk(sliced, plan.ramBuf.len):
+          when defined(cowFaultHooks):
+            gLastExportFramesBufAddr.store(cast[uint](addr plan.ramBuf[0]), moRelease)
+          return ok(WalExport(bytes: move(plan.ramBuf), lastSeq: sliced.lastSeq))
+        withLock st.lock:
+          plan.ramFallbackBuf = st.ramWal.toSeq()
+      let sliced = sliceWalFramesAfter(
+        plan.ramFallbackBuf, sinceSeq, plan.frameIdx, stopAtSeq = plan.targetEndSeq, maxBytes = maxBytes
       )
-    return ok(WalExport(bytes: sliced.bytes, lastSeq: sliced.lastSeq))
-
-  if plan.ramBuf.len > 0:
-    let sliced = sliceWalFramesAfter(plan.ramBuf, sinceSeq, plan.frameIdx, stopAtSeq = plan.targetEndSeq)
-    if fastSliceOk(sliced):
+      if not fallbackSliceOk(sliced):
+        return err(
+          cowErr(
+            cowSeqGap,
+            "RAM WAL does not contain continuous frames starting at #" & $(sinceSeq + 1'u64) &
+            "; snapshot catch-up required",
+          )
+        )
       return ok(WalExport(bytes: sliced.bytes, lastSeq: sliced.lastSeq))
-    # Fallback full RAM scan only if fast slice failed.
-    withLock v.raw.lock:
-      plan.ramFallbackBuf = v.raw.ramWal.toSeq()
-  let sliced = sliceWalFramesAfter(
-    plan.ramFallbackBuf, sinceSeq, plan.frameIdx, stopAtSeq = plan.targetEndSeq, maxBytes = maxBytes
-  )
-  if not fallbackSliceOk(sliced):
-    return err(
-      cowErr(
-        cowSeqGap,
-        "RAM WAL does not contain continuous frames starting at #" & $(sinceSeq + 1'u64) &
-        "; snapshot catch-up required",
-      )
+
+    if not copyWalFrameIndexChunked(st, plan, stopOnReplacer = true):
+      releaseDiskScrub(st)
+      continue
+
+    gate.stopped = false
+    let res = executeWalExportDisk(
+      st, plan, sinceSeq, maxBytes, addr gate, releaseScrubAfterIo = true
     )
-  ok(WalExport(bytes: sliced.bytes, lastSeq: sliced.lastSeq))
+    if not gate.stopped:
+      return res
+
+  # Repeated concurrent compactions/installs replaced `wal.cow`; serialize under `writeLock`.
+  withLock st.writeLock:
+    var plan: WalExportPlan
+    withLock st.lock:
+      ?planWalExportLocked(st, sinceSeq, includeUnsynced, maxBytes, plan, copyIdxNow = false)
+    if plan.empty:
+      return ok(WalExport(lastSeq: sinceSeq))
+    if not copyWalFrameIndexChunked(st, plan, stopOnReplacer = false):
+      return err(volClosedErr())
+    return executeWalExportDisk(st, plan, sinceSeq, maxBytes, nil, releaseScrubAfterIo = false)
 
 func noDurableSnapErr(): CowError {.inline.} =
   cowErr(cowNotFound, "the volume has no durable snapshot image")
@@ -377,39 +679,66 @@ type SnapshotExportPrep = object
   hookPlan: PostWriteHookPlan
   pin: PinnedSnapshot
   pinned: bool
+  estSnapBytes: int
   hasBase: bool
   fromBase: bool
+  diskBase: bool
+  basePath: string
+  baseSize: int64
+  baseCrc: uint32
+  baseCurSeq: uint64
+  baseLiveDurable: bool
   baseOut: SnapshotExport
   firstErr: Opt[CowError]
 
 proc prepareSnapshotExportUnderWriteLock(
-    st: ptr VolumeState, prep: var SnapshotExportPrep
+    st: ptr VolumeState, prep: var SnapshotExportPrep, doSeal = true
 ): Result[void, CowError] {.gcsafe.} =
   ## Caller holds `st.writeLock` and not `st.lock`. Seals unflushed writes,
-  ## decides between returning the base snapshot or pinning an O(1) internal
+  ## decides between returning the base snapshot (scheduling an unlocked
+  ## scrub-gated read for disk `snapshot.cow`) or pinning an O(1) internal
   ## snapshot for unlocked streaming, and reserves post-flush hooks.
-  ?sealForImageUnderWriteLock(st, sync = true, prep.hookPlan.hookEvents)
+  if doSeal:
+    ?sealForImageUnderWriteLock(st, sync = true, prep.hookPlan.hookEvents)
   var useBase = false
+  var isDisk = false
   var liveDurable = false
   var curSeq = 0'u64
   withLock st.lock:
     if st.closed:
       return err(volClosedErr())
     curSeq = st.writtenFrameSeq
+    isDisk = st.dir.len > 0
     # Only a volume with a WAL advances the frame sequence on every write.
     prep.hasBase = st.trackWal and
-      (if st.dir.len > 0: st.snapBase.size > 0'i64 else: st.ramSnap.len > 0)
+      (if isDisk: st.snapBase.size > 0'i64 else: st.ramSnap.len > 0)
     liveDurable = not st.trackWal or
       (st.pendingOps.count == 0 and st.durableFrameSeq == curSeq)
-    useBase = prep.hasBase and (st.snapBase.lastFrameSeq == curSeq or not liveDurable)
-  if useBase:
+    # Never hold `diskScrubs` across an `onFlush` hook (the hook may call
+    # `compact()`, `close()`, or `exportFrames()`, which wait on `diskScrubs`).
+    # When the seal on disk produced a flush event, live state is durable, so
+    # pin live state and stream unlocked without taking `diskScrubs`.
+    let sealedOnDisk = isDisk and prep.hookPlan.hookEvents.flush.isSome
+    useBase = prep.hasBase and
+      ((st.snapBase.lastFrameSeq == curSeq and not sealedOnDisk) or not liveDurable)
+    if useBase and isDisk:
+      # Hold `diskScrubs` (caller owns `writeLock`, so `diskReplacers == 0`)
+      # and read `snapshot.cow` outside `writeLock` so concurrent writers never stall.
+      prep.diskBase = true
+      prep.basePath = snapOrRollbackPath(st.dir.toString(), st.snapFromRollback)
+      prep.baseSize = st.snapBase.size
+      prep.baseCrc = st.snapBase.crc
+      prep.baseCurSeq = curSeq
+      prep.baseLiveDurable = liveDurable
+      inc st.diskScrubs
+  if useBase and not isDisk:
     let br = baseSnapshotExportUnderWriteLock(st)
     if br.isErr:
       prep.firstErr = Opt.some(br.error)
     elif br.value.snapSeq == curSeq or not liveDurable:
       prep.baseOut = br.value
       prep.fromBase = true
-  elif not liveDurable:
+  elif not useBase and not liveDurable:
     prep.firstErr = Opt.some(
       cowErr(
         cowNotFound,
@@ -417,23 +746,65 @@ proc prepareSnapshotExportUnderWriteLock(
       )
     )
   withLock st.lock:
-    if not prep.fromBase and prep.firstErr.isNone:
+    if not prep.fromBase and not prep.diskBase and prep.firstErr.isNone:
       let pr = pinLiveImageLocked(st, prep.pin)
       if pr.isErr:
         prep.firstErr = Opt.some(pr.error)
       else:
         prep.pinned = true
-    reservePostMutationHooksLocked(st, prep.hookPlan)
+        let est = estimatedSnapshotBytesLocked(st) + 64'u64
+        prep.estSnapBytes = int(min(est, uint64(high(int))))
+    if doSeal:
+      reservePostMutationHooksLocked(st, prep.hookPlan)
   ok()
+
+proc readDiskBaseSnapshotUnlocked(
+    st: ptr VolumeState,
+    basePath: string,
+    expectedSize: int64,
+    expectedCrc: uint32,
+    gate: ptr ScrubGate,
+    outReleasedScrub: var bool,
+): Result[SnapshotExport, CowError] {.gcsafe.} =
+  ## Reads a base `snapshot.cow` / `rollback.cow` file in 64 KiB scrub-gated
+  ## steps outside both `writeLock` and `st.lock`, releasing `st.diskScrubs`
+  ## immediately after disk I/O finishes so concurrent compactions do not wait
+  ## on full-image CRC32C verification.
+  var buf: seq[byte]
+  let rd = readFileRangeGatedIo(
+    basePath, 0'i64, expectedSize, exactFileSize = expectedSize, gate, buf
+  )
+  releaseDiskScrub(st)
+  outReleasedScrub = true
+  if rd.isErr:
+    return err(rd.error)
+  if not rd.value:
+    if expectedSize != 0'i64:
+      return err(missingSnapAtErr(basePath))
+    return err(noDurableSnapErr())
+  var hdr: SnapshotHeader
+  if ?verifySnapshotCrc(buf, hdr) != expectedCrc:
+    return err(snapChangedAtErr(basePath))
+  ok(SnapshotExport(bytes: move buf, snapSeq: hdr.lastFrameSeq))
+
+when defined(cowFaultHooks):
+  var gLastExportStreamAddr: Atomic[uint]
+
+  proc lastExportStreamAddr*(): uint {.gcsafe.} =
+    gLastExportStreamAddr.load(moAcquire)
 
 proc streamPinnedSnapshotMem(
     st: ptr VolumeState,
     pin: PinnedSnapshot,
+    capHint = 0,
 ): Result[seq[byte], CowError] {.gcsafe.} =
   ## Streams the pinned internal snapshot `pin` (see
-  ## `streamPinnedSnapshotInto`) into a new `seq[byte]`.
-  var w = initSnapMemWriter()
+  ## `streamPinnedSnapshotInto`) into a pre-sized `seq[byte]`.
+  var w = initSnapMemWriter(capHint = capHint)
   discard ?streamPinnedSnapshotInto(st, pin, w)
+  when defined(cowFaultHooks):
+    if w.mem.len > 0:
+      gLastExportStreamAddr.store(cast[uint](addr w.mem[0]), moRelease)
   ok(move w.mem)
 
 proc exportSnapshot*(v: Volume): Result[SnapshotExport, CowError] =
@@ -447,7 +818,8 @@ proc exportSnapshot*(v: Volume): Result[SnapshotExport, CowError] =
   ## durable WAL sequence. Read-only volumes never write.
   ##
   ## * If the base snapshot (`snapshot.cow` or RAM snapshot) already covers the
-  ##   latest frame, returns its verified bytes directly.
+  ##   latest frame, reads and verifies it outside `writeLock` (64 KiB gated
+  ##   chunks on disk) so concurrent readers and writers never stall.
   ## * Otherwise pins an O(1) internal snapshot of live state and streams it
   ##   unlocked via the 64 KiB `compact()` writer without touching
   ##   `snapshot.cow`, so concurrent readers and writers never stall — even on
@@ -466,8 +838,14 @@ proc exportSnapshot*(v: Volume): Result[SnapshotExport, CowError] =
 
   var prep: SnapshotExportPrep
   withLock st.writeLock:
-    ?prepareSnapshotExportUnderWriteLock(st, prep)
+    ?prepareSnapshotExportUnderWriteLock(st, prep, doSeal = true)
+  var releasedDiskScrub = not prep.diskBase
   defer:
+    if not releasedDiskScrub:
+      withLock st.lock:
+        dec st.diskScrubs
+        if st.diskScrubs == 0:
+          broadcast(st.scrubCond)
     if prep.pinned:
       unpinSnapshot(st, prep.pin)
   if prep.hookPlan.reservedHooks:
@@ -476,9 +854,40 @@ proc exportSnapshot*(v: Volume): Result[SnapshotExport, CowError] =
     return err(prep.firstErr.get())
   if prep.fromBase:
     return ok(move prep.baseOut)
-  let streamed = streamPinnedSnapshotMem(st, prep.pin)
+
+  if prep.diskBase:
+    var gate = ScrubGate(raw: st)
+    let br = readDiskBaseSnapshotUnlocked(
+      st, prep.basePath, prep.baseSize, prep.baseCrc, addr gate, releasedDiskScrub
+    )
+    if not gate.stopped:
+      if br.isErr:
+        return err(br.error)
+      if br.value.snapSeq == prep.baseCurSeq or not prep.baseLiveDurable:
+        return br
+    # Interrupted by a concurrent compaction/install/close, or base seq did not
+    # match live seq: retry via unlocked pin or fallback under `writeLock`.
+    withLock st.writeLock:
+      var canPin = false
+      withLock st.lock:
+        if st.closed:
+          return err(volClosedErr())
+        let liveDur = not st.trackWal or
+          (st.pendingOps.count == 0 and st.durableFrameSeq == st.writtenFrameSeq)
+        if liveDur:
+          let pr = pinLiveImageLocked(st, prep.pin)
+          if pr.isErr:
+            return err(pr.error)
+          prep.pinned = true
+          let est = estimatedSnapshotBytesLocked(st) + 64'u64
+          prep.estSnapBytes = int(min(est, uint64(high(int))))
+          canPin = true
+      if not canPin:
+        return baseSnapshotExportUnderWriteLock(st)
+
+  var streamed = streamPinnedSnapshotMem(st, prep.pin, capHint = prep.estSnapBytes)
   if streamed.isOk:
-    return ok(SnapshotExport(bytes: streamed.value, snapSeq: prep.pin.frameSeq))
+    return ok(SnapshotExport(bytes: move(streamed.value), snapSeq: prep.pin.frameSeq))
   if streamed.error.kind == cowBitRot and prep.hasBase:
     # The durable base snapshot and the WAL after it still hold good bytes.
     withLock st.writeLock:
@@ -527,7 +936,7 @@ proc copyFileImageIo(
   while pos < bodyEnd:
     let n = int(min(bodyEnd - pos, int64(buf.len)))
     ?osPreadExact(src.file, addr buf[0], n, pos)
-    crc = crc32Update(crc, buf.toOpenArray(0, n - 1))
+    crc = crc32cUpdate(crc, buf.toOpenArray(0, n - 1))
     emit(buf.toOpenArray(0, n - 1))
     pos += int64(n)
   var footer: array[4, byte]
@@ -548,8 +957,10 @@ proc copyImageToFileIo(src: SnapImageSource, dst: string): Result[void, CowError
   osSync(df)
 
 proc copyImageToCBuf(src: SnapImageSource, dst: var CBuf): Result[void, CowError] {.gcsafe.} =
-  ## Copies the image into libc memory for a RAM volume. A file source must
-  ## still match the verified header and CRC32C (see `copyFileImageIo`).
+  ## Copies the image into libc memory for a RAM volume with exact capacity.
+  ## A file source must still match the verified header and CRC32C.
+  if src.base.size > 0'i64:
+    dst.reserveExact(int(src.base.size))
   if not src.isFile:
     dst.addRaw(src.data, int(src.base.size))
     return ok()
@@ -570,6 +981,7 @@ type StagedSnapshot = object
   arena: BlockArena
   entries: BTree[string, LiveEntry]
   builtSeq: uint64
+  builtModRev: uint64
   newLineage: uint64
   installed: bool
 
@@ -578,6 +990,7 @@ proc swapInStagedSnapshotLocked(
     src: SnapImageSource,
     staged: var StagedSnapshot,
     walSize = 0'i64,
+    outDetached: ptr DetachedSwapState = nil,
 ) {.inline, gcsafe.} =
   ## Atomically swaps `staged` into `st`, transfers ownership (`staged.installed`),
   ## and updates `st.lineageId`. Caller holds `st.lock`.
@@ -585,12 +998,14 @@ proc swapInStagedSnapshotLocked(
     st, staged.arena, staged.entries,
     SwapStateMeta(
       builtSeq: staged.builtSeq,
+      builtModRev: staged.builtModRev,
       snapBase: SnapBase(
         size: src.base.size, crc: src.base.crc,
         lineageId: src.base.lineageId, lastFrameSeq: staged.builtSeq,
       ),
       walSize: walSize,
     ),
+    outDetached = outDetached,
   )
   staged.installed = true
   st.lineageId = staged.newLineage
@@ -633,13 +1048,15 @@ proc installRollbackSnapshotUnderWriteLock(
     # succeeds. Show the image in RAM and block WAL writes. Then `compact()`
     # or a reopen syncs the directory first and finishes the install.
     closeOsFile(st.walFile)
+    var detached: DetachedSwapState
     withLock st.lock:
-      swapInStagedSnapshotLocked(st, src, staged)
+      swapInStagedSnapshotLocked(st, src, staged, outDetached = addr detached)
       markRollbackInstallPendingLocked(st)
       # `swapInStateLocked` marked the image durable. But a power loss can
       # remove the name `rollback.cow` and bring back the old history. No
       # frame of the history in RAM is durable yet.
       st.durableFrameSeq = 0'u64
+    reclaimDetachedSwapUnlocked(st, detached)
     return err(
       cowErr(
         dr.error.kind,
@@ -650,8 +1067,9 @@ proc installRollbackSnapshotUnderWriteLock(
   # Phase 2: the install is committed. Empty the old WAL, then rename.
   closeOsFile(st.walFile)
   let fin = finishPendingRollbackIo(dir, nameDurable = true)
+  var detached: DetachedSwapState
   withLock st.lock:
-    swapInStagedSnapshotLocked(st, src, staged)
+    swapInStagedSnapshotLocked(st, src, staged, outDetached = addr detached)
     if fin.isErr:
       # Live RAM already shows the committed image. Block WAL writes until
       # `compact()` or a reopen finishes the install on disk.
@@ -659,6 +1077,7 @@ proc installRollbackSnapshotUnderWriteLock(
     else:
       st.rollbackPending = false
       st.walDirSynced = true
+  reclaimDetachedSwapUnlocked(st, detached)
   if fin.isErr:
     let e = fin.error
     return err(
@@ -682,11 +1101,12 @@ proc installForwardSnapshotUnderWriteLock(
     discard unlinkFileSafe(tmpPath, syncDir = false)
     return err(wt.error)
   ?renameFileAtomic(tmpPath, snapPath(dir))
+  var detached: DetachedSwapState
   withLock st.lock:
     let oldWalSize = st.walSize
     let oldWalPoisoned = st.walPoisoned
     let priorDurable = st.durableFrameSeq
-    swapInStagedSnapshotLocked(st, src, staged, walSize = oldWalSize)
+    swapInStagedSnapshotLocked(st, src, staged, walSize = oldWalSize, outDetached = addr detached)
     st.walPoisoned = oldWalPoisoned
     st.walDirSynced = false
     # Until the directory sync below succeeds, a power loss can bring back the
@@ -695,6 +1115,7 @@ proc installForwardSnapshotUnderWriteLock(
     # runs, so set it before `lock` is released.
     st.walSynced = false
     st.durableFrameSeq = min(priorDurable, st.writtenFrameSeq)
+  reclaimDetachedSwapUnlocked(st, detached)
   # Sync the new name before the WAL shrinks, also with `sync = false`. If a
   # power loss keeps the empty WAL and the old snapshot, durable frames go.
   ?fsyncDir(dir)
@@ -711,6 +1132,7 @@ proc installSnapshotUnderWriteLock(
     src: SnapImageSource,
     staged: var StagedSnapshot,
     sync: bool,
+    keepRamSnap = true,
 ): Result[uint64, CowError] {.gcsafe.} =
   ## Installs a verified, fully built replacement state. The caller holds
   ## `writeLock` (from `acquireWriteLockWaitCompact`) and not `lock`, and checked
@@ -736,15 +1158,18 @@ proc installSnapshotUnderWriteLock(
 
   if dir.len == 0:
     var buf: CBuf
-    let cr = copyImageToCBuf(src, buf)
-    if cr.isErr:
-      buf.freeBuf()
-      return err(cr.error)
+    if keepRamSnap:
+      let cr = copyImageToCBuf(src, buf)
+      if cr.isErr:
+        buf.freeBuf()
+        return err(cr.error)
+    var detached: DetachedSwapState
     withLock st.lock:
       st.ramSnap.freeBuf()
       st.ramSnap = buf
       st.ramWal.clear()
-      swapInStagedSnapshotLocked(st, src, staged)
+      swapInStagedSnapshotLocked(st, src, staged, outDetached = addr detached)
+    reclaimDetachedSwapUnlocked(st, detached)
     return ok(staged.builtSeq)
 
   withLock st.lock:
@@ -828,55 +1253,49 @@ proc applySnapshot*(
   ?checkWritable(v)
   if raw.len == 0:
     return err(cowErr(cowCorrupt, "snapshot payload is empty"))
-  let decSnap = ?decodeSnapshot(raw)
+  var hdr: SnapshotHeader
+  let verifiedCrc = ?verifySnapshotCrc(raw, hdr)
   acquireWriteLockWaitCompact(v.raw)
   defer:
     release(v.raw.writeLock)
   var prep: SnapshotInstallPrep
   withLock v.raw.lock:
-    prep = ?prepareSnapshotInstallLocked(v.raw, decSnap.lastFrameSeq, allowRollback)
+    prep = ?prepareSnapshotInstallLocked(v.raw, hdr.lastFrameSeq, allowRollback)
 
-  # Build the complete replacement arena & B-tree off-line before touching disk.
+  # Stream directly from `raw` into the replacement arena & B-tree without
+  # materializing intermediate `blocks`/`entries`/`seenKeys` copies.
   var staged: StagedSnapshot
-  var emptyFrames: array[0, WalFrame]
-  ?buildStateFromDecoded(
-    BuildStateSpec(
-      volId: v.raw.id,
-      maxBytes: prep.maxBytes,
-      maxKeys: prep.maxKeys,
-      genBase: prep.genBase,
-      hasSnap: true,
-      bindSeq: addr v.raw.nextBindSeq,
-    ),
-    decSnap,
-    emptyFrames,
-    staged.arena,
-    staged.entries,
-    staged.builtSeq,
+  staged.arena = initArena(v.raw.id, prep.maxBytes, genBase = prep.genBase)
+  staged.entries = initBTree[string, LiveEntry]()
+  let target = RecoveryTarget(
+    arena: addr staged.arena,
+    entries: addr staged.entries,
+    volId: v.raw.id,
+    modRev: addr staged.builtModRev,
+    maxKeys: prep.maxKeys,
+    maxBytes: prep.maxBytes,
   )
-  staged.newLineage = if decSnap.lineageId != 0'u64: decSnap.lineageId else: prep.curLineage
+  let lr = streamLoadSnapshotMemInto(raw, hdr, target, staged.builtSeq)
+  if lr.isErr:
+    staged.entries.clear()
+    staged.arena.destroyArena()
+    return err(lr.error)
+  staged.newLineage = if hdr.lineageId != 0'u64: hdr.lineageId else: prep.curLineage
   let src = SnapImageSource(
     isFile: false,
     data: cast[ptr UncheckedArray[byte]](unsafeAddr raw[0]),
     base: SnapBase(
       size: int64(raw.len),
-      crc: storedSnapshotCrc(raw),
-      lineageId: decSnap.lineageId,
-      lastFrameSeq: decSnap.lastFrameSeq,
+      crc: verifiedCrc,
+      lineageId: hdr.lineageId,
+      lastFrameSeq: hdr.lastFrameSeq,
     ),
   )
   installSnapshotUnderWriteLock(v.raw, src, staged, sync)
 
-proc applySnapshotFromFile*(
-    v: Volume, srcPath: string, sync = true, allowRollback = false
+proc applySnapshotFromFileImpl(
+    v: Volume, srcPath: string, sync: bool, allowRollback: bool, keepRamSnap: bool
 ): Result[uint64, CowError] =
-  ## Installs the `CSNP` snapshot file at `srcPath` (for example a `backupTo`
-  ## image) like `applySnapshot`, without ever holding the whole file in a
-  ## `seq[byte]`: it verifies the header and the whole-file CRC32C through a
-  ## 64 KiB buffer, streams the image into a new arena (peak RAM is about the
-  ## old state plus the new state), then copies the file into place with the
-  ## same forward or crash-atomic two-phase `rollback.cow` protocol. A file
-  ## that changes after its verification gives `cowCorrupt`.
   ?checkWritable(v)
   if srcPath.len == 0:
     return err(cowErr(cowInvalidArg, "snapshot path is empty"))
@@ -905,8 +1324,9 @@ proc applySnapshotFromFile*(
     arena: addr staged.arena,
     entries: addr staged.entries,
     volId: v.raw.id,
-    bindSeq: addr v.raw.nextBindSeq,
+    modRev: addr staged.builtModRev,
     maxKeys: prep.maxKeys,
+    maxBytes: prep.maxBytes,
   )
   let lr = streamLoadSnapshotInto(
     sf, size, target, staged.builtSeq, outBodyCrc = addr loadedCrc,
@@ -925,19 +1345,48 @@ proc applySnapshotFromFile*(
       size: size, crc: verifiedCrc, lineageId: hdr.lineageId, lastFrameSeq: hdr.lastFrameSeq
     ),
   )
-  installSnapshotUnderWriteLock(v.raw, src, staged, sync)
+  installSnapshotUnderWriteLock(v.raw, src, staged, sync, keepRamSnap = keepRamSnap)
 
-proc validateReplicationStreamLocked(
-    st: ptr VolumeState,
-    raw: openArray[byte],
+proc applySnapshotFromFile*(
+    v: Volume, srcPath: string, sync = true, allowRollback = false
+): Result[uint64, CowError] =
+  ## Installs the `CSNP` snapshot file at `srcPath` (for example a `backupTo`
+  ## image) like `applySnapshot`, without ever holding the whole file in a
+  ## `seq[byte]`: it verifies the header and the whole-file CRC32C through a
+  ## 64 KiB buffer, streams the image into a new arena (peak RAM is about the
+  ## old state plus the new state), then copies the file into place with the
+  ## same forward or crash-atomic two-phase `rollback.cow` protocol. A file
+  ## that changes after its verification gives `cowCorrupt`.
+  applySnapshotFromFileImpl(v, srcPath, sync, allowRollback, keepRamSnap = true)
+
+proc applySnapshotFromFileNoCache*(
+    v: Volume, srcPath: string
+): Result[uint64, CowError] =
+  ## Internal for `cowctl`: installs `srcPath` into a RAM volume without keeping
+  ## a redundant raw copy in `ramSnap` (saves 1 full file pass and >50% RAM).
+  applySnapshotFromFileImpl(v, srcPath, sync = false, allowRollback = true, keepRamSnap = false)
+
+type ReplFollowerState = object
+  writtenFrameSeq: uint64
+  durableFrameSeq: uint64
+  entriesLen: int
+  snapBaseSize: int64
+  lineageId: uint64
+  maxBytes: uint64
+  maxKeys: uint64
+
+proc validateReplicationStream(
+    fs: ReplFollowerState,
+    decoded: WalDecodeResult,
     stopSeq: uint64,
-    toApply: var seq[WalFrame],
+    firstIdx, lastIdx: var int,
     adoptLineage: var uint64,
 ): Result[void, CowError] {.gcsafe.} =
-  ## Decodes and verifies CRC32C, lineage, monotonicity, and strict sequence
-  ## continuity across the ENTIRE incoming stream before selecting frames up to
-  ## `stopSeq` for application.
-  let decoded = decodeWalFrames(raw, sinceSeq = 0'u64, stopAtSeq = high(uint64))
+  ## Validates lineage, monotonicity, and strict sequence continuity across
+  ## an already-decoded WAL stream strictly OUTSIDE `st.lock` (under `writeLock`
+  ## so `fs` is immutable), returning `[firstIdx, lastIdx)` up to `stopSeq`.
+  firstIdx = 0
+  lastIdx = 0
   if decoded.unsupported:
     return err(cowErr(cowUnsupportedFormat, "replication stream holds a frame with an unsupported format"))
   if decoded.truncatedTail or decoded.corruptMiddle:
@@ -949,51 +1398,58 @@ proc validateReplicationStreamLocked(
   # takes the history of the stream. A follower with a snapshot keeps the
   # lineage of that snapshot, also if the snapshot is empty at seq 0.
   let followerEmpty =
-    st.writtenFrameSeq == 0'u64 and st.durableFrameSeq == 0'u64 and
-    st.entries.len == 0 and st.snapBase.size == 0'i64
-  var expectLineage = st.lineageId
+    fs.writtenFrameSeq == 0'u64 and fs.durableFrameSeq == 0'u64 and
+    fs.entriesLen == 0 and fs.snapBaseSize == 0'i64
+  var expectLineage = fs.lineageId
   if followerEmpty and decoded.lineageId != 0'u64:
     expectLineage = decoded.lineageId
-  for frame in decoded.frames:
-    if frame.lineageId == 0'u64:
-      return err(cowErr(cowCorrupt, "replication frame #" & $frame.seqNo & " has no lineage ID"))
-    if frame.lineageId != expectLineage:
+  for i in 0 ..< decoded.frames.len:
+    let fSeq = decoded.frames[i].seqNo
+    let fLin = decoded.frames[i].lineageId
+    if fLin == 0'u64:
+      return err(cowErr(cowCorrupt, "replication frame #" & $fSeq & " has no lineage ID"))
+    if fLin != expectLineage:
       return err(
         cowErr(
           cowSeqGap,
-          "replication frame #" & $frame.seqNo & " belongs to another database history (lineage " &
-          $frame.lineageId & ", follower " & $st.lineageId & "); snapshot catch-up required",
+          "replication frame #" & $fSeq & " belongs to another database history (lineage " &
+          $fLin & ", follower " & $fs.lineageId & "); snapshot catch-up required",
         )
       )
 
   # Check the order and the continuity of the whole stream before the stop
   # point applies, so a gap that skips `stopAtSeq` is an error.
   var prevStreamSeq = 0'u64
-  var expectedNext = st.writtenFrameSeq + 1'u64
-  for frame in decoded.frames:
-    if prevStreamSeq > 0'u64 and frame.seqNo <= prevStreamSeq:
+  var expectedNext = fs.writtenFrameSeq + 1'u64
+  var haveFirst = false
+  for i in 0 ..< decoded.frames.len:
+    let fSeq = decoded.frames[i].seqNo
+    if prevStreamSeq > 0'u64 and fSeq <= prevStreamSeq:
       return err(
         cowErr(
           cowSeqGap,
-          "non-monotonic or duplicate WAL frame sequence #" & $frame.seqNo &
+          "non-monotonic or duplicate WAL frame sequence #" & $fSeq &
           " after #" & $prevStreamSeq,
         )
       )
-    prevStreamSeq = frame.seqNo
-    if frame.seqNo <= st.writtenFrameSeq:
+    prevStreamSeq = fSeq
+    if fSeq <= fs.writtenFrameSeq:
       continue
-    if frame.seqNo != expectedNext:
+    if fSeq != expectedNext:
       return err(
         cowErr(
           cowSeqGap,
           "WAL replication sequence gap: expected #" & $expectedNext &
-          ", got #" & $frame.seqNo,
+          ", got #" & $fSeq,
         )
       )
     inc expectedNext
-    if frame.seqNo <= stopSeq:
-      toApply.add(frame)
-  if toApply.len > 0 and followerEmpty and expectLineage != st.lineageId:
+    if fSeq <= stopSeq:
+      if not haveFirst:
+        firstIdx = i
+        haveFirst = true
+      lastIdx = i + 1
+  if lastIdx > firstIdx and followerEmpty and expectLineage != fs.lineageId:
     adoptLineage = expectLineage
   ok()
 
@@ -1002,7 +1458,8 @@ type ReplicatedBatchPlan = object
   persist: bool
   sync: bool
   canUnlockIo: bool
-  toApply: seq[WalFrame]
+  firstIdx: int
+  lastIdx: int
   adoptLineage: uint64
   sliceStart: int
   sliceEnd: int
@@ -1011,32 +1468,36 @@ type ReplicatedBatchPlan = object
 proc applyReplicatedFramesLocked(
     st: ptr VolumeState,
     raw: openArray[byte],
+    frames: openArray[WalFrame],
     repl: ReplicatedBatchPlan,
     staged: var seq[ReservedBlock],
     hookPlan: var PostWriteHookPlan,
 ): Result[int, CowError] {.gcsafe.} =
   ## Caller holds `st.writeLock` and `st.lock`. Applies a validated replication
-  ## slice into live RAM and records WAL offsets, sequence numbers, and
-  ## post-mutation hook reservations.
+  ## slice directly from `frames[repl.firstIdx ..< repl.lastIdx]` (zero deep
+  ## copy) into live RAM and records WAL offsets, sequence numbers, and hooks.
   let baseOff =
     if repl.isDisk: st.walSize
     else: int64(st.ramWal.len)
   if not repl.isDisk and repl.persist:
     st.ramWal.addBytes(raw.toOpenArray(repl.sliceStart, repl.sliceEnd - 1))
   var opIdx = 0
-  for frame in repl.toApply:
-    for op in frame.ops:
-      let r = applyOpLocked(st, op, stagedAt(staged, opIdx))
+  for fi in repl.firstIdx ..< repl.lastIdx:
+    let fSeq = frames[fi].seqNo
+    let fOff = frames[fi].fileOff
+    let fLen = frames[fi].frameLen
+    for oi in 0 ..< frames[fi].ops.len:
+      let r = applyOpLocked(st, frames[fi].ops[oi], stagedAt(staged, opIdx))
       inc opIdx
       if r.isErr:
         return err(
-          wrapErr(r.error, "applyFrames failed at seq #" & $frame.seqNo)
+          wrapErr(r.error, "applyFrames failed at seq #" & $fSeq)
         )
     if repl.isDisk or repl.persist:
-      let fStart = int(frame.fileOff)
+      let fStart = int(fOff)
       recordWalFrameOffsetLocked(
-        st, frame.seqNo, baseOff + int64(fStart - repl.sliceStart),
-        raw.toOpenArray(fStart, fStart + frame.frameLen - 1),
+        st, fSeq, baseOff + int64(fStart - repl.sliceStart),
+        raw.toOpenArray(fStart, fStart + fLen - 1),
       )
   if repl.isDisk:
     st.walSize += int64(repl.sliceEnd - repl.sliceStart)
@@ -1044,12 +1505,13 @@ proc applyReplicatedFramesLocked(
     st.walSize = int64(st.ramWal.len)
   if repl.adoptLineage != 0'u64:
     st.lineageId = repl.adoptLineage
+  let lastAppliedSeq = frames[repl.lastIdx - 1].seqNo
   if repl.isDisk or repl.persist:
-    markWalWrittenLocked(st, repl.toApply[^1].seqNo, repl.sync or not repl.isDisk)
+    markWalWrittenLocked(st, lastAppliedSeq, repl.sync or not repl.isDisk)
     # Volatile RAM replay (`persist = false`) records no frame, so it fires no
     # `onFlush` and never compacts.
     hookPlan.hookEvents.flush = Opt.some(VolumeFlushEvent(
-      seqNo: repl.toApply[^1].seqNo,
+      seqNo: lastAppliedSeq,
       opsFlushed: repl.opCount,
       frameBytes: int64(repl.sliceEnd - repl.sliceStart),
       walBytes: st.walSize,
@@ -1061,9 +1523,9 @@ proc applyReplicatedFramesLocked(
   else:
     # Volatile replay records no frame, so a `crash()` returns to the last
     # recoverable frame. `durableFrameSeq` stays there until `compact()`.
-    st.writtenFrameSeq = repl.toApply[^1].seqNo
+    st.writtenFrameSeq = lastAppliedSeq
     st.walSynced = false
-  ok(repl.toApply.len)
+  ok(repl.lastIdx - repl.firstIdx)
 
 proc precheckApplyFramesLocked(
     st: ptr VolumeState, persist: bool, rawLen: int, isDisk: var bool
@@ -1095,6 +1557,165 @@ proc precheckApplyFramesLocked(
     return err(volatileFrameGapErr())
   ok(true)
 
+proc finishOneReplFrameLocked(
+    st: ptr VolumeState,
+    raw: openArray[byte],
+    repl: ReplicatedBatchPlan,
+    baseOff: int64,
+    fSeq: uint64,
+    fStart, fLen: int,
+    isFirst, isLast: bool,
+    hookPlan: var PostWriteHookPlan,
+) {.gcsafe.} =
+  ## Advances `walSize`, `walFrameIndex`, `writtenFrameSeq` (and `durableFrameSeq`),
+  ## and `lineageId` atomically for one applied replication frame under `st.lock`.
+  ## On the last frame of the stream, populates `onFlush` and auto-compact hooks.
+  if repl.isDisk:
+    recordWalFrameOffsetLocked(
+      st, fSeq, baseOff + int64(fStart - repl.sliceStart),
+      raw.toOpenArray(fStart, fStart + fLen - 1),
+    )
+    st.walSize += int64(fLen)
+  elif repl.persist:
+    let ramOff = int64(st.ramWal.len)
+    st.ramWal.addBytes(raw.toOpenArray(fStart, fStart + fLen - 1))
+    recordWalFrameOffsetLocked(
+      st, fSeq, ramOff, raw.toOpenArray(fStart, fStart + fLen - 1),
+    )
+    st.walSize = int64(st.ramWal.len)
+  if isFirst and repl.adoptLineage != 0'u64:
+    st.lineageId = repl.adoptLineage
+  if repl.isDisk or repl.persist:
+    markWalWrittenLocked(st, fSeq, repl.sync or not repl.isDisk)
+    if isLast:
+      hookPlan.hookEvents.flush = Opt.some(VolumeFlushEvent(
+        seqNo: fSeq,
+        opsFlushed: repl.opCount,
+        frameBytes: int64(repl.sliceEnd - repl.sliceStart),
+        walBytes: st.walSize,
+        snapshotBytes: st.snapBase.size,
+        synced: repl.sync or not repl.isDisk,
+      ))
+      hookPlan.needAutoCompact = shouldAutoCompactLocked(st)
+      reservePostMutationHooksLocked(st, hookPlan)
+  else:
+    st.writtenFrameSeq = fSeq
+    st.walSynced = false
+
+proc stageReplAllocsFilledUnlocked(
+    frames: openArray[WalFrame],
+    firstIdx, lastIdx: int,
+    allocSizes: openArray[int64],
+    staged: var seq[ReservedBlock],
+): Result[void, CowError] {.gcsafe.} =
+  ## Reserves all blocks for `frames[firstIdx ..< lastIdx]` and pre-fills
+  ## payload bytes + CRC32C for every non-empty `Put` strictly outside `st.lock`.
+  staged.setLen(allocSizes.len)
+  var opIdx = 0
+  var reservedCount = 0
+  for fi in firstIdx ..< lastIdx:
+    for oi in 0 ..< frames[fi].ops.len:
+      let sz = allocSizes[opIdx]
+      if sz >= 0'i64:
+        inc reservedCount
+        if frames[fi].ops[oi].kind == CowOpKind.Put and frames[fi].ops[oi].data.len > 0 and
+            int64(frames[fi].ops[oi].data.len) == sz:
+          staged[opIdx] = ?reserveBlockFilled(frames[fi].ops[oi].data)
+        else:
+          staged[opIdx] = ?reserveBlock(uint64(sz))
+      inc opIdx
+  when defined(cowFaultHooks):
+    gLastReplStagedReservedCount.store(reservedCount, moRelease)
+  ok()
+
+proc applyReplicatedFramesPerFrameUnlocked(
+    st: ptr VolumeState,
+    raw: openArray[byte],
+    frames: openArray[WalFrame],
+    repl: ReplicatedBatchPlan,
+    staged: var seq[ReservedBlock],
+    hookPlan: var PostWriteHookPlan,
+): Result[int, CowError] {.gcsafe.} =
+  ## Caller holds `st.writeLock` and NOT `st.lock`. Applies each frame in
+  ## `frames[repl.firstIdx ..< repl.lastIdx]` in its own brief `st.lock` hold
+  ## (routing `DelRange` or large `{Put, Del}` frames through
+  ## `buildUnlockedBatchWorkTree` outside `st.lock`) and yields between frames
+  ## so standby readers never stall during multi-frame catch-up.
+  var baseOff = 0'i64
+  withLock st.lock:
+    baseOff = if repl.isDisk: st.walSize else: int64(st.ramWal.len)
+  let maxBytes = st.arena.maxBytes
+  var opIdx = 0
+  for fi in repl.firstIdx ..< repl.lastIdx:
+    let fSeq = frames[fi].seqNo
+    let fStart = int(frames[fi].fileOff)
+    let fLen = frames[fi].frameLen
+    let opLen = frames[fi].ops.len
+    let isFirst = (fi == repl.firstIdx)
+    let isLast = (fi == repl.lastIdx - 1)
+    if opLen > 0 and opsCanUseUnlockedTree(frames[fi].ops, maxBytes):
+      var prep: PreparedUnlockedBatch
+      let br = buildUnlockedBatchWorkTree(st, frames[fi].ops, staged, prep, stagedBase = opIdx)
+      if br.isErr:
+        return err(wrapErr(br.error, "applyFrames failed at seq #" & $fSeq))
+      var oldRoot: BTreeNode[string, LiveEntry] = nil
+      withLock st.lock:
+        oldRoot = st.entries.swapRootDetached(prep.workTree)
+        finishOneReplFrameLocked(
+          st, raw, repl, baseOff, fSeq, fStart, fLen, isFirst, isLast, hookPlan
+        )
+      finishUnlockedBatchCleanup(st, prep, oldRoot)
+    else:
+      var deadBlocks: CVec[ptr BlockHeader]
+      defer: freeDeadBlocks(deadBlocks)
+      withLock st.lock:
+        collectDeadBlocks(st, deadBlocks):
+          for oi in 0 ..< opLen:
+            let r = applyOpLocked(st, frames[fi].ops[oi], stagedAt(staged, opIdx + oi))
+            if r.isErr:
+              return err(wrapErr(r.error, "applyFrames failed at seq #" & $fSeq))
+        finishOneReplFrameLocked(
+          st, raw, repl, baseOff, fSeq, fStart, fLen, isFirst, isLast, hookPlan
+        )
+    opIdx += opLen
+    if not isLast:
+      yieldBetweenReleaseBatches()
+  ok(repl.lastIdx - repl.firstIdx)
+
+when defined(cowFaultHooks):
+  var gApplySimMaxOpsInHold: Atomic[int]
+
+  proc resetApplySimMaxHoldOps*() {.gcsafe.} =
+    gApplySimMaxOpsInHold.store(0, moRelease)
+
+  proc lastApplySimMaxHoldOps*(): int {.gcsafe.} =
+    gApplySimMaxOpsInHold.load(moAcquire)
+
+proc verifyPinnedPatchBlocksUnlocked(
+    st: ptr VolumeState, hdrs: var seq[ptr BlockHeader], doVerify: bool
+): Result[void, CowError] {.gcsafe.} =
+  ## Verifies CRC32C of live patched blocks strictly outside `st.lock`, then
+  ## releases every pinned `readerRefs` / `activeReaderPins` under `st.lock`.
+  if hdrs.len == 0:
+    return ok()
+  var bitRot = false
+  if doVerify:
+    for hdr in hdrs:
+      if crc32c(dataPtr(hdr), int(hdr.len)) != hdr.crc:
+        bitRot = true
+        break
+  withLock st.lock:
+    for hdr in hdrs:
+      dec hdr.readerRefs
+      if st.arena.activeReaderPins > 0:
+        dec st.arena.activeReaderPins
+    if bitRot:
+      inc st.bitRotDetected
+  hdrs.setLen(0)
+  if bitRot:
+    return err(blockBitRotErr())
+  ok()
+
 proc applyFrames*(
     v: Volume,
     raw: openArray[byte],
@@ -1114,9 +1735,16 @@ proc applyFrames*(
   ## * `stopAtSeq > 0` stops after frame `stopAtSeq` (point-in-time recovery).
   ##   `0` applies every frame. The order, the continuity and the lineage of
   ##   the whole stream are checked first, also after `stopAtSeq`.
-  ## * Reserves all new value blocks, then appends all new frames to
-  ##   `wal.cow` in ONE write and (with `sync = true`) ONE `fsync`, before it
-  ##   changes live RAM. An I/O error leaves the follower unchanged.
+  ## * Validates stream continuity and metadata outside `st.lock`, simulates
+  ##   one frame per brief `st.lock` hold (verifying patched block CRCs unlocked),
+  ##   reserves and pre-fills all new value blocks outside `st.lock`, appends
+  ##   all new frames to `wal.cow` in ONE write and (with `sync = true`) ONE
+  ##   `fsync`, and applies one frame per brief `st.lock` hold (routing
+  ##   `{Put, Del, DelRange}` frames with `DelRange` or `>= 256` ops through
+  ##   the unlocked tree builder; frames containing `Patch` or `Clone` apply
+  ##   under `st.lock`) so standby readers stay responsive. Tight `maxBytes` quotas whose fit depends
+  ##   on intermediate frees fall back to one atomic `st.lock` hold. An I/O
+  ##   error leaves the follower unchanged.
   ## * Fires `onFlush` and runs `autoCompactWalBytes` compaction outside the
   ##   locks, like `flush()`.
   ## * On RAM volumes, `persist = false` replays without recording the frames.
@@ -1125,55 +1753,175 @@ proc applyFrames*(
   ##   return to the last durable state.
   ?checkWritable(v)
   let stopSeq = if stopAtSeq == 0'u64: high(uint64) else: stopAtSeq
+  # Decode and CRC32C-verify the incoming replication stream strictly OUTSIDE
+  # `writeLock` and `v.raw.lock` so concurrent readers never stall on decode.
+  var preDecoded: WalDecodeResult
+  var streamHasPatchOrClone = false
+  if raw.len > 0:
+    preDecoded = decodeWalFrames(raw, sinceSeq = 0'u64, stopAtSeq = high(uint64))
+    for fi in 0 ..< preDecoded.frames.len:
+      for oi in 0 ..< preDecoded.frames[fi].ops.len:
+        if preDecoded.frames[fi].ops[oi].kind in {CowOpKind.Patch, CowOpKind.Clone}:
+          streamHasPatchOrClone = true
+          break
+      if streamHasPatchOrClone:
+        break
   var applied = 0
   var hookPlan: PostWriteHookPlan
   var staged: seq[ReservedBlock]
   defer: freeStaged(staged)
   withLock v.raw.writeLock:
     var plan = ReplicatedBatchPlan(persist: persist, sync: sync)
+    var allocSizes: seq[int64]
+    var needStageUnlocked = false
+    var canUnlockApply = false
+    var fs: ReplFollowerState
     withLock v.raw.lock:
       if not ?precheckApplyFramesLocked(v.raw, persist, raw.len, plan.isDisk):
         return ok(0)
-      # Decode every frame in the incoming stream (sinceSeq = 0) so we can detect
-      # out-of-order, duplicate, or gapped sequence numbers before applying anything.
-      ?validateReplicationStreamLocked(v.raw, raw, stopSeq, plan.toApply, plan.adoptLineage)
-      if plan.toApply.len == 0:
-        return ok(0)
-      plan.sliceStart = int(plan.toApply[0].fileOff)
-      plan.sliceEnd = int(plan.toApply[^1].fileOff) + plan.toApply[^1].frameLen
-
-      # Pre-validate all frames' ops and reserve their blocks before any write.
-      var allOps: seq[WalOp]
-      for frame in plan.toApply:
-        for op in frame.ops:
-          allOps.add(op)
-      plan.opCount = allOps.len
-      var worstAlloc = 0'u64
-      if allOps.len > 0:
-        var allocSizes: seq[int64]
-        ?validateOpsBatchLocked(
-          v.raw, allOps, includePendingWal = false, outWorstAlloc = addr worstAlloc,
-          outAllocSizes = addr allocSizes,
-        )
-        ?stageOpAllocs(allocSizes, staged)
-      plan.canUnlockIo = plan.isDisk and canUnlockForQuotaLocked(v.raw, worstAlloc)
-
-      if not plan.canUnlockIo:
-        # Write-before-apply: persist before mutating live RAM.
-        if plan.isDisk:
-          ?appendWalFrameDiskLocked(
-            v.raw, raw.toOpenArray(plan.sliceStart, plan.sliceEnd - 1), sync = sync
-          )
-        applied = ?applyReplicatedFramesLocked(v.raw, raw, plan, staged, hookPlan)
-
-    if plan.canUnlockIo:
-      # Disk mode with quota headroom: persist the verified slice with
-      # `v.raw.lock` unlocked across `osSync`, then apply under lock.
-      ?appendWalFrameDiskUnderWriteLock(
-        v.raw, raw.toOpenArray(plan.sliceStart, plan.sliceEnd - 1), sync = sync
+      fs = ReplFollowerState(
+        writtenFrameSeq: v.raw.writtenFrameSeq,
+        durableFrameSeq: v.raw.durableFrameSeq,
+        entriesLen: v.raw.entries.len,
+        snapBaseSize: v.raw.snapBase.size,
+        lineageId: v.raw.lineageId,
+        maxBytes: v.raw.arena.maxBytes,
+        maxKeys: v.raw.maxKeys,
       )
-      withLock v.raw.lock:
-        applied = ?applyReplicatedFramesLocked(v.raw, raw, plan, staged, hookPlan)
+    # `writeLock` holds follower sequence/lineage/entries constant, so stream
+    # continuity and op counting run strictly outside `st.lock`.
+    ?validateReplicationStream(
+      fs, preDecoded, stopSeq, plan.firstIdx, plan.lastIdx, plan.adoptLineage
+    )
+    if plan.lastIdx <= plan.firstIdx:
+      return ok(0)
+    plan.sliceStart = int(preDecoded.frames[plan.firstIdx].fileOff)
+    let lastFr = plan.lastIdx - 1
+    plan.sliceEnd = int(preDecoded.frames[lastFr].fileOff) + preDecoded.frames[lastFr].frameLen
+
+    var totalOps = 0
+    for fi in plan.firstIdx ..< plan.lastIdx:
+      totalOps += preDecoded.frames[fi].ops.len
+    plan.opCount = totalOps
+
+    let hasQuota = fs.maxBytes > 0'u64 or fs.maxKeys > 0'u64
+    if not hasQuota and not streamHasPatchOrClone:
+      # No quota and no Patch/Clone: skip simulator and reserve/fill outside `st.lock`.
+      needStageUnlocked = true
+      canUnlockApply = true
+      plan.canUnlockIo = plan.isDisk
+    else:
+      var worstAlloc = 0'u64
+      var splitHitFull = false
+      if totalOps > 0:
+        var sim: BatchSimState
+        withLock v.raw.lock:
+          sim = initBatchSimLocked(v.raw, includePendingWal = false)
+        allocSizes = newSeqOfCap[int64](totalOps)
+        var frameSizes: seq[int64]
+        var patchVerifyHdrs: seq[ptr BlockHeader]
+        for fi in plan.firstIdx ..< plan.lastIdx:
+          let opLen = preDecoded.frames[fi].ops.len
+          if opLen > 0:
+            # Each frame applies in its own `st.lock` hold, so a reader or
+            # snapshot can pin a block between two frames.
+            sim.hold = fi - plan.firstIdx + 1
+            var needSplit = false
+            var sr: Result[void, CowError]
+            withLock v.raw.lock:
+              sr = simValidateAndApplyOpsLocked(
+                sim, v.raw,
+                cast[ptr UncheckedArray[WalOp]](unsafeAddr preDecoded.frames[fi].ops[0]),
+                opLen,
+                SimOpts(
+                  checkWalPayload: false, allowSplit: false,
+                  trackMutated: false, hardOpCountLimit: false,
+                  laterRequestsShareSim: fi + 1 < plan.lastIdx,
+                ),
+                outNeedSplit = needSplit, outAllocSizes = addr frameSizes,
+                outPatchVerifyHdrs = addr patchVerifyHdrs,
+              )
+              when defined(cowFaultHooks):
+                if opLen > gApplySimMaxOpsInHold.load(moRelaxed):
+                  gApplySimMaxOpsInHold.store(opLen, moRelease)
+            let vr = verifyPinnedPatchBlocksUnlocked(v.raw, patchVerifyHdrs, doVerify = sr.isOk)
+            if sr.isErr:
+              if sr.error.kind == cowFull and fs.maxBytes > 0'u64:
+                splitHitFull = true
+                break
+              return err(sr.error)
+            ?vr
+            allocSizes.add(frameSizes)
+          if fi + 1 < plan.lastIdx:
+            yieldBetweenReleaseBatches()
+        worstAlloc = sim.worstAlloc
+
+      if not splitHitFull:
+        withLock v.raw.lock:
+          canUnlockApply = quotaCoversAllocLocked(v.raw, worstAlloc)
+      plan.canUnlockIo = plan.isDisk and canUnlockApply
+      if not canUnlockApply:
+        # Tight `maxBytes` quota (depends on intermediate frees or racing pins):
+        # re-validate, reserve, write WAL, and apply atomically in one `st.lock` hold.
+        withLock v.raw.lock:
+          if totalOps > 0:
+            var sim2 = initBatchSimLocked(v.raw, includePendingWal = false)
+            allocSizes.setLen(0)
+            var frameSizes: seq[int64]
+            var holdOps = 0
+            for fi in plan.firstIdx ..< plan.lastIdx:
+              let opLen = preDecoded.frames[fi].ops.len
+              if opLen > 0:
+                var needSplit = false
+                ?simValidateAndApplyOpsLocked(
+                  sim2, v.raw,
+                  cast[ptr UncheckedArray[WalOp]](unsafeAddr preDecoded.frames[fi].ops[0]),
+                  opLen,
+                  SimOpts(
+                    checkWalPayload: false, allowSplit: false,
+                    trackMutated: false, hardOpCountLimit: false,
+                    laterRequestsShareSim: fi + 1 < plan.lastIdx,
+                  ),
+                  outNeedSplit = needSplit, outAllocSizes = addr frameSizes,
+                )
+                allocSizes.add(frameSizes)
+                holdOps += opLen
+            when defined(cowFaultHooks):
+              if holdOps > gApplySimMaxOpsInHold.load(moRelaxed):
+                gApplySimMaxOpsInHold.store(holdOps, moRelease)
+            ?stageOpAllocs(allocSizes, staged)
+          if plan.isDisk:
+            ?appendWalFrameDiskLocked(
+              v.raw, raw.toOpenArray(plan.sliceStart, plan.sliceEnd - 1), sync = sync
+            )
+          applied = ?applyReplicatedFramesLocked(
+            v.raw, raw, preDecoded.frames, plan, staged, hookPlan
+          )
+
+    if canUnlockApply:
+      if needStageUnlocked and plan.opCount > 0:
+        allocSizes = newSeqOfCap[int64](plan.opCount)
+        for fi in plan.firstIdx ..< plan.lastIdx:
+          for oi in 0 ..< preDecoded.frames[fi].ops.len:
+            let op = addr preDecoded.frames[fi].ops[oi]
+            if op.kind == CowOpKind.Put:
+              let need = uint64(op.data.len)
+              if not blockSizeFits(need):
+                return err(volBlockTooLargeErr())
+              allocSizes.add(int64(need))
+            else:
+              allocSizes.add(-1'i64)
+      if plan.opCount > 0:
+        ?stageReplAllocsFilledUnlocked(
+          preDecoded.frames, plan.firstIdx, plan.lastIdx, allocSizes, staged
+        )
+      if plan.isDisk:
+        ?appendWalFrameDiskUnderWriteLock(
+          v.raw, raw.toOpenArray(plan.sliceStart, plan.sliceEnd - 1), sync = sync
+        )
+      applied = ?applyReplicatedFramesPerFrameUnlocked(
+        v.raw, raw, preDecoded.frames, plan, staged, hookPlan
+      )
 
   ?runPostMutationAutoCompactAndHooks(v, hookPlan)
   ok(applied)

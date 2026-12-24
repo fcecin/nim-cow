@@ -48,9 +48,9 @@
         Inside a <code>Volume</code>, you can store ordinary Nim <code>object</code> values in a
         <code>Collection[T]</code> opened with <code>openCollection[Plot](vol, "plots", indexes = ...).get()</code>,
         where <code>"plots"</code> names the collection's namespace prefix. A <code>Collection[T]</code>
-        serializes fields automatically into portable binary bytes and updates every secondary index atomically
-        whenever you write or delete a record. Like <code>VolumeCursor</code> and <code>VolumeTx</code>, each
-        <code>Collection[T]</code> handle is thread-local: open one per worker thread on a shared
+        serializes fields automatically into portable RFC 8949 CBOR bytes and updates every secondary index
+        atomically whenever you write or delete a record. Like <code>VolumeCursor</code> and <code>VolumeTx</code>,
+        each <code>Collection[T]</code> handle is thread-local: open one per worker thread on a shared
         <code>Volume</code> (per-namespace writes serialize safely underneath).
       </p>
 
@@ -211,8 +211,10 @@ withMemoryVolume(vol):
         When inserting or deleting many typed records at once, <code>putBatch</code> and <code>delBatch</code>
         diff all primary keys and derived secondary-index entries inside one atomic <code>WriteBatch</code> — and
         one WAL <code>fsync</code> on a default <code>durSync</code> volume (in <code>durManual</code> mode, pass
-        <code>flushNow = true</code> for the same). If any item fails encoding or quota checks,
-        nothing is committed to RAM.
+        <code>flushNow = true</code> for the same). If any item fails encoding or quota checks, nothing is
+        committed to RAM. Calling <code>jobs.count().get()</code> returns the live record count in O(log N) time
+        via B-tree subtree counts without reading or decoding records (<code>countExact</code>,
+        <code>countPrefix</code>, and <code>countRange</code> do the same on secondary indexes).
       </p>
 
       <pre><code>import cow/sugar
@@ -257,21 +259,24 @@ total jobs: 2</code></pre>
 
       <p>
         Some values belong to only one record, such as a cow's ear tag. Declare that constraint with
-        <code>indexDef[Cow]("by_tag", extractor, unique = true)</code>. Every write checks the index under the
-        collection's write lock, so any <code>put</code>, <code>putBatch</code>, <code>update</code>,
-        <code>putIfAbsent</code>, or <code>putIfVersion</code> that assigns a tag already owned by another record
-        fails with <code>cowAlreadyExists</code> and leaves the store unchanged. Re-writing a record with its own
-        tag still succeeds, and a single <code>putBatch</code> can swap tags between two records. The catalog
-        persists the <code>unique</code> flag, so toggling it counts as a schema change just like bumping
-        <code>version</code>.
+        <code>indexDef[Cow]("by_tag", extractor, unique = true)</code>. Unique index entries store point keys
+        checked inside <code>VolumeTx</code>'s serializable read set, so concurrent writers still coalesce into
+        group commit while any <code>put</code>, <code>putBatch</code>, <code>update</code>,
+        <code>putIfAbsent</code>, <code>putIfVersion</code>, or <code>insert</code> that assigns a tag already
+        owned by another record fails with <code>cowAlreadyExists</code> and leaves the store unchanged. Re-writing
+        a record with its own tag still succeeds, and a single <code>putBatch</code> can swap tags between two
+        records. The catalog persists the <code>unique</code> flag, so toggling it counts as a schema change just
+        like bumping <code>version</code>.
       </p>
 
       <p>
-        <code>herd.nextSequence()</code> advances a durable monotonic counter starting at <code>1</code>; no two
-        calls ever receive the same number, even across concurrent threads. Primary keys can also be
-        <code>uint64</code> or <code>int64</code> values: <code>herd.put(7'u64, cow)</code> stores the record
-        under <code>cowKey(7'u64)</code> so keys sort numerically. Queries return that encoded key, and
-        <code>cowKeyToU64</code> decodes the integer back.
+        <code>herd.insert(cow)</code> assigns the next durable monotonic <code>uint64</code> ID starting at
+        <code>1</code>, checks every <code>unique</code> index, and writes the record and all indexes in one atomic
+        commit (one <code>fsync</code>, and a rejected duplicate never burns an ID). When you need to reserve an ID
+        ahead of time, <code>herd.nextSequence()</code> advances the same counter directly; primary keys can also
+        be explicit <code>uint64</code> values via <code>herd.put(7'u64, cow)</code> (stored under
+        <code>cowKey(7'u64)</code> so keys sort numerically, decoded back with <code>cowKeyToU64</code>; wrap
+        signed <code>int64</code> keys explicitly with <code>cowKey(i)</code>).
       </p>
 
       <pre><code>import cow/sugar
@@ -291,11 +296,9 @@ withVolume(vol, "coop_herd"):
   ).get()
 
   for (name, tag) in [("Mimosa", "BR-0041"), ("Estrela", "BR-0042")]:
-    let id = herd.nextSequence().get()
-    herd.put(id, Cow(name: name, earTag: tag)).get()
+    discard herd.insert(Cow(name: name, earTag: tag)).get()
 
-  let id3 = herd.nextSequence().get()
-  let dup = herd.put(id3, Cow(name: "Pintada", earTag: "BR-0041"))
+  let dup = herd.insert(Cow(name: "Pintada", earTag: "BR-0041"))
   echo "duplicate tag: ", dup.error.kind
   echo "cow 2: ", herd.get(2'u64).get().name
   let hit = herd.queryExact("by_tag", "BR-0041").get()[0]
@@ -310,7 +313,55 @@ withVolume(vol, "coop_herd"):
       <pre class="output"><code>duplicate tag: cowAlreadyExists
 cow 2: Estrela
 BR-0041: Mimosa (id 1)
-next id: 4</code></pre>
+next id: 3</code></pre>
+
+      <h2 id="transactions-across-collections">Transactions across collections</h2>
+
+      <p>
+        Every <code>Collection[T]</code> mutation stages through the same optimistic <code>VolumeTx</code> engine
+        from Chapter 4. That means you can compose reads and writes across multiple collections — and even raw
+        <code>Volume</code> keys — inside one <code>vol.withTx(tx)</code> block using
+        <code>col.get(tx, pk)</code>, <code>col.exists(tx, pk)</code>, <code>col.put(tx, pk, val)</code>,
+        <code>col.del(tx, pk)</code>, <code>col.nextSequence(tx)</code>, and <code>col.insert(tx, val)</code>.
+        Every primary record, secondary index, unique constraint, and outbox entry commits in a single WAL frame
+        and a single <code>fsync</code> — or retries together if another thread raced on any touched key.
+      </p>
+
+      <pre><code>import cow/sugar
+
+type
+  Cow = object
+    name: string
+    earTag: string
+  Event = object
+    kind: string
+    earTag: string
+
+wipeVolumeDir("coop_tx").get()
+withVolume(vol, "coop_tx"):
+  let herd = openCollection[Cow](
+    vol,
+    "herd",
+    indexes = [
+      indexDef[Cow]("by_tag", func(c: Cow): seq[string] = @[c.earTag], unique = true),
+    ],
+  ).get()
+  let outbox = openCollection[Event](vol, "outbox").get()
+
+  vol.withTx(tx):
+    discard herd.insert(tx, Cow(name: "Mimosa", earTag: "BR-0041")).get()
+    discard outbox.insert(tx, Event(kind: "registered", earTag: "BR-0041")).get()
+
+  echo "herd count: ", herd.count().get()
+  echo "outbox event: ", outbox.get(1'u64).get().kind</code></pre>
+
+      <p>
+        Save the program as <code>coop_tx.nim</code> and run <code>nim c -r coop_tx.nim</code>. The program
+        prints:
+      </p>
+
+      <pre class="output"><code>herd count: 1
+outbox event: registered</code></pre>
 
       <h2 id="evolving-schemas-and-verifying-indexes">Evolving schemas and verifying indexes</h2>
 
@@ -406,7 +457,7 @@ exact north: 2</code></pre>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/diagrams.js?v=64acdc74"></script>
+    <script src="assets/diagrams.js?v=38504fce"></script>
     <script src="assets/book.js?v=ecbcc2bc"></script>
   </body>
 </html>

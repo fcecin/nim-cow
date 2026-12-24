@@ -20,7 +20,7 @@ proc encodeTaggedFrame(magic: array[4, byte], body: openArray[byte]): seq[byte] 
   storeU32LE(result, TaggedFlagsPos, 0'u32)
   if body.len > 0:
     copyMem(addr result[SegTaggedHeaderSize], unsafeAddr body[0], body.len)
-  let crc = crc32(result.toOpenArray(0, SegTaggedHeaderSize + body.len - 1))
+  let crc = crc32c(result.toOpenArray(0, SegTaggedHeaderSize + body.len - 1))
   storeU32LE(result, SegTaggedHeaderSize + body.len, crc)
 
 proc checkTaggedVersion(label: string, hdrBytes: openArray[byte]): Result[void, CowError] =
@@ -48,9 +48,94 @@ proc checkTaggedFrame(
   if not hasMagicAt(raw, 0, magic):
     return err(cowErr(cowCorrupt, "bad " & label & " magic"))
   let bodyEnd = raw.len - 4
-  if crc32(raw.toOpenArray(0, bodyEnd - 1)) != loadU32LE(raw, bodyEnd):
+  if crc32c(raw.toOpenArray(0, bodyEnd - 1)) != loadU32LE(raw, bodyEnd):
     return err(cowErr(cowBitRot, label & " checksum mismatch"))
   checkTaggedVersion(label, raw)
+
+proc streamCheckTaggedFrameDisk(
+    path: string,
+    magic: array[4, byte],
+    headerSize: int,
+    label: string,
+    outExists: var bool,
+    outBytes: var uint64,
+): Result[void, CowError] {.gcsafe.} =
+  ## Streams a tagged `.meta` or `.idx` file on disk through a 64 KiB buffer
+  ## checking magic, whole-file CRC32C (`cowBitRot`), and format version without
+  ## loading the file body into RAM.
+  outExists = false
+  outBytes = 0'u64
+  let fOpt = ?openOsFileIfExists(path, omRead)
+  if fOpt.isNone:
+    return ok()
+  outExists = true
+  var f = fOpt.get()
+  defer: closeOsFile(f)
+  let size = ?osFileSize(f)
+  outBytes = uint64(max(0'i64, size))
+  if size < int64(headerSize + 4):
+    return err(cowErr(cowCorrupt, label & " truncated"))
+  var hdrBytes: array[SegIdxHeaderSize, byte]
+  ?osPreadExact(f, addr hdrBytes[0], headerSize, 0'i64)
+  if not hasMagicAt(hdrBytes.toOpenArray(0, headerSize - 1), 0, magic):
+    return err(cowErr(cowCorrupt, "bad " & label & " magic"))
+  let bodyEnd = size - 4'i64
+  let bodyLen = bodyEnd - int64(headerSize)
+  var crc = crc32cUpdate(Crc32Init, hdrBytes.toOpenArray(0, headerSize - 1))
+  if bodyLen > 0'i64:
+    var buf = newSeq[byte](int(min(bodyLen, int64(StreamBufCap))))
+    var pos = int64(headerSize)
+    while pos < bodyEnd:
+      let n = int(min(bodyEnd - pos, int64(buf.len)))
+      ?osPreadExact(f, addr buf[0], n, pos)
+      crc = crc32cUpdate(crc, buf.toOpenArray(0, n - 1))
+      pos += int64(n)
+  var footer: array[4, byte]
+  ?osPreadExact(f, addr footer[0], 4, bodyEnd)
+  if (not crc) != loadU32LE(footer, 0):
+    return err(cowErr(cowBitRot, label & " checksum mismatch"))
+  checkTaggedVersion(label, hdrBytes.toOpenArray(0, headerSize - 1))
+
+proc readTaggedFrameSingleCopyDisk(
+    path: string,
+    magic: array[4, byte],
+    headerSize: int,
+    label: string,
+    outExists: var bool,
+): Result[seq[byte], CowError] {.gcsafe.} =
+  ## Reads a tagged `.idx` or `.meta` file directly into one body buffer while
+  ## verifying magic, whole-file CRC32C (`cowBitRot`), and version — avoiding
+  ## holding two full copies of the body in RAM.
+  outExists = false
+  let fOpt = ?openOsFileIfExists(path, omRead)
+  if fOpt.isNone:
+    return ok(newSeq[byte](0))
+  outExists = true
+  var f = fOpt.get()
+  defer: closeOsFile(f)
+  let size = ?osFileSize(f)
+  if size < int64(headerSize + 4):
+    return err(cowErr(cowCorrupt, label & " truncated"))
+  var hdrBytes: array[SegIdxHeaderSize, byte]
+  ?osPreadExact(f, addr hdrBytes[0], headerSize, 0'i64)
+  if not hasMagicAt(hdrBytes.toOpenArray(0, headerSize - 1), 0, magic):
+    return err(cowErr(cowCorrupt, "bad " & label & " magic"))
+  let bodyLen64 = size - int64(headerSize + 4)
+  if uint64(bodyLen64) > uint64(high(int)):
+    return err(cowErr(cowUnsupportedFormat, label & " exceeds platform size limit"))
+  let bodyLen = int(bodyLen64)
+  var body = newSeq[byte](bodyLen)
+  if bodyLen > 0:
+    ?osPreadExact(f, addr body[0], bodyLen, int64(headerSize))
+  var footer: array[4, byte]
+  ?osPreadExact(f, addr footer[0], 4, size - 4'i64)
+  var crc = crc32cUpdate(Crc32Init, hdrBytes.toOpenArray(0, headerSize - 1))
+  if bodyLen > 0:
+    crc = crc32cUpdate(crc, body)
+  if (not crc) != loadU32LE(footer, 0):
+    return err(cowErr(cowBitRot, label & " checksum mismatch"))
+  ?checkTaggedVersion(label, hdrBytes.toOpenArray(0, headerSize - 1))
+  ok(move(body))
 
 proc decodeTaggedFrame(
     magic: array[4, byte], label: string, raw: openArray[byte], headerSize = SegTaggedHeaderSize
@@ -74,7 +159,7 @@ proc encodeIdxFrame(
   storeU32LE(result, IdxTruncCountPos, datTailTruncCount)
   if body.len > 0:
     copyMem(addr result[SegIdxHeaderSize], unsafeAddr body[0], body.len)
-  let crc = crc32(result.toOpenArray(0, SegIdxHeaderSize + body.len - 1))
+  let crc = crc32c(result.toOpenArray(0, SegIdxHeaderSize + body.len - 1))
   storeU32LE(result, SegIdxHeaderSize + body.len, crc)
 
 func segCorruptIdxErr(segId: uint64, detail: string): CowError {.inline.} =
@@ -84,11 +169,12 @@ func segPreadIdxOobErr(): CowError {.inline.} =
   cowErr(cowInvalidArg, "preadIndexBody out of bounds")
 
 proc verifyIdxDiskBinding(
-    path: string, segId: uint64, entry: SegSizeEntry, outBytes: ptr uint64 = nil
+    path: string, segId: uint64, entry: SegSizeEntry,
+    outBytes: ptr uint64 = nil, verifyBodyCrc = true,
 ): Result[void, CowError] {.gcsafe.} =
   ## Validates a sealed `.idx` file without loading its body into RAM: magic,
-  ## streaming whole-file CRC32C, version/flags, and the `.dat` incarnation,
-  ## size, and `tailTruncCount` bound into its header by `sealIndex`. When
+  ## header version/flags, `.dat` incarnation/size/`tailTruncCount` binding,
+  ## and (when `verifyBodyCrc = true`) streaming whole-file CRC32C. When
   ## `outBytes` is non-nil, stores the file's byte length once sized.
   var f = ?openOsFile(path, omRead)
   defer: closeOsFile(f)
@@ -101,20 +187,21 @@ proc verifyIdxDiskBinding(
   ?osPreadExact(f, addr hdrBytes[0], SegIdxHeaderSize, 0'i64)
   if not hasMagicAt(hdrBytes, 0, SegIdxMagic):
     return err(segCorruptIdxErr(segId, "bad segment index magic"))
-  let bodyEnd = size - 4'i64
-  let bodyLen = bodyEnd - int64(SegIdxHeaderSize)
-  var buf = newSeq[byte](int(min(bodyLen, int64(StreamBufCap))))
-  var crc = crc32Update(Crc32Init, hdrBytes)
-  var pos = int64(SegIdxHeaderSize)
-  while pos < bodyEnd:
-    let n = int(min(bodyEnd - pos, int64(buf.len)))
-    ?osPreadExact(f, addr buf[0], n, pos)
-    crc = crc32Update(crc, buf.toOpenArray(0, n - 1))
-    pos += int64(n)
-  var footer: array[4, byte]
-  ?osPreadExact(f, addr footer[0], 4, bodyEnd)
-  if (not crc) != loadU32LE(footer, 0):
-    return err(segCorruptIdxErr(segId, "segment index checksum mismatch"))
+  if verifyBodyCrc:
+    let bodyEnd = size - 4'i64
+    let bodyLen = bodyEnd - int64(SegIdxHeaderSize)
+    var buf = newSeq[byte](int(min(bodyLen, int64(StreamBufCap))))
+    var crc = crc32cUpdate(Crc32Init, hdrBytes)
+    var pos = int64(SegIdxHeaderSize)
+    while pos < bodyEnd:
+      let n = int(min(bodyEnd - pos, int64(buf.len)))
+      ?osPreadExact(f, addr buf[0], n, pos)
+      crc = crc32cUpdate(crc, buf.toOpenArray(0, n - 1))
+      pos += int64(n)
+    var footer: array[4, byte]
+    ?osPreadExact(f, addr footer[0], 4, bodyEnd)
+    if (not crc) != loadU32LE(footer, 0):
+      return err(segCorruptIdxErr(segId, "segment index checksum mismatch"))
   ?checkTaggedVersion("segment index of segment " & $segId, hdrBytes)
   let boundInc = loadU64LE(hdrBytes, IdxIncarnationPos)
   let boundSize = loadU64LE(hdrBytes, IdxDatSizePos)
@@ -181,11 +268,13 @@ proc readIndex*(s: SegmentStore, segId: uint64): Result[seq[byte], CowError] =
   if isDisk:
     defer:
       releaseActiveRead(st)
-    let path = idxPath(dir, segId)
-    let idxRead = ?readFileIfExists(path)
-    if not idxRead.exists:
+    var exists = false
+    let body = ?readTaggedFrameSingleCopyDisk(
+      idxPath(dir, segId), SegIdxMagic, SegIdxHeaderSize, "segment index", exists
+    )
+    if not exists:
       return err(segIdxNotFoundErr(segId))
-    rawBytes = idxRead.data
+    return ok(body)
   decodeTaggedFrame(SegIdxMagic, "segment index", rawBytes, SegIdxHeaderSize)
 
 proc preadIndexBody*(
@@ -206,6 +295,10 @@ proc preadIndexBody*(
     dropSegRef(st)
   let fileOff = int64(SegIdxHeaderSize) + bodyOffset
   var dir = ""
+  var idxBox: ptr ReadFdBox = nil
+  var cachedLen = 0'i64
+  var isMiss = false
+  var missEpoch = 0'u64
   withLock st.lock:
     when defined(windows):
       waitWinReadDrainLocked(st)
@@ -226,25 +319,131 @@ proc preadIndexBody*(
       return ok(sliceBuf)
     if isSegPendingDropLocked(st, segId):
       return err(segIdxNotFoundErr(segId, dropped = true))
-    inc st.activeReads
+    # Fast hit in the read-FD LRU (1 brief lock, 1 unlocked pread syscall).
+    for i in countdown(st.readFds.len - 1, 0):
+      if st.readFds[i].segId == segId and st.readFds[i].isIdx:
+        let box = st.readFds[i]
+        if i != st.readFds.len - 1:
+          st.readFds.delAt(i)
+          st.readFds.add(box)
+        inc box.refs
+        idxBox = box
+        cachedLen = box.cachedSize
+        inc st.activeReads
+        break
+    if idxBox.isNil:
+      isMiss = true
+      missEpoch = st.readFdEpoch
+      # Pin `activeReads` before opening `.idx` outside `st.lock` so a Windows
+      # `sealIndex` reader drain waits until this open/close finishes.
+      inc st.activeReads
 
-  defer:
-    releaseActiveRead(st)
+  if isMiss:
+    # Open and size `.idx` completely outside `st.lock`.
+    var pinned = true
+    defer:
+      if pinned:
+        releaseActiveRead(st)
+    let path = idxPath(dir, segId)
+    let fOpt = ?openOsFileIfExists(path, omRead)
+    if fOpt.isNone:
+      return err(segIdxNotFoundErr(segId))
+    var f = fOpt.get()
+    let szRes = osFileSize(f)
+    if szRes.isErr:
+      closeOsFile(f)
+      return err(szRes.error)
+    let fSize = szRes.value
+    var toCloseEvicted: ptr ReadFdBox = nil
+    var closeFresh = false
+    var errOut = Opt.none(CowError)
+    withLock st.lock:
+      # Never wait on `winReadDrainLocked` here: the drain waits on our pin.
+      if st.closed:
+        closeFresh = true
+        errOut = Opt.some(segClosedErr())
+      elif isSegPendingDropLocked(st, segId):
+        closeFresh = true
+        errOut = Opt.some(segIdxNotFoundErr(segId, dropped = true))
+      else:
+        for i in countdown(st.readFds.len - 1, 0):
+          if st.readFds[i].segId == segId and st.readFds[i].isIdx:
+            let box = st.readFds[i]
+            if i != st.readFds.len - 1:
+              st.readFds.delAt(i)
+              st.readFds.add(box)
+            inc box.refs
+            idxBox = box
+            cachedLen = box.cachedSize
+            closeFresh = true
+            break
+        if idxBox.isNil:
+          # A drop or re-seal between the two locks may have replaced the file
+          # on disk; read once from `f` without caching it in `readFds`.
+          let cacheable = st.readFdEpoch == missEpoch
+          if cacheable and st.readFds.len >= st.maxOpenReadFds:
+            let victim = st.readFds[0]
+            st.readFds.delAt(0)
+            victim.detached = true
+            toCloseEvicted = detachReadFdBoxRefLocked(victim)
+          let box = cast[ptr ReadFdBox](cCalloc(1, sizeof(ReadFdBox)))
+          box.segId = segId
+          box.isIdx = true
+          box.cachedSize = fSize
+          box.file = f
+          box.refs = if cacheable: 2 else: 1
+          box.detached = not cacheable
+          if cacheable:
+            st.readFds.add(box)
+          idxBox = box
+          cachedLen = fSize
+    if closeFresh:
+      closeOsFile(f)
+    if not toCloseEvicted.isNil:
+      destroyReadFdBoxUnlocked(toCloseEvicted)
+    if errOut.isSome:
+      return err(errOut.get())
+    pinned = false # Ownership of `activeReads` pin transfers to the read cleanup below.
 
-  let path = idxPath(dir, segId)
-  let fOpt = ?openOsFileIfExists(path, omRead)
-  if fOpt.isNone:
-    return err(segIdxNotFoundErr(segId))
-  var f = fOpt.get()
-  defer: closeOsFile(f)
-  let fileLen = ?osFileSize(f)
-  let bodyEnd = fileLen - 4'i64
+  var readErr = Opt.none(CowError)
+  var outBuf: seq[byte]
+  let bodyEnd = cachedLen - 4'i64
   if fileOff > bodyEnd:
-    return err(segPreadIdxOobErr())
-  let want = int(min(int64(length), bodyEnd - fileOff))
-  var outBuf = newSeq[byte](want)
-  if want > 0:
-    ?osPreadExact(f, addr outBuf[0], want, fileOff)
+    readErr = Opt.some(segPreadIdxOobErr())
+  else:
+    let want = int(min(int64(length), bodyEnd - fileOff))
+    outBuf = newSeq[byte](want)
+    if want > 0:
+      let pr = osPreadExact(idxBox.file, addr outBuf[0], want, fileOff)
+      if pr.isErr:
+        readErr = Opt.some(pr.error)
+
+  var toCloseRelease: ptr ReadFdBox = nil
+  var toCloseEvict: ptr ReadFdBox = nil
+  var needLateUnpin = false
+  withLock st.lock:
+    if readErr.isSome and readErr.get().kind == cowIo and not idxBox.detached:
+      for i in 0 ..< st.readFds.len:
+        if st.readFds[i] == idxBox:
+          st.readFds.delAt(i)
+          idxBox.detached = true
+          toCloseEvict = detachReadFdBoxRefLocked(idxBox)
+          break
+    toCloseRelease = detachReadFdBoxRefLocked(idxBox)
+    if toCloseEvict.isNil and toCloseRelease.isNil:
+      dec st.activeReads
+      if st.activeReads == 0:
+        broadcast(st.closeCond)
+    else:
+      needLateUnpin = true
+  if not toCloseEvict.isNil:
+    destroyReadFdBoxUnlocked(toCloseEvict)
+  if not toCloseRelease.isNil:
+    destroyReadFdBoxUnlocked(toCloseRelease)
+  if needLateUnpin:
+    releaseActiveRead(st)
+  if readErr.isSome:
+    return err(readErr.get())
   ok(outBuf)
 
 proc writeMeta*(
@@ -295,8 +494,11 @@ proc writeMeta*(
           return err(segClosedErr())
         ?renameFileAtomic(tmpMeta, dstMeta)
         setMetaSizeLocked(s.raw, norm, uint64(framed.len))
+        s.raw.metaDirSynced = false
       if sync:
-        return fsyncDir(dir)
+        ?fsyncDir(dir)
+        withLock s.raw.lock:
+          s.raw.metaDirSynced = true
       return ok()
     else:
       let wr = atomicWriteFile(
@@ -308,11 +510,15 @@ proc writeMeta*(
       if wr.isOk:
         withLock s.raw.lock:
           setMetaSizeLocked(s.raw, norm, uint64(framed.len))
+          # With `sync = true`, the directory sync also covers earlier unlinks.
+          s.raw.metaDirSynced = sync
       else:
         let szOpt = statDiskFileSizeOpt(metaPath(dir, norm))
-        if szOpt.isOk and szOpt.value.isSome:
-          withLock s.raw.lock:
+        withLock s.raw.lock:
+          if szOpt.isOk and szOpt.value.isSome:
             setMetaSizeLocked(s.raw, norm, szOpt.value.get())
+          # The rename may be in place without a completed directory sync.
+          s.raw.metaDirSynced = false
       return wr
 
 proc hasMeta*(s: SegmentStore, name: string): bool =
@@ -371,11 +577,13 @@ proc readMeta*(s: SegmentStore, name: string): Result[seq[byte], CowError] =
   if isDisk:
     defer:
       releaseActiveRead(st)
-    let path = metaPath(dir, norm)
-    let metaRead = ?readFileIfExists(path)
-    if not metaRead.exists:
+    var exists = false
+    let body = ?readTaggedFrameSingleCopyDisk(
+      metaPath(dir, norm), SegMetaMagic, SegTaggedHeaderSize, "segment metadata", exists
+    )
+    if not exists:
       return err(segMetaNotFoundErr(name))
-    rawBytes = metaRead.data
+    return ok(body)
   decodeTaggedFrame(SegMetaMagic, "segment metadata", rawBytes)
 
 # --- Metadata listing, deletion, and string convenience overloads ------------

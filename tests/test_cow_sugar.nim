@@ -241,7 +241,7 @@ suite "nim-cow ergonomic sugar layer (cow/sugar)":
       check missing
 
     var savedLoc: SegmentLoc
-    withSegmentStore(segs, segDir, SegmentStoreConfig(hooks: syncOnRotate(syncOnClose = true))):
+    withSegmentStore(segs, segDir):
       savedLoc = segs.append(1'u64, "2026-12-12 | rain 4mm").get()
 
     withSegmentStore(segs, segDir):
@@ -361,14 +361,15 @@ suite "nim-cow ergonomic sugar layer (cow/sugar)":
       check v["a"] == "15+1" and v["b"] == "20+1"
       check v.stats().liveSnapshots == 0
 
-      # Collection sugar parity: len, getOrDefault, pairs
+      # Collection sugar parity: count (no deceptive O(N) len), getOrDefault, pairs
       type Note = object
         title: string
       let notes = openCollection[Note](v, "notes").get()
       notes["n1"] = Note(title: "first")
       notes["n2"] = Note(title: "second")
       check:
-        notes.len == 2
+        not compiles(notes.len)
+        notes.count().get() == 2
         notes.getOrDefault("n1", Note(title: "d")).title == "first"
         notes.getOrDefault("missing", Note(title: "d")).title == "d"
       var seen: seq[string]
@@ -445,21 +446,26 @@ suite "Sugar WriteBatch operators, reverse iterators, snapshot cursors, collecti
     withMemoryVolume(v):
       v["gone"] = "x"
       v[3'u64] = "x"
-      v[-3'i64] = "x"
+      v[cowKey(-3'i64)] = "x"
       withBatch(v, b):
         b["k"] = "v"
         b[42'u64] = "u"
-        b[-42'i64] = "i"
+        b[cowKey(-42'i64)] = "i"
         b["bytes"] = cowBytes("raw")
         b[7'u64] = cowBytes("u7")
-        b[-7'i64] = cowBytes("i7")
+        b[cowKey(-7'i64)] = cowBytes("i7")
         b.del("gone")
         b.del(3'u64)
-        b.del(-3'i64)
+        b.del(cowKey(-3'i64))
         check b.len == 9 and not b.isEmpty
-      check v["k"] == "v" and v[42'u64] == "u" and v[-42'i64] == "i"
-      check v["bytes"] == "raw" and v[7'u64] == "u7" and v[-7'i64] == "i7"
-      check "gone" notin v and 3'u64 notin v and -3'i64 notin v
+      check v["k"] == "v" and v[42'u64] == "u" and v[cowKey(-42'i64)] == "i"
+      check v["bytes"] == "raw" and v[7'u64] == "u7" and v[cowKey(-7'i64)] == "i7"
+      check "gone" notin v and 3'u64 notin v and cowKey(-3'i64) notin v
+      var intVar: int = 1
+      check not compiles(v[intVar])
+      check not compiles(v[-3'i64])
+      check not compiles(intVar in v)
+      check not compiles(-3'i64 in v)
 
   test "pairs and prefix iterate in reverse, and withCursorAt / withPrefixCursorAt read a snapshot":
     withMemoryVolume(v):
@@ -574,7 +580,180 @@ suite "Sugar WriteBatch operators, reverse iterators, snapshot cursors, collecti
         raised = e.err.kind == cowReadOnly
       check raised
     let sdir = dir / "segs"
-    withSegmentStore(segs, sdir):
-      discard segs.append(1'u64, "x", sync = true).get()
+    withSegmentStore(segs, sdir, SegmentStoreConfig(durability: durSync)):
+      discard segs.append(1'u64, "x").get()
     withSegmentStore(segs, sdir, SegmentStoreConfig(readOnly: true)):
       check segs.isReadOnly() and segs.listSegments() == @[1'u64]
+
+  test "withVolume early return or break inside an except handler still flushes durManual writes":
+    let dir = getTempDir() / ("nim_cow_sugar_exc_ret_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+
+    proc flushOnEarlyReturnInExcept(d: string): string {.raises: [CowException].} =
+      try:
+        raise newException(ValueError, "outer failure")
+      except ValueError:
+        withVolume(v, d, VolumeConfig(durability: durManual)):
+          v["recovered"] = "yes"
+          return "returned-from-except"
+      "unreachable"
+
+    check flushOnEarlyReturnInExcept(dir) == "returned-from-except"
+
+    try:
+      raise newException(ValueError, "outer-2")
+    except ValueError:
+      block stopHere:
+        withVolume(v, dir, VolumeConfig(durability: durManual)):
+          v["broke"] = "ok"
+          break stopHere
+
+    # Re-raising inside an except handler must still discard buffered writes.
+    var reraised = false
+    try:
+      try:
+        raise newException(ValueError, "outer-3")
+      except ValueError:
+        withVolume(v, dir, VolumeConfig(durability: durManual)):
+          v["dropped"] = "nope"
+          raise
+    except ValueError:
+      reraised = true
+    check reraised
+
+    withVolume(v, dir):
+      check:
+        v["recovered"] == "yes"
+        v["broke"] == "ok"
+        "dropped" notin v
+
+  test "withVolume early return inside body-local except still flushes (A05-02)":
+    let dir = getTempDir() / ("nim_cow_sugar_body_except_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+
+    proc returnInsideBodyExcept(d: string): string =
+      withVolume(v, d, VolumeConfig(durability: durManual)):
+        v["kept"] = "body-except-return"
+        try:
+          raise newException(ValueError, "handled inside body")
+        except ValueError:
+          return "returned-clean"
+      "unreachable"
+
+    check returnInsideBodyExcept(dir) == "returned-clean"
+    withVolume(v, dir):
+      check v["kept"] == "body-except-return"
+
+  test "B05-01: withVolume drops durManual writes when raising an exception saved in a handler":
+    let dir = getTempDir() / ("nim_cow_sugar_saved_exc_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+
+    proc retryThenFail(d: string) =
+      withVolume(v, d, VolumeConfig(durability: durManual)):
+        v["partial"] = "nope"
+        var lastErr: ref ValueError
+        for i in 0 ..< 2:
+          try:
+            raise newException(ValueError, "try " & $i)
+          except ValueError as e:
+            lastErr = e
+        raise lastErr
+
+    var msg = ""
+    try:
+      retryThenFail(dir)
+    except ValueError as e:
+      msg = e.msg
+    check msg == "try 1"
+    withVolume(v, dir):
+      check "partial" notin v
+
+    proc returnAfterInnerHandler(d: string) =
+      withVolume(v, d, VolumeConfig(durability: durManual)):
+        v["kept"] = "yes"
+        try:
+          raise newException(ValueError, "outer")
+        except ValueError:
+          try:
+            raise newException(KeyError, "inner")
+          except KeyError:
+            discard
+          return
+
+    returnAfterInnerHandler(dir)
+    withVolume(v, dir):
+      check "kept" in v
+
+  test "C05-01: withVolume drops durManual writes when the body raises the exception of an outer handler":
+    let dir = getTempDir() / ("nim_cow_sugar_outer_exc_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+
+    var msg = ""
+    try:
+      try:
+        raise newException(ValueError, "outer")
+      except ValueError as e:
+        withVolume(v, dir, VolumeConfig(durability: durManual)):
+          v["dropped"] = "nope"
+          raise e
+    except ValueError as e:
+      msg = e.msg
+    check msg == "outer"
+
+    # The same with a handler inside the body.
+    msg = ""
+    try:
+      try:
+        raise newException(ValueError, "outer-2")
+      except ValueError as e:
+        withVolume(v, dir, VolumeConfig(durability: durManual)):
+          v["dropped2"] = "nope"
+          try:
+            raise newException(KeyError, "inner")
+          except KeyError:
+            discard
+          raise e
+    except ValueError as e:
+      msg = e.msg
+    check msg == "outer-2"
+
+    # A close error must not hide the exception that the body raises.
+    msg = ""
+    try:
+      try:
+        raise newException(ValueError, "must not be masked")
+      except ValueError as e:
+        withMemorySegmentStore(s, SegmentStoreConfig(hooks: SegmentHooks(onClose: failingSegCloseHook))):
+          raise e
+    except ValueError as e:
+      msg = e.msg
+    except CowException:
+      msg = "masked by the close error"
+    check msg == "must not be masked"
+
+    # The body catches the outer exception again. An early return still flushes.
+    proc returnAfterCaughtOuter(d: string) =
+      try:
+        raise newException(ValueError, "outer-3")
+      except ValueError as e:
+        withVolume(v, d, VolumeConfig(durability: durManual)):
+          v["kept"] = "yes"
+          try:
+            raise e
+          except ValueError:
+            discard
+          return
+
+    returnAfterCaughtOuter(dir)
+    withVolume(v, dir):
+      check "dropped" notin v
+      check "dropped2" notin v
+      check "kept" in v

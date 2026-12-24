@@ -44,9 +44,9 @@ func osExcErr*(what: string, e: ref CatchableError): CowError {.inline.} =
   let code = if e of OSError: (ref OSError)(e).errorCode else: 0'i32
   cowErr(cowIo, what & ": " & e.msg, code)
 
-when defined(windows):
-  const WinIoMaxChunkBytes = 0x4000_0000
-    ## Maximum per-call Win32 `ReadFile`/`WriteFile` byte count (1 GiB).
+const IoMaxChunkBytes = 0x4000_0000
+  ## Maximum byte count of one OS read or write call (1 GiB). Win32 takes a
+  ## `uint32` count, and macOS refuses transfers > `INT_MAX` with `EINVAL`.
 
 # --- POSIX / Win32 FFI & OS error mapping -----------------------------------
 
@@ -75,6 +75,22 @@ when defined(posix):
   proc cFlock(fd: cint, operation: cint): cint {.importc: "flock", header: "<sys/file.h>".}
   proc cRename(oldname, newname: cstring): cint {.importc: "rename", header: "<stdio.h>".}
   proc cFtruncate(fd: cint, length: Off): cint {.importc: "ftruncate", header: "<unistd.h>".}
+
+  type CStatvfs {.importc: "struct statvfs", header: "<sys/statvfs.h>", final, pure.} = object
+    f_bsize: culong
+    f_frsize: culong
+    f_blocks: uint64
+    f_bavail: uint64
+
+  proc cStatvfs(path: cstring, buf: ptr CStatvfs): cint {.importc: "statvfs", header: "<sys/statvfs.h>".}
+
+  when defined(linux) or defined(freebsd) or defined(openbsd) or defined(netbsd) or defined(dragonfly):
+    type CIovec {.importc: "struct iovec", header: "<sys/uio.h>", final, pure.} = object
+      iov_base: pointer
+      iov_len: csize_t
+
+    proc cPreadv(fd: cint, iov: ptr CIovec, iovcnt: cint, offset: Off): int
+      {.importc: "preadv", header: "<sys/uio.h>".}
 
   proc errnoToKind(e: cint): CowErrorKind {.inline.} =
     if e == ENOSPC or e == EDQUOT:
@@ -223,6 +239,9 @@ type
       fd: cint
     elif defined(windows):
       handle: WinHandle
+    prevCleanValid*: bool
+    prevCleanWalSize*: int64
+    prevCleanLastSeq*: uint64
 
   OsOpenMode* = enum
     omRead             ## Existing file, read-only.
@@ -522,7 +541,8 @@ proc osWriteAll*(f: OsFile, data: openArray[byte]): Result[void, CowError] =
   when defined(posix):
     var written = 0
     while written < partialLimit:
-      let n = posix.write(f.fd, unsafeAddr data[written], partialLimit - written)
+      let chunk = min(partialLimit - written, IoMaxChunkBytes)
+      let n = posix.write(f.fd, unsafeAddr data[written], chunk)
       if n > 0:
         written += int(n)
       elif n < 0:
@@ -540,7 +560,7 @@ proc osWriteAll*(f: OsFile, data: openArray[byte]): Result[void, CowError] =
   elif defined(windows):
     var written = 0
     while written < partialLimit:
-      let chunk = uint32(min(partialLimit - written, WinIoMaxChunkBytes))
+      let chunk = uint32(min(partialLimit - written, IoMaxChunkBytes))
       var didWrite = 0'u32
       if winWriteFile(f.handle, unsafeAddr data[written], chunk, addr didWrite, nil) == 0:
         let e = winGetLastError()
@@ -573,8 +593,9 @@ proc osPwriteAll*(
   when defined(posix):
     var written = 0
     while written < data.len:
+      let chunk = min(data.len - written, IoMaxChunkBytes)
       let n = posix.pwrite(
-        f.fd, unsafeAddr data[written], data.len - written, Off(offset + int64(written))
+        f.fd, unsafeAddr data[written], chunk, Off(offset + int64(written))
       )
       if n > 0:
         written += int(n)
@@ -591,7 +612,7 @@ proc osPwriteAll*(
   elif defined(windows):
     var written = 0
     while written < data.len:
-      let chunk = uint32(min(data.len - written, WinIoMaxChunkBytes))
+      let chunk = uint32(min(data.len - written, IoMaxChunkBytes))
       let curOff = uint64(offset + int64(written))
       var ov = WinOverlapped(
         offsetLow: uint32(curOff and 0xFFFF_FFFF'u64),
@@ -631,7 +652,8 @@ proc osPreadUpTo*(
     let dstArr = cast[ptr UncheckedArray[byte]](dst)
     var got = 0
     while got < length:
-      let n = posix.pread(f.fd, addr dstArr[got], length - got, Off(offset + int64(got)))
+      let chunk = min(length - got, IoMaxChunkBytes)
+      let n = posix.pread(f.fd, addr dstArr[got], chunk, Off(offset + int64(got)))
       if n > 0:
         got += int(n)
       elif n == 0:
@@ -646,7 +668,7 @@ proc osPreadUpTo*(
     let dstArr = cast[ptr UncheckedArray[byte]](dst)
     var got = 0
     while got < length:
-      let chunk = uint32(min(length - got, WinIoMaxChunkBytes))
+      let chunk = uint32(min(length - got, IoMaxChunkBytes))
       let curOff = uint64(offset + int64(got))
       var ov = WinOverlapped(
         offsetLow: uint32(curOff and 0xFFFF_FFFF'u64),
@@ -673,6 +695,127 @@ proc osPreadExact*(
   if ?osPreadUpTo(f, dst, length, offset) < length:
     return err(cowErr(cowIo, "unexpected EOF during pread"))
   ok()
+
+proc osPreadRawExact(
+    f: OsFile, dst: ptr byte, length: int, offset: int64
+): Result[void, CowError] {.gcsafe.} =
+  ## Internal helper like `osPreadExact` that does NOT fire `gFsReadHook`
+  ## (used to finish short vectored `preadv` remainders without double-counting).
+  if length <= 0:
+    return ok()
+  when defined(posix):
+    let dstArr = cast[ptr UncheckedArray[byte]](dst)
+    var got = 0
+    while got < length:
+      let chunk = min(length - got, IoMaxChunkBytes)
+      let n = posix.pread(f.fd, addr dstArr[got], chunk, Off(offset + int64(got)))
+      if n > 0:
+        got += int(n)
+      elif n == 0:
+        return err(cowErr(cowIo, "unexpected EOF during pread"))
+      else:
+        let e = errno
+        if e == EINTR:
+          continue
+        return err(posixErr("pread failed", e))
+    ok()
+  else:
+    osPreadExact(f, dst, length, offset)
+
+proc osPreadExact2*(
+    f: OsFile,
+    dst1: ptr byte,
+    len1: int,
+    dst2: ptr byte,
+    len2: int,
+    offset: int64,
+): Result[void, CowError] =
+  ## Reads `len1` bytes into `dst1` followed immediately by `len2` bytes into
+  ## `dst2` starting at `offset`. On Linux and BSDs uses a single vectored
+  ## `preadv(2)` call so cold disk reads wait for one device round-trip instead
+  ## of two dependent reads; falls back to two `osPreadExact` calls elsewhere.
+  if not f.open:
+    return err(closedHandleErr())
+  if len1 < 0 or len2 < 0 or offset < 0:
+    return err(cowErr(cowInvalidArg, "invalid preadv range"))
+  if len1 == 0:
+    return osPreadExact(f, dst2, len2, offset)
+  if len2 == 0:
+    return osPreadExact(f, dst1, len1, offset)
+  when defined(linux) or defined(freebsd) or defined(openbsd) or defined(netbsd) or defined(dragonfly):
+    when defined(cowFaultHooks):
+      {.cast(gcsafe).}:
+        if not gFsReadHook.isNil:
+          gFsReadHook(f.osFilePath(), offset, len1 + len2)
+    let firstLen2 = min(len2, max(0, IoMaxChunkBytes - len1))
+    var iov: array[2, CIovec]
+    iov[0] = CIovec(iov_base: dst1, iov_len: csize_t(len1))
+    iov[1] = CIovec(iov_base: dst2, iov_len: csize_t(firstLen2))
+    var got = 0
+    while true:
+      let n = cPreadv(f.fd, addr iov[0], 2.cint, Off(offset))
+      if n > 0:
+        got = n
+        break
+      elif n == 0:
+        return err(cowErr(cowIo, "unexpected EOF during preadv"))
+      else:
+        let e = errno
+        if e == EINTR:
+          continue
+        return err(posixErr("preadv failed", e))
+    if got < len1:
+      let d1 = cast[ptr UncheckedArray[byte]](dst1)
+      ?osPreadRawExact(f, addr d1[got], len1 - got, offset + int64(got))
+      return osPreadRawExact(f, dst2, len2, offset + int64(len1))
+    let got2 = got - len1
+    if got2 < len2:
+      let d2 = cast[ptr UncheckedArray[byte]](dst2)
+      ?osPreadRawExact(f, addr d2[got2], len2 - got2, offset + int64(len1 + got2))
+    ok()
+  else:
+    ?osPreadExact(f, dst1, len1, offset)
+    osPreadExact(f, dst2, len2, offset + int64(len1))
+
+func availableBytesFromStatvfs*(
+    unit, totalBlocks, availBlocks: uint64
+): Opt[uint64] {.inline, gcsafe.} =
+  ## Converts filesystem block metrics to available bytes. Returns `none` when
+  ## `unit == 0` or `totalBlocks == 0` (e.g. unlimited `tmpfs -o size=0`,
+  ## `ramfs`, or FUSE mounts without a `statfs` handler).
+  if unit == 0'u64 or totalBlocks == 0'u64:
+    return Opt.none(uint64)
+  if availBlocks > high(uint64) div unit:
+    return Opt.some(high(uint64))
+  Opt.some(availBlocks * unit)
+
+proc osDirAvailableBytes*(dir: string): Opt[uint64] {.gcsafe.} =
+  ## Best-effort query of unprivileged free bytes available on the filesystem
+  ## containing `dir`. Returns `none` if unsupported or if the OS query fails.
+  if dir.len == 0:
+    return Opt.none(uint64)
+  when defined(posix):
+    var sv: CStatvfs
+    if cStatvfs(dir.cstring, addr sv) != 0:
+      return Opt.none(uint64)
+    let unit = if sv.f_frsize > 0'u: uint64(sv.f_frsize) else: uint64(sv.f_bsize)
+    availableBytesFromStatvfs(unit, uint64(sv.f_blocks), uint64(sv.f_bavail))
+  elif defined(windows):
+    proc winGetDiskFreeSpaceExW(
+      lpDirectoryName: WideCString,
+      lpFreeBytesAvailableToCaller: ptr uint64,
+      lpTotalNumberOfBytes: ptr uint64,
+      lpTotalNumberOfFreeBytes: ptr uint64,
+    ): int32 {.stdcall, dynlib: "kernel32", importc: "GetDiskFreeSpaceExW".}
+    var avail, total, totalFree: uint64
+    let wDir = newWideCString(dir)
+    if winGetDiskFreeSpaceExW(wDir, addr avail, addr total, addr totalFree) == 0:
+      return Opt.none(uint64)
+    if total == 0'u64:
+      return Opt.none(uint64)
+    Opt.some(avail)
+  else:
+    Opt.none(uint64)
 
 # --- Streaming disk magic scanner -------------------------------------------
 
@@ -727,7 +870,8 @@ proc osReadExact*(f: OsFile, dst: ptr byte, length: int): Result[void, CowError]
     let dstArr = cast[ptr UncheckedArray[byte]](dst)
     var got = 0
     while got < length:
-      let n = posix.read(f.fd, addr dstArr[got], length - got)
+      let chunk = min(length - got, IoMaxChunkBytes)
+      let n = posix.read(f.fd, addr dstArr[got], chunk)
       if n > 0:
         got += int(n)
       elif n == 0:
@@ -742,7 +886,7 @@ proc osReadExact*(f: OsFile, dst: ptr byte, length: int): Result[void, CowError]
     let dstArr = cast[ptr UncheckedArray[byte]](dst)
     var got = 0
     while got < length:
-      let chunk = uint32(min(length - got, WinIoMaxChunkBytes))
+      let chunk = uint32(min(length - got, IoMaxChunkBytes))
       var didRead = 0'u32
       if winReadFile(f.handle, addr dstArr[got], chunk, addr didRead, nil) == 0:
         let e = winGetLastError()
@@ -1022,36 +1166,127 @@ proc lockOwnerText(): string =
   ## The text that a holder of the exclusive lock writes into `.lock`.
   "pid=" & $getCurrentProcessId() & "\n"
 
+proc parseCleanCloseMarker*(
+    text: openArray[char], outWalSize: var int64, outLastSeq: var uint64
+): bool =
+  ## Parses an optional second line `clean=<walSize>,<lastFrameSeq>` from
+  ## `<dir>/.lock`. Returns `false` on any missing or malformed line.
+  outWalSize = -1'i64
+  outLastSeq = 0'u64
+  var nl = -1
+  for i in 0 ..< text.len:
+    if text[i] == '\n':
+      nl = i
+      break
+  if nl < 0 or nl + 1 >= text.len:
+    return false
+  var start = nl + 1
+  var stop = text.len
+  for i in start ..< text.len:
+    if text[i] == '\n' or text[i] == '\r':
+      stop = i
+      break
+  const Prefix = "clean="
+  if stop - start <= Prefix.len:
+    return false
+  for i in 0 ..< Prefix.len:
+    if text[start + i] != Prefix[i]:
+      return false
+  var pos = start + Prefix.len
+  var comma = -1
+  for i in pos ..< stop:
+    if text[i] == ',':
+      comma = i
+      break
+  if comma <= pos or comma + 1 >= stop:
+    return false
+  var sz = 0'i64
+  for i in pos ..< comma:
+    let ch = text[i]
+    if ch < '0' or ch > '9':
+      return false
+    let d = int64(ord(ch) - ord('0'))
+    if sz > (high(int64) - d) div 10'i64:
+      return false
+    sz = sz * 10'i64 + d
+  var seqNo = 0'u64
+  for i in (comma + 1) ..< stop:
+    let ch = text[i]
+    if ch < '0' or ch > '9':
+      return false
+    let d = uint64(ord(ch) - ord('0'))
+    if seqNo > (high(uint64) - d) div 10'u64:
+      return false
+    seqNo = seqNo * 10'u64 + d
+  outWalSize = sz
+  outLastSeq = seqNo
+  true
+
 when defined(posix):
-  proc writeLockOwnerFd(fd: cint) =
+  proc readLockTextFd(fd: cint, buf: var array[128, char]): int =
+    while true:
+      let n = posix.pread(fd, addr buf[0], buf.len, Off(0))
+      if n >= 0:
+        return int(n)
+      if errno != EINTR:
+        return 0
+
+  proc writeLockTextFd(fd: cint, text: string) =
     ## Best effort. The caller holds the exclusive `flock` on `fd`, so no
     ## other process writes the file at the same time.
-    let text = lockOwnerText()
     while cFtruncate(fd, Off(0)) != 0:
       if errno != EINTR:
         return
     while posix.pwrite(fd, unsafeAddr text[0], text.len, Off(0)) < 0:
       if errno != EINTR:
         return
+
+  proc writeLockOwnerFd(fd: cint) =
+    writeLockTextFd(fd, lockOwnerText())
 elif defined(windows):
-  proc writeLockOwnerHandle(h: WinHandle) =
+  proc readLockTextHandle(h: WinHandle, buf: var array[128, char]): int =
+    var pos = 0'i64
+    if winSetFilePointerEx(h, 0'i64, addr pos, FileBegin) == 0:
+      return 0
+    var got = 0'u32
+    if winReadFile(h, addr buf[0], uint32(buf.len), addr got, nil) == 0:
+      return 0
+    int(got)
+
+  proc writeLockTextHandle(h: WinHandle, text: string) =
     ## Best effort. The caller opened `h` with share mode `0`, so no other
     ## handle can read or write the file now.
-    let text = lockOwnerText()
     var pos = 0'i64
     if winSetFilePointerEx(h, 0'i64, addr pos, FileBegin) == 0 or winSetEndOfFile(h) == 0:
       return
     var written = 0'u32
     discard winWriteFile(h, unsafeAddr text[0], uint32(text.len), addr written, nil)
 
+  proc writeLockOwnerHandle(h: WinHandle) =
+    writeLockTextHandle(h, lockOwnerText())
+
+proc writeDirLockCleanMarker*(dl: var DirLock, walSize: int64, lastFrameSeq: uint64) =
+  ## Best-effort write of `clean=<walSize>,<lastFrameSeq>` as line 2 of `.lock`
+  ## before releasing an exclusive lock after a proven clean, synced close.
+  if not dl.active or walSize < 0'i64:
+    return
+  let text = lockOwnerText() & "clean=" & $walSize & "," & $lastFrameSeq & "\n"
+  when defined(posix):
+    if dl.fd >= 0:
+      writeLockTextFd(dl.fd, text)
+  elif defined(windows):
+    if dl.handle != nil and dl.handle != InvalidHandleValue:
+      writeLockTextHandle(dl.handle, text)
+
 proc acquireDirLock*(dir: string): Result[DirLock, CowError] =
   ## Acquires an exclusive non-blocking OS lock on `<dir>/.lock` (`O_CLOEXEC`
   ## on POSIX so child processes never inherit the lock).
   ##
-  ## After acquiring the lock, writes `pid=<process ID>\n` into `.lock` on a
-  ## best-effort basis for operator diagnostics (`cat <dir>/.lock`). Locking
-  ## relies solely on the OS lock, never on this text; the file persists after
-  ## exit and may name a process that is no longer running.
+  ## Reads any prior `clean=<walSize>,<lastFrameSeq>` marker into `DirLock`,
+  ## then overwrites `.lock` with `pid=<process ID>\n` on a best-effort basis
+  ## for operator diagnostics (`cat <dir>/.lock`). Locking relies solely on the
+  ## OS lock, never on this text; the file persists after exit and may name a
+  ## process that is no longer running.
   if dir.len == 0:
     return ok(DirLock(active: false))
   let lockPath = dir / LockFileName
@@ -1070,8 +1305,22 @@ proc acquireDirLock*(dir: string): Result[DirLock, CowError] =
     while true:
       let rc = cFlock(fd, cLockEx or cLockNb)
       if rc == 0:
+        var prevBuf: array[128, char]
+        let prevLen = readLockTextFd(fd, prevBuf)
+        var prevSize = -1'i64
+        var prevSeq = 0'u64
+        let prevOk =
+          prevLen > 0 and parseCleanCloseMarker(prevBuf.toOpenArray(0, prevLen - 1), prevSize, prevSeq)
         writeLockOwnerFd(fd)
-        return ok(DirLock(active: true, fd: fd))
+        return ok(
+          DirLock(
+            active: true,
+            fd: fd,
+            prevCleanValid: prevOk,
+            prevCleanWalSize: prevSize,
+            prevCleanLastSeq: prevSeq,
+          )
+        )
       let e = errno
       if e == EINTR:
         continue
@@ -1101,8 +1350,22 @@ proc acquireDirLock*(dir: string): Result[DirLock, CowError] =
       return err(
         winErr("cannot acquire lock on `" & lockPath & "`", e, isLockOp = true)
       )
+    var prevBuf: array[128, char]
+    let prevLen = readLockTextHandle(h, prevBuf)
+    var prevSize = -1'i64
+    var prevSeq = 0'u64
+    let prevOk =
+      prevLen > 0 and parseCleanCloseMarker(prevBuf.toOpenArray(0, prevLen - 1), prevSize, prevSeq)
     writeLockOwnerHandle(h)
-    ok(DirLock(active: true, handle: h))
+    ok(
+      DirLock(
+        active: true,
+        handle: h,
+        prevCleanValid: prevOk,
+        prevCleanWalSize: prevSize,
+        prevCleanLastSeq: prevSeq,
+      )
+    )
   else:
     ok(DirLock(active: false))
 
@@ -1182,6 +1445,32 @@ proc releaseDirLock*(dl: var DirLock) =
       discard winCloseHandle(dl.handle)
       dl.handle = nil
 
+proc dirExistsStrict*(path: string): Result[bool, CowError] {.gcsafe.} =
+  ## Checks whether a directory exists at `path`, returning `ok(false)` only
+  ## for genuine not-found errors (`ENOENT`/`ENOTDIR` on POSIX;
+  ## `ERROR_FILE_NOT_FOUND`/`ERROR_PATH_NOT_FOUND` on Windows) or for a
+  ## non-directory file, and propagating all other OS errors (`EACCES`, `EIO`,
+  ## etc.) as `err`.
+  when defined(posix):
+    var st: Stat
+    if posix.stat(path.cstring, st) == 0:
+      return ok(S_ISDIR(st.st_mode))
+    let e = errno
+    if e == ENOENT or e == ENOTDIR:
+      return ok(false)
+    return err(posixErr("stat on `" & path & "` failed", e))
+  elif defined(windows):
+    let wPath = newWideCString(path)
+    let attrs = winGetFileAttributesW(wPath)
+    if attrs == InvalidFileAttributes:
+      let e = winGetLastError()
+      if e == ErrFileNotFound or e == ErrPathNotFound:
+        return ok(false)
+      return err(winErr("GetFileAttributesW on `" & path & "` failed", e))
+    return ok((attrs and FileAttributeDirectory) != 0'u32)
+  else:
+    ok(dirExists(path))
+
 proc acquireStoreDir*(
     absDir: string, readOnly, createDir: bool, label: static[string]
 ): Result[DirLock, CowError] {.gcsafe.} =
@@ -1189,11 +1478,12 @@ proc acquireStoreDir*(
   ## `Volume` and `SegmentStore`. Returns an empty `DirLock` for RAM stores.
   if absDir.len == 0:
     return ok(DirLock())
+  let exists = ?dirExistsStrict(absDir)
   if readOnly:
-    if not dirExists(absDir):
+    if not exists:
       return err(dirNotFoundErr(label, absDir))
     return acquireDirLockShared(absDir)
-  if not dirExists(absDir):
+  if not exists:
     if not createDir:
       return err(dirNotFoundErr(label, absDir))
     let cr = createDirDurable(absDir)
@@ -1481,6 +1771,75 @@ when defined(windows):
     err(
       winErr("cannot tombstone-rename `" & srcPath & "` to `" & tombPath & "`", lastErr)
     )
+
+const
+  ReadAheadBufCap* = 64 * 1024
+  ReadAheadBypassThreshold = 32 * 1024
+
+type
+  ReadAheadReader* = object
+    ## 64 KiB read-ahead buffer over an immutable/sequential `OsFile` scan.
+    ## Eliminates 2x-per-record `pread` syscall overhead during WAL recovery,
+    ## segment open/verify, and offline scrubs; reads larger than 32 KiB bypass
+    ## directly into the caller's destination buffer.
+    file*: OsFile
+    fileLen*: int64
+    buf*: seq[byte]
+    bufStart*: int64
+    bufLen*: int
+    refills*: uint64
+
+proc initReadAheadReader*(f: OsFile, fileLen: int64): ReadAheadReader {.inline, gcsafe.} =
+  ReadAheadReader(file: f, fileLen: fileLen, bufStart: 0'i64, bufLen: 0, refills: 0'u64)
+
+proc reset*(ra: var ReadAheadReader) {.inline, gcsafe.} =
+  ra.bufStart = 0'i64
+  ra.bufLen = 0
+
+proc readExactAt*(
+    ra: var ReadAheadReader, dst: ptr byte, n: int, pos: int64
+): Result[void, CowError] {.gcsafe.} =
+  if n <= 0:
+    return ok()
+  if n > ReadAheadBypassThreshold:
+    return osPreadExact(ra.file, dst, n, pos)
+  if pos < ra.bufStart or pos + int64(n) > ra.bufStart + int64(ra.bufLen):
+    if ra.buf.len < ReadAheadBufCap:
+      ra.buf.setLen(ReadAheadBufCap)
+    let want = int(min(int64(ReadAheadBufCap), max(0'i64, ra.fileLen - pos)))
+    if want < n:
+      return osPreadExact(ra.file, dst, n, pos)
+    ?osPreadExact(ra.file, addr ra.buf[0], want, pos)
+    ra.bufStart = pos
+    ra.bufLen = want
+    inc ra.refills
+  copyMem(dst, addr ra.buf[int(pos - ra.bufStart)], n)
+  ok()
+
+proc readUpToAt*(
+    ra: var ReadAheadReader, dst: ptr byte, n: int, pos: int64
+): Result[int, CowError] {.gcsafe.} =
+  if n <= 0:
+    return ok(0)
+  if n > ReadAheadBypassThreshold:
+    return osPreadUpTo(ra.file, dst, n, pos)
+  if pos < ra.bufStart or pos + int64(n) > ra.bufStart + int64(ra.bufLen):
+    if ra.buf.len < ReadAheadBufCap:
+      ra.buf.setLen(ReadAheadBufCap)
+    let want = int(min(int64(ReadAheadBufCap), max(0'i64, ra.fileLen - pos)))
+    if want <= 0:
+      return ok(0)
+    let got = ?osPreadUpTo(ra.file, addr ra.buf[0], want, pos)
+    ra.bufStart = pos
+    ra.bufLen = got
+    inc ra.refills
+    if got == 0:
+      return ok(0)
+  let off = int(pos - ra.bufStart)
+  let take = min(n, ra.bufLen - off)
+  if take > 0:
+    copyMem(dst, addr ra.buf[off], take)
+  ok(take)
 
 proc osSleepUs*(us: int) {.inline, gcsafe.} =
   ## Microsecond-resolution sleep used for the group-commit leader wait

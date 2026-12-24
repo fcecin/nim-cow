@@ -1,7 +1,7 @@
 ## Persistence, compaction, garbage-tail recovery, replication, and point-in-time
 ## time-travel tests for `nim-cow`.
 
-import std/[os, unittest]
+import std/[os, strutils, unittest]
 import ../cow
 import ../cow/testing
 from ../cow/private/wal import WalHeaderSize
@@ -46,8 +46,8 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
       check:
         v.stats().durableFrameSeq == 2'u64
         v.readString(v.lookup(1'u64).get()).get() == "Alpha"
-        not v.exists(2'u64)
-        not v.exists(3'u64)
+        not v.exists(2'u64).get()
+        not v.exists(3'u64).get()
 
       v.put(4'u64, "delta").get()
       check v.compact().get() == 3'u64
@@ -99,45 +99,34 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
       check v.readString("base").get() == "hello"
       check v.readString("new").get() == "safe"
 
-  test "linking one block to multiple keys preserves sharing on replay at quota":
-    let dir = getTempDir() / ("nim_cow_link_replay_" & $getCurrentProcessId())
+  test "cloning one block to multiple keys preserves sharing on replay at quota":
+    let dir = getTempDir() / ("nim_cow_clone_replay_" & $getCurrentProcessId())
     defer:
       if dirExists(dir): removeDir(dir)
-    let vol = openVolume(dir, VolumeConfig(durability: durManual, maxBytes: 5)).get()
+    let val = "hello" & repeat('x', 8187) # 8 KiB
+    const Quota = 28'u64 * 1024'u64 # fits 1 shared 8 KiB block + meta + WAL, refuses 2 blocks
+    let vol = openVolume(dir, VolumeConfig(durability: durManual, maxBytes: Quota)).get()
     defer: vol.close()
-    let h = vol.alloc("hello").get()
-    discard vol.link(h, "").get()
-    discard vol.link(h, "alias").get()
-    check vol.link(h, "").get().version == 2
+    vol.put("", val).get()
+    discard vol.clone("", "alias").get()
+    discard vol.clone("alias", "").get()
+    check vol.stat("").get().version == 3'u64
     discard vol.flush().get()
-    let follower = openMemoryVolume(VolumeConfig(durability: durManual, maxBytes: 5)).get()
+    let follower = openMemoryVolume(VolumeConfig(durability: durManual, maxBytes: Quota)).get()
     defer: follower.close()
     let applied = follower.applyFrames(vol.exportFrames().get().bytes)
     check applied.isOk and follower.stats().liveBlocks == 1
     vol.close()
-    let reopened = openVolume(dir, VolumeConfig(durability: durManual, maxBytes: 5))
+    let reopened = openVolume(dir, VolumeConfig(durability: durManual, maxBytes: Quota))
     require reopened.isOk
     let recovered = reopened.get()
     defer: recovered.close()
     check:
       recovered.lookup("").get() == recovered.lookup("alias").get()
-      recovered.stat("").get().version == 2
-      recovered.readString("alias").get() == "hello"
-      recovered.stats().liveBytes == 5
-
-  test "link writes the bytes if only a snapshot still refers to the block":
-    let vol = openMemoryVolume(VolumeConfig(durability: durManual, maxBytes: 5)).get()
-    defer: vol.close()
-    vol.put("anchor", "").get()
-    let h = vol.putRef("key", "hello").get()
-    let snap = vol.snapshot().get()
-    discard vol.del("key").get()
-    discard vol.link(h, "restored").get()
-    vol.releaseSnapshot(snap).get()
-    discard vol.flush().get()
-    discard vol.crash().get()
-    check vol.readString("restored").get() == "hello"
-    check not vol.exists("key")
+      recovered.stat("").get().version == 3'u64
+      recovered.readString("alias").get() == val
+      recovered.stats().liveBytes == 8192'u64
+      recovered.stats().estimatedRamBytes <= Quota
 
   test "corrupted garbage tail on disk is truncated cleanly by CRC32 on reopen":
     let dir = getTempDir() / ("nim_cow_test_garbagetail_" & $getCurrentProcessId())
@@ -192,13 +181,13 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
       of "apply":
         let applied = v.applyFrames(stream)
         check applied.isErr and applied.error.kind == cowSeqGap
-        check not v.exists("three")
+        check not v.exists("three").get()
       of "commit":
         var batch: WriteBatch
         batch.put("local", "data")
         let committed = v.commit(batch, flushNow = true)
         check committed.isErr and committed.error.kind == cowSeqGap
-        check not v.exists("local")
+        check not v.exists("local").get()
       else:
         v.put("local", "data").get()
         let flushed = v.flush()
@@ -244,10 +233,10 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
         var batch: WriteBatch
         batch.put("next", "next")
         check v.commit(batch, flushNow = true).isErr
-        check not v.exists("next")
+        check not v.exists("next").get()
       of "apply":
         check v.applyFrames(frames).isErr
-        check not v.exists("next")
+        check not v.exists("next").get()
       else:
         v.put("next", "next").get()
         check v.flush().isErr
@@ -284,7 +273,7 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
         check v.flush().get() == 1
         discard v.crash().get()
         check v.readString("base").get() == "original"
-        check not v.exists("extra")
+        check not v.exists("extra").get()
         v.closeChecked().get()
       else:
         check v.closeChecked().isErr
@@ -453,6 +442,44 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
     writeFile(wal, good)
     check v.exportFrames().get().bytes == cowBytes(good)
 
+  test "R02-06: WAL export reports damaged frame via bitRotDetected and diagnostic message, and compact() heals it":
+    let dir = getTempDir() / ("nim_cow_export_bitrot_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let v = openVolume(dir, VolumeConfig(durability: durManual, autoCompactWalBytes: 0)).get()
+      defer: v.close()
+      for key in ["a", "b", "c"]:
+        v.put(key, "val-" & key).get()
+        discard v.flush().get()
+      let wal = dir / "wal.cow"
+      var damaged = readFile(wal)
+      let frameLen = damaged.len div 3
+      # Flip one payload byte inside frame #2.
+      let flipPos = frameLen + frameLen - 1
+      damaged[flipPos] = char(uint8(damaged[flipPos]) xor 0xFF'u8)
+      writeFile(wal, damaged)
+
+      check v.stats().bitRotDetected == 0'u64
+      let exported = v.exportFrames()
+      check exported.isErr and exported.error.kind == cowSeqGap
+      check "frame #2" in exported.error.msg
+      check "compact()" in exported.error.msg
+      check v.stats().bitRotDetected == 1'u64
+
+      # compact() replaces the damaged WAL from healthy RAM.
+      discard v.compact().get()
+      # A normal compacted sinceSeq gap must NOT increment bitRotDetected.
+      let gap = v.exportFrames(sinceSeq = 1'u64)
+      check gap.isErr and gap.error.kind == cowSeqGap
+      check v.stats().bitRotDetected == 1'u64
+    let re = openVolume(dir, VolumeConfig(durability: durManual)).get()
+    defer: re.close()
+    check re.readString("a").get() == "val-a"
+    check re.readString("b").get() == "val-b"
+    check re.readString("c").get() == "val-c"
+
   test "WAL export compares each requested frame with the leader's original":
     let dir = getTempDir() / ("nim_cow_wal_swap_" & $getCurrentProcessId())
     defer:
@@ -557,14 +584,14 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
     check follower.applyFrames(tail).get() == 1
     check:
       follower.readString(follower.lookup("acct").get()).get() == "0"
-      not follower.exists("note")
+      not follower.exists("note").get()
       follower.stats().durableFrameSeq == 3'u64
 
     # Point-in-time time-travel to exact frame #1!
     check timeMachine.applyFrames(streamAll, stopAtSeq = 1'u64).get() == 1
     check:
       timeMachine.readString(timeMachine.lookup("acct").get()).get() == "100"
-      not timeMachine.exists("note")
+      not timeMachine.exists("note").get()
 
   test "first save heals deleted WAL, applySnapshot sync=false syncs dir on flush/closeChecked, empty commit honors flushNow/closed, and obsolete WAL corruption does not brick intact snapshot":
     let baseDir = getTempDir() / ("nim_cow_durability_regressions_" & $getCurrentProcessId())
@@ -842,7 +869,7 @@ suite "safe defaults: config structs, explicit RAM opens, and flush on a clean c
     check w.flush().get() == 1
     w.put("lost", "x").get()
     discard w.crash().get()
-    check w.readString("k").get() == "v" and not w.exists("lost")
+    check w.readString("k").get() == "v" and not w.exists("lost").get()
 
   test "closeChecked is a no-op flush on a read-only volume":
     let dir = getTempDir() / ("nim_cow_cfg_roclose_" & $getCurrentProcessId())

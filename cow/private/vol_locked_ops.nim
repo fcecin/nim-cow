@@ -24,16 +24,13 @@ func entryHandle(volId: uint32, ent: LiveEntry): BlockRef {.inline.} =
     fLen: ent.size,
   )
 
-func liveEntryFor(h: BlockRef, version, bindSeq: uint64): LiveEntry {.inline.} =
-  LiveEntry(slot: h.slot, gen: h.gen, version: version, size: h.len, bindSeq: bindSeq)
-
-func nextVersion(existed: bool, old: LiveEntry): uint64 {.inline.} =
-  if existed: old.version + 1'u64 else: 1'u64
+func liveEntryFor(h: BlockRef, version: uint64): LiveEntry {.inline.} =
+  LiveEntry(slot: h.slot, gen: h.gen, version: version, size: h.len)
 
 proc verifyBlockLocked(st: ptr VolumeState, hdr: ptr BlockHeader): Result[void, CowError] =
   # A write must never give damaged bytes a new checksum, even with
   # verifyOnRead disabled.
-  if crc32(dataPtr(hdr), int(hdr.len)) != hdr.crc:
+  if crc32c(dataPtr(hdr), int(hdr.len)) != hdr.crc:
     inc st.bitRotDetected
     return err(blockBitRotErr())
   ok()
@@ -44,25 +41,44 @@ proc applyPatchToArena(
     key: string,
     offset: int64,
     delta: openArray[byte],
-    bindSeq: ptr uint64,
+    modRev: ptr uint64,
     maxKeys: uint64,
+    maxBytes = 0'u64,
     reserved: ptr ReservedBlock = nil,
 ): Result[BlockRef, CowError] {.gcsafe.} =
   let arenaCtx = addr arena
   var oldEnt: LiveEntry
   if not entries.tryGet(key, oldEnt):
     ?checkNewKeyQuota(maxKeys, uint64(entries.len), existed = false)
+    if maxBytes > 0'u64 and reserved.isNil:
+      if offset >= 0'i64:
+        let endPos = addSatRam(uint64(offset), uint64(delta.len))
+        var extra = addSatRam(endPos, BlockMetaRamBytes)
+        extra = addSatRam(extra, arena.nextSlotCapGrowth())
+        extra = addSatRam(extra, keyHeapRamBytes(key, AllocOverheadBytes))
+        extra = addSatRam(extra, entries.estimateInsertNodeRam(key, AllocOverheadBytes))
+        ?checkOfflineRamQuota(arena, entries, maxBytes, extra)
     let h = ?arena.allocZeroPaddedBlock(offset, delta, reserved)
     var dummy: LiveEntry
     discard entries.putCow(
       key,
-      liveEntryFor(h, 1'u64, takeBindSeq(bindSeq)),
+      liveEntryFor(h, takeModRev(modRev)),
       dummy,
       arenaCtx,
       arenaRetainEntry,
       arenaReleaseEntry,
     )
     return ok(h)
+  if maxBytes > 0'u64 and reserved.isNil:
+    let oldHdr = arena.slots[int(oldEnt.slot)].hdr
+    let endPos = if offset >= 0'i64: addSatRam(uint64(offset), uint64(delta.len)) else: 0'u64
+    let newLen = max(uint64(oldHdr.len), endPos)
+    let inPlace = oldHdr.logicalRefs == 1 and oldHdr.readerRefs == 0 and newLen == uint64(oldHdr.len)
+    var extra = entries.estimateInsertNodeRam(key, AllocOverheadBytes)
+    if not inPlace:
+      extra = addSatRam(extra, addSatRam(newLen, BlockMetaRamBytes))
+      extra = addSatRam(extra, arena.nextSlotCapGrowth())
+    ?checkOfflineRamQuota(arena, entries, maxBytes, extra)
   # Important: path-copy shared B-tree nodes first so any snapshot sharing this
   # leaf retains its own logicalRef on oldEnt.slot -> patchBlock forces CoW.
   discard entries.ensurePathUniqueCow(
@@ -74,7 +90,7 @@ proc applyPatchToArena(
   # it in-place (with bumped gen), so we must not release replacedEnt.slot.
   discard entries.putCow(
     key,
-    liveEntryFor(newH, oldEnt.version + 1'u64, takeBindSeq(bindSeq)),
+    liveEntryFor(newH, takeModRev(modRev)),
     replacedEnt,
     arenaCtx,
     arenaRetainEntry,
@@ -113,26 +129,24 @@ proc putBlockLocked(
     key: string,
     data: openArray[byte],
     reserved: ptr ReservedBlock,
-    fixedVersion = Opt.none(uint64),
     outExisted: ptr bool = nil,
-    outBindSeq: ptr uint64 = nil,
+    outVersion: ptr uint64 = nil,
 ): Result[BlockRef, CowError] {.gcsafe.} =
   ## Allocates a block in `st.arena` (using `reserved` when non-nil), inserts
   ## its `LiveEntry` into `st.entries`, and releases any replaced arena slot.
   ## Caller holds `st.writeLock` and `st.lock`.
-  let h = ?st.arena.allocBlock(data, reserved)
-  var ver = fixedVersion.get(0'u64)
-  if fixedVersion.isNone or not outExisted.isNil:
-    var oldEnt: LiveEntry
-    let existed = st.entries.tryGet(key, oldEnt)
-    if not outExisted.isNil:
-      outExisted[] = existed
-    if fixedVersion.isNone:
-      ver = nextVersion(existed, oldEnt)
-  let bseq = takeBindSeq(addr st.nextBindSeq)
-  if not outBindSeq.isNil:
-    outBindSeq[] = bseq
-  putLiveEntry(st.arena, st.entries, key, liveEntryFor(h, ver, bseq))
+  let hRes = st.arena.allocBlock(data, reserved)
+  if hRes.isErr:
+    if hRes.error.kind == cowFull and st.liveSnapshotCount > 0 and hRes.error.osCode == 0:
+      return err(volFullWithSnapsErr(st.liveSnapshotCount))
+    return err(hRes.error)
+  let h = hRes.value
+  if not outExisted.isNil:
+    outExisted[] = key in st.entries
+  let ver = takeModRev(addr st.nextModRev)
+  if not outVersion.isNil:
+    outVersion[] = ver
+  putLiveEntry(st.arena, st.entries, key, liveEntryFor(h, ver))
   ok(h)
 
 proc applyOpTo(
@@ -140,12 +154,13 @@ proc applyOpTo(
     entries: var BTree[string, LiveEntry],
     volId: uint32,
     op: WalOp,
-    bindSeq: ptr uint64,
+    modRev: ptr uint64,
     maxKeys: uint64 = 0'u64,
+    maxBytes: uint64 = 0'u64,
     reserved: ptr ReservedBlock = nil,
 ): Result[BlockRef, CowError] {.gcsafe.} =
-  ## Applies `op` to `(arena, entries)`. Each new entry takes a bind sequence
-  ## number from `bindSeq`. If `reserved` holds block memory from
+  ## Applies `op` to `(arena, entries)`. Each mutating op takes a monotonic
+  ## modification revision from `modRev`. If `reserved` holds block memory from
   ## `stageOpAllocs`, a new value block uses it, so the op cannot fail because
   ## `malloc` fails.
   case op.kind
@@ -153,15 +168,21 @@ proc applyOpTo(
     var oldEnt: LiveEntry
     let existed = entries.tryGet(op.key, oldEnt)
     ?checkNewKeyQuota(maxKeys, uint64(entries.len), existed)
+    if maxBytes > 0'u64 and reserved.isNil:
+      let need = uint64(op.data.len)
+      var extra = 0'u64
+      if need > 0'u64 or not arena.hasReusableEmptySlot():
+        extra = addSatRam(need, BlockMetaRamBytes)
+        extra = addSatRam(extra, arena.nextSlotCapGrowth())
+      if not existed:
+        extra = addSatRam(extra, keyHeapRamBytes(op.key, AllocOverheadBytes))
+      extra = addSatRam(extra, entries.estimateInsertNodeRam(op.key, AllocOverheadBytes))
+      ?checkOfflineRamQuota(arena, entries, maxBytes, extra)
     let h = ?arena.allocBlock(op.data, reserved)
-    let ver = nextVersion(existed, oldEnt)
-    putLiveEntry(
-      arena, entries, op.key,
-      liveEntryFor(h, ver, takeBindSeq(bindSeq)),
-    )
+    putLiveEntry(arena, entries, op.key, liveEntryFor(h, takeModRev(modRev)))
     ok(h)
   of CowOpKind.Patch:
-    applyPatchToArena(arena, entries, op.key, op.offset, op.data, bindSeq, maxKeys, reserved)
+    applyPatchToArena(arena, entries, op.key, op.offset, op.data, modRev, maxKeys, maxBytes, reserved)
   of CowOpKind.Clone:
     let dstKey = cloneDstKey(op)
     var srcEnt: LiveEntry
@@ -170,37 +191,275 @@ proc applyOpTo(
     var oldDst: LiveEntry
     let existed = entries.tryGet(dstKey, oldDst)
     ?checkNewKeyQuota(maxKeys, uint64(entries.len), existed)
+    if maxBytes > 0'u64 and reserved.isNil:
+      var extra = if existed: 0'u64 else: keyHeapRamBytes(dstKey, AllocOverheadBytes)
+      extra = addSatRam(extra, entries.estimateInsertNodeRam(dstKey, AllocOverheadBytes))
+      ?checkOfflineRamQuota(arena, entries, maxBytes, extra)
     arena.retainSlot(srcEnt.slot)
-    let ver = nextVersion(existed, oldDst)
     putLiveEntry(
       arena, entries, dstKey,
-      LiveEntry(
-        slot: srcEnt.slot, gen: srcEnt.gen, version: ver, size: srcEnt.size,
-        bindSeq: takeBindSeq(bindSeq),
-      ),
+      LiveEntry(slot: srcEnt.slot, gen: srcEnt.gen, version: takeModRev(modRev), size: srcEnt.size),
     )
     ok(entryHandle(volId, srcEnt))
   of CowOpKind.Del:
     discard delLiveEntry(arena, entries, op.key)
     ok(BlockRef())
   of CowOpKind.DelRange:
+    # Delete in bounded 64-key chunks so a large DelRange never materializes
+    # all K deleted keys into one giant GC `seq` while holding `st.lock`.
+    const DelRangeChunk = 64
     let hasStop = delRangeHasStop(op)
     let stopKey = delRangeStopKey(op)
-    let victims = entries.scanRange(
-      hasStart = true,
-      startKey = op.key,
-      hasStop = hasStop,
-      stopKey = stopKey,
-      reverse = false,
-    )
-    for item in victims:
-      discard delLiveEntry(arena, entries, item[0])
+    var chunk = newSeqOfCap[string](DelRangeChunk)
+    while true:
+      chunk.setLen(0)
+      var cur = initBorrowedCursor[string, LiveEntry](entries.rootNode)
+      if cur.seek(op.key):
+        while cur.valid and chunk.len < DelRangeChunk:
+          if hasStop and cur.cmpKey(stopKey) >= 0:
+            break
+          chunk.add(cur.key())
+          discard cur.next()
+      if chunk.len == 0:
+        break
+      for k in chunk:
+        discard delLiveEntry(arena, entries, k)
     ok(BlockRef())
+
+proc collectSlotRef(ctx: pointer, ent: LiveEntry) {.gcsafe, raises: [].} =
+  cast[ptr CVec[uint32]](ctx)[].add(ent.slot)
+
+proc batchRetainSlots(st: ptr VolumeState, slots: var CVec[uint32]) {.gcsafe.} =
+  ## Retains `slots` in bounded `ArenaReleaseBatch` brief `st.lock` holds,
+  ## yielding between batches so Linux NPTL futex barging never starves readers.
+  ## Caller holds `writeLock`.
+  var i = 0
+  while i < slots.len:
+    let stop = min(slots.len, i + ArenaReleaseBatch)
+    withLock st.lock:
+      for j in i ..< stop:
+        st.arena.retainSlot(slots[j])
+    if stop < slots.len:
+      yieldBetweenReleaseBatches()
+    i = stop
+
+proc batchReleaseSlots(st: ptr VolumeState, slots: var CVec[uint32], epoch: uint64) {.inline, gcsafe.} =
+  ## Releases `slots` in bounded 64-slot brief `st.lock` holds with unlocked `freeHeader`.
+  batchReleaseSlotsUnlocked(st, slots, epoch)
+
+proc delRangeOnWorkTree(
+    workTree: var BTree[string, LiveEntry],
+    startKey: string,
+    hasStop: bool,
+    stopKey: string,
+    retainedSlots, releasedSlots: ptr CVec[uint32],
+) {.gcsafe.} =
+  ## Deletes `[startKey, stopKey)` from private CoW clone `workTree` strictly
+  ## outside `st.lock`, recording path-copy retains and removed slots.
+  const DelRangeChunk = 64
+  var chunk = newSeqOfCap[string](DelRangeChunk)
+  while true:
+    chunk.setLen(0)
+    var cur = initBorrowedCursor[string, LiveEntry](workTree.rootNode)
+    if cur.seek(startKey):
+      while cur.valid and chunk.len < DelRangeChunk:
+        if hasStop and cur.cmpKey(stopKey) >= 0:
+          break
+        chunk.add(cur.key())
+        discard cur.next()
+    if chunk.len == 0:
+      break
+    for k in chunk:
+      var removed: LiveEntry
+      if workTree.delCow(k, removed, retainedSlots, collectSlotRef, nil):
+        releasedSlots[].add(removed.slot)
+
+func opsCanUseUnlockedDelRange(ops: openArray[WalOp], maxBytes: uint64): bool {.inline.} =
+  ## Returns `true` when `ops` contains at least one `DelRange`, every op is
+  ## in `{Put, Del, DelRange}`, and either `maxBytes == 0` or no `Put` follows
+  ## a `DelRange` (so `[Put catalog, DelRange oldGen]` index swaps still run
+  ## unlocked, while tight-quota `[DelRange, Put]` batches run sequentially so
+  ## deleted blocks free before new allocations and `liveBytes <= maxBytes`).
+  var hasDelRange = false
+  for op in ops:
+    case op.kind
+    of CowOpKind.DelRange:
+      hasDelRange = true
+    of CowOpKind.Put:
+      if hasDelRange and maxBytes > 0'u64:
+        return false
+    of CowOpKind.Del:
+      discard
+    of CowOpKind.Patch, CowOpKind.Clone:
+      return false
+  hasDelRange
+
+const UnlockedTreeMinOps = 256
+  ## Without `maxBytes`, a single `{Put, Del, DelRange}` batch or combined
+  ## group-commit batch of at least this many ops builds its CoW B-tree outside
+  ## `st.lock` so readers never stall.
+
+func opsCanUseUnlockedTree(ops: openArray[WalOp], maxBytes: uint64): bool {.inline.} =
+  ## True when a `{Put, Del, DelRange}` batch should build its B-tree outside
+  ## `st.lock`: any qualifying `DelRange` batch, or a large batch
+  ## (`>= UnlockedTreeMinOps` ops) without `maxBytes` quota or `Patch`/`Clone`.
+  if opsCanUseUnlockedDelRange(ops, maxBytes):
+    return true
+  if ops.len < UnlockedTreeMinOps or maxBytes > 0'u64:
+    return false
+  for op in ops:
+    if op.kind in {CowOpKind.Patch, CowOpKind.Clone}:
+      return false
+  true
+
+type PreparedUnlockedBatch = object
+  workTree: BTree[string, LiveEntry]
+  epoch: uint64
+  retainedSlots: CVec[uint32]
+  releasedSlots: CVec[uint32]
+
+proc beginUnlockedWorkTree(
+    st: ptr VolumeState, prep: var PreparedUnlockedBatch
+) {.gcsafe.} =
+  ## Pins a shallow clone of `st.entries` under `st.lock` so the caller (holding
+  ## `st.writeLock`) can build a replacement persistent CoW B-tree outside `st.lock`.
+  withLock st.lock:
+    prep.workTree = cloneShallow(st.entries)
+    prep.epoch = st.stateEpoch
+
+proc allocPutHandlesBatched(
+    st: ptr VolumeState,
+    ops: openArray[WalOp],
+    staged: var seq[ReservedBlock],
+    stagedBase: int,
+    putHandles: var seq[BlockRef],
+): Result[void, CowError] {.gcsafe.} =
+  ## Installs `Put` block slots for `ops` in bounded `ArenaReleaseBatch`
+  ## `st.lock` holds, rolling back all allocated slots on error.
+  putHandles.setLen(ops.len)
+  var allocErr = Opt.none(CowError)
+  var i = 0
+  while i < ops.len and allocErr.isNone:
+    let stop = min(ops.len, i + ArenaReleaseBatch)
+    withLock st.lock:
+      for j in i ..< stop:
+        if ops[j].kind == CowOpKind.Put:
+          let si = stagedBase + j
+          let resPtr = if si < staged.len: addr staged[si] else: nil
+          let hRes = st.arena.allocBlock(ops[j].data, reserved = resPtr)
+          if hRes.isErr:
+            allocErr = Opt.some(hRes.error)
+            for k in 0 ..< j:
+              if ops[k].kind == CowOpKind.Put:
+                st.arena.releaseSlot(putHandles[k].slot)
+            break
+          putHandles[j] = hRes.value
+    if allocErr.isNone and stop < ops.len:
+      yieldBetweenReleaseBatches()
+    i = stop
+  if allocErr.isSome:
+    return err(allocErr.get())
+  ok()
+
+proc applyOpsToUnlockedWorkTree(
+    st: ptr VolumeState,
+    ops: openArray[WalOp],
+    putHandles: openArray[BlockRef],
+    prep: var PreparedUnlockedBatch,
+) {.gcsafe.} =
+  ## Applies `{Put, Del, DelRange}` `ops` (whose `Put` handles were installed
+  ## by `allocPutHandlesBatched`) onto `prep.workTree` strictly outside `st.lock`.
+  for i, op in ops:
+    case op.kind
+    of CowOpKind.Put:
+      let h = putHandles[i]
+      let ver = takeModRev(addr st.nextModRev)
+      var replaced: LiveEntry
+      if prep.workTree.putCow(
+        op.key, liveEntryFor(h, ver), replaced,
+        addr prep.retainedSlots, collectSlotRef, nil,
+      ):
+        prep.releasedSlots.add(replaced.slot)
+    of CowOpKind.Del:
+      var removed: LiveEntry
+      if prep.workTree.delCow(
+        op.key, removed, addr prep.retainedSlots, collectSlotRef, nil
+      ):
+        prep.releasedSlots.add(removed.slot)
+    of CowOpKind.DelRange:
+      delRangeOnWorkTree(
+        prep.workTree, op.key, delRangeHasStop(op), delRangeStopKey(op),
+        addr prep.retainedSlots, addr prep.releasedSlots,
+      )
+    else:
+      discard
+
+proc applySinglePutToUnlockedWorkTree(
+    st: ptr VolumeState,
+    key: string,
+    h: BlockRef,
+    prep: var PreparedUnlockedBatch,
+    outExisted: var bool,
+) {.inline, gcsafe.} =
+  ## Applies a single pre-installed `Put` handle onto `prep.workTree` strictly
+  ## outside `st.lock` (used when coalescing `gckPut` alongside large batches).
+  let ver = takeModRev(addr st.nextModRev)
+  var replaced: LiveEntry
+  outExisted = prep.workTree.putCow(
+    key, liveEntryFor(h, ver), replaced,
+    addr prep.retainedSlots, collectSlotRef, nil,
+  )
+  if outExisted:
+    prep.releasedSlots.add(replaced.slot)
+
+proc finishUnlockedWorkTreeBuild(
+    st: ptr VolumeState, prep: var PreparedUnlockedBatch
+) {.inline, gcsafe.} =
+  ## Applies collected path-copy `retainSlot`s in `ArenaReleaseBatch` holds.
+  batchRetainSlots(st, prep.retainedSlots)
+  prep.retainedSlots.freeVec()
+
+proc buildUnlockedBatchWorkTree(
+    st: ptr VolumeState,
+    ops: openArray[WalOp],
+    staged: var seq[ReservedBlock],
+    prep: var PreparedUnlockedBatch,
+    stagedBase = 0,
+): Result[void, CowError] {.gcsafe.} =
+  ## Builds the post-batch persistent CoW B-tree strictly OUTSIDE `st.lock`
+  ## (caller holds `writeLock` so `st.entries` is constant while concurrent
+  ## readers continue unblocked). Installs `Put` block slots in bounded
+  ## `ArenaReleaseBatch` lock holds (O(1) per pre-filled block), runs all
+  ## `Put`/`Del`/`DelRange` on a shallow clone, and applies path-copy
+  ## `retainSlot`s in `ArenaReleaseBatch` batches before returning `prep` ready
+  ## for an O(1) root swap under `st.lock`.
+  var putHandles: seq[BlockRef]
+  ?allocPutHandlesBatched(st, ops, staged, stagedBase, putHandles)
+  beginUnlockedWorkTree(st, prep)
+  applyOpsToUnlockedWorkTree(st, ops, putHandles, prep)
+  finishUnlockedWorkTreeBuild(st, prep)
+  ok()
+
+proc finishUnlockedBatchCleanup(
+    st: ptr VolumeState,
+    prep: var PreparedUnlockedBatch,
+    oldRoot: BTreeNode[string, LiveEntry],
+) {.gcsafe.} =
+  ## Releases removed slots and detached previous root strictly outside `st.lock`.
+  batchReleaseSlots(st, prep.releasedSlots, prep.epoch)
+  prep.releasedSlots.freeVec()
+  reclaimDetachedRootUnlocked(st, oldRoot, prep.epoch)
+
+proc refreshEventLiveBytes(st: ptr VolumeState, ev: var VolumeWriteEvent) {.gcsafe.} =
+  ## Refreshes `ev.liveBytes` after `finishUnlockedBatchCleanup` released dead
+  ## slots so `onWrite` observes post-delete arena bytes. Caller holds `writeLock`.
+  withLock st.lock:
+    ev.liveBytes = st.arena.liveBytes
 
 proc applyOpLocked(
     st: ptr VolumeState, op: WalOp, reserved: ptr ReservedBlock = nil
 ): Result[BlockRef, CowError] {.inline, gcsafe.} =
-  applyOpTo(st.arena, st.entries, st.id, op, addr st.nextBindSeq, st.maxKeys, reserved)
+  applyOpTo(st.arena, st.entries, st.id, op, addr st.nextModRev, st.maxKeys, 0'u64, reserved)
 
 proc freeStaged(staged: var seq[ReservedBlock]) {.gcsafe.} =
   ## Frees every reserved block that no op used.
@@ -235,8 +494,8 @@ proc applyPatchDirectLocked(
     reserved: ptr ReservedBlock = nil,
 ): Result[BlockRef, CowError] {.inline, gcsafe.} =
   ## Zero-allocation-on-delta direct patch helper (avoids `@delta` copy; callers
-  ## already enforced `maxKeys` before staging).
-  applyPatchToArena(st.arena, st.entries, key, offset, delta, addr st.nextBindSeq, 0'u64, reserved)
+  ## already enforced `maxKeys` and `maxBytes` before staging).
+  applyPatchToArena(st.arena, st.entries, key, offset, delta, addr st.nextModRev, 0'u64, 0'u64, reserved)
 
 type
   BuildStateSpec = object
@@ -245,10 +504,10 @@ type
     maxKeys: uint64
     genBase: uint64
     hasSnap: bool
-    bindSeq: ptr uint64
 
   SwapStateMeta = object
     builtSeq: uint64
+    builtModRev: uint64
     snapBase: SnapBase
     walSize: int64
 
@@ -260,7 +519,6 @@ proc installSnapshotEntry(
     key: string,
     version: uint64,
     blockIdx: int,
-    bindSeq: ptr uint64,
 ) {.inline, gcsafe.} =
   ## Binds `key` to deduplicated snapshot block `blockRefs[blockIdx]`, retaining
   ## shared slots and recording first use in `blockUsed`.
@@ -269,7 +527,7 @@ proc installSnapshotEntry(
     arena.retainSlot(h.slot)
   else:
     blockUsed[blockIdx] = true
-  putLiveEntry(arena, entries, key, liveEntryFor(h, version, takeBindSeq(bindSeq)))
+  putLiveEntry(arena, entries, key, liveEntryFor(h, version))
 
 proc releaseUnusedSnapshotBlocks(
     arena: var BlockArena, blockRefs: openArray[BlockRef], blockUsed: openArray[bool]
@@ -298,20 +556,32 @@ proc buildStateFromDecoded(
     outArena: var BlockArena,
     outEntries: var BTree[string, LiveEntry],
     builtSeq: var uint64,
+    builtModRev: var uint64,
 ): Result[void, CowError] {.gcsafe.} =
   ## Replays decoded snapshot + WAL frames into fresh temporary `(outArena, outEntries)`
   ## so any quota (`cowFull`) or replay error leaves the live volume 100% untouched.
-  ## Each entry takes a new bind sequence number from `spec.bindSeq`.
   if spec.hasSnap and spec.maxKeys > 0'u64 and uint64(decSnap.entries.len) > spec.maxKeys:
     return err(volMaxKeysErr())
   outArena = initArena(spec.volId, maxBytes = spec.maxBytes, genBase = spec.genBase)
   outEntries = initBTree[string, LiveEntry]()
   builtSeq = if spec.hasSnap: decSnap.lastFrameSeq else: 0'u64
+  builtModRev = if spec.hasSnap: decSnap.modRev else: 0'u64
 
   if spec.hasSnap:
     var blockRefs = newSeqOfCap[BlockRef](decSnap.blocks.len)
     var blockUsed = newSeq[bool](decSnap.blocks.len)
     for b in decSnap.blocks:
+      if spec.maxBytes > 0'u64:
+        let need = uint64(b.len)
+        var extra = 0'u64
+        if need > 0'u64 or not outArena.hasReusableEmptySlot():
+          extra = addSatRam(need, BlockMetaRamBytes)
+          extra = addSatRam(extra, outArena.nextSlotCapGrowth())
+        let qr = checkOfflineRamQuota(outArena, outEntries, spec.maxBytes, extra)
+        if qr.isErr:
+          outEntries.clear()
+          outArena.destroyArena()
+          return err(snapLoadBlockErr(qr.error))
       let hRes = outArena.allocBlock(b)
       if hRes.isErr:
         outEntries.clear()
@@ -319,15 +589,29 @@ proc buildStateFromDecoded(
         return err(snapLoadBlockErr(hRes.error))
       blockRefs.add(hRes.value)
     for e in decSnap.entries:
+      if e.version > builtModRev:
+        builtModRev = e.version
+      if spec.maxBytes > 0'u64:
+        let extra = addSatRam(
+          keyHeapRamBytes(e.key, AllocOverheadBytes),
+          outEntries.estimateInsertNodeRam(e.key, AllocOverheadBytes),
+        )
+        let qr = checkOfflineRamQuota(outArena, outEntries, spec.maxBytes, extra)
+        if qr.isErr:
+          outEntries.clear()
+          outArena.destroyArena()
+          return err(snapLoadBlockErr(qr.error))
       installSnapshotEntry(
         outArena, outEntries, blockRefs, blockUsed,
-        e.key, e.version, int(e.blockIdx), spec.bindSeq,
+        e.key, e.version, int(e.blockIdx),
       )
     releaseUnusedSnapshotBlocks(outArena, blockRefs, blockUsed)
 
   for frame in walFrames:
     for op in frame.ops:
-      let r = applyOpTo(outArena, outEntries, spec.volId, op, spec.bindSeq, spec.maxKeys)
+      let r = applyOpTo(
+        outArena, outEntries, spec.volId, op, addr builtModRev, spec.maxKeys, spec.maxBytes
+      )
       if r.isErr:
         outEntries.clear()
         outArena.destroyArena()
@@ -338,7 +622,7 @@ proc buildStateFromDecoded(
 proc recordWalFrameOffsetLocked(
     st: ptr VolumeState, seqNo: uint64, fileOff: int64, frame: openArray[byte]
 ) {.inline, gcsafe.} =
-  st.walFrameIndex.add(WalFrameIndexEntry(
+  st.walFrameIndex.addUnzeroed(WalFrameIndexEntry(
     seqNo: seqNo, fileOff: fileOff, payloadLen: uint32(frame.len - WalHeaderSize),
     frameCrc: walFrameChecksum(frame), lineageId: walFrameLineage(frame),
     timestampNs: walFrameTimestampNs(frame),
@@ -367,32 +651,102 @@ proc findWalOffsetLocked(
     return true
   false
 
+type DetachedSwapState = object
+  ## Old state detached in O(1) under `st.lock` during a wholesale state swap so
+  ## O(N) B-tree, snapshot, and arena deallocation runs outside `st.lock`.
+  entries: BTree[string, LiveEntry]
+  arena: BlockArena
+  snaps: CVec[SnapSlot]
+  active: bool
+
+proc reclaimDetachedSwapUnlocked(
+    st: ptr VolumeState, detached: var DetachedSwapState
+) {.gcsafe.} =
+  ## Frees `detached` strictly outside `st.lock`. When in-flight readers still
+  ## hold blocks from `detached.arena`, retires blocks in `ArenaReleaseBatch` batches under
+  ## brief `st.lock` holds and frees dead `BlockHeader`s outside the lock.
+  if not detached.active:
+    return
+  detached.active = false
+  detached.entries.clear()
+  for i in 0 ..< detached.snaps.len:
+    let sd = detached.snaps[i].data
+    if not sd.isNil:
+      releaseSnapMem(sd)
+  detached.snaps.freeVec()
+  if detached.arena.activeReaderPins <= 0 or st.isNil:
+    detached.arena.destroyArena()
+    return
+  detached.arena.emptySlot = -1'i32
+  var i = 0
+  let total = detached.arena.slots.len
+  while i < total:
+    let stop = min(total, i + ArenaReleaseBatch)
+    var toFree: array[ArenaReleaseBatch, ptr BlockHeader]
+    var nFree = 0
+    withLock st.lock:
+      for j in i ..< stop:
+        let hdr = detached.arena.slots[j].hdr
+        if not hdr.isNil:
+          hdr.logicalRefs = DetachedRefs
+          detached.arena.slots[j].retired = true
+          detached.arena.slots[j].countedRetired = false
+          if hdr.readerRefs <= 0:
+            toFree[nFree] = hdr
+            inc nFree
+          detached.arena.slots[j].hdr = nil
+    for k in 0 ..< nFree:
+      cFree(toFree[k])
+    if stop < total:
+      yieldBetweenReleaseBatches()
+    i = stop
+  detached.arena.slots.freeVec()
+  detached.arena.freeSlots.freeVec()
+  detached.arena.liveBlocks = 0
+  detached.arena.liveBytes = 0'u64
+  detached.arena.retiredBytes = 0'u64
+  detached.arena.activeReaderPins = 0
+
 proc swapInStateLocked(
     st: ptr VolumeState,
     nextArena: var BlockArena,
     nextEntries: var BTree[string, LiveEntry],
     meta: SwapStateMeta,
+    outDetached: ptr DetachedSwapState = nil,
 ) {.gcsafe.} =
   ## Atomically installs a fully-built `(nextArena, nextEntries)` into `st`,
   ## retiring old slots safely (leaving any in-flight `readView` pins alive for
-  ## `unpinReader` to free with zero UAF or leaks).
+  ## `unpinReader` to free with zero UAF or leaks). When `outDetached` is
+  ## non-nil, detaches the old B-tree, snapshots, and arena in O(1) so the
+  ## caller frees them via `reclaimDetachedSwapUnlocked` outside `st.lock`.
   inc st.stateEpoch
   st.activeRootPins = 0
-  st.entries.clear()
-  clearSnapshotsLocked(st)
-  st.scratchSlots.clear()
+  if not outDetached.isNil:
+    outDetached[].entries = move(st.entries)
+    outDetached[].snaps = st.snapshots
+    zeroMem(addr st.snapshots, sizeof(st.snapshots))
+    st.freeSnapSlots.clear()
+    st.liveSnapshotCount = 0
+    copyMem(addr outDetached[].arena, addr st.arena, sizeof(BlockArena))
+    zeroMem(addr st.arena, sizeof(BlockArena))
+    outDetached[].active = true
+  else:
+    st.entries.clear()
+    clearSnapshotsLocked(st)
+    st.arena.retireAndDetach()
   st.pendingOps.clear()
-  st.arena.retireAndDetach()
   copyMem(addr st.arena, addr nextArena, sizeof(BlockArena))
   zeroMem(addr nextArena, sizeof(BlockArena))
   st.entries = move(nextEntries)
   st.writtenFrameSeq = meta.builtSeq
+  st.nextModRev = meta.builtModRev
   st.snapBase = meta.snapBase
   st.walSize = meta.walSize
   st.walPoisoned = false
   markWalSyncedLocked(st)
   st.autoCompactFailedAtWalBytes = 0'i64
   st.walFrameIndex.clear()
+  st.walFrameIndex.shrinkToFit(minCap = 256)
 
 # --- In-memory WAL & snapshot buffer recovery --------------------------------
 
@@ -466,6 +820,7 @@ proc recoverFromBuffersLocked(
   var nextArena: BlockArena
   var nextEntries: BTree[string, LiveEntry]
   var builtSeq = 0'u64
+  var builtModRev = 0'u64
   let nextGenBase = nextGenBase(st.arena.maxGen)
   ?buildStateFromDecoded(
     BuildStateSpec(
@@ -474,13 +829,13 @@ proc recoverFromBuffersLocked(
       maxKeys: st.maxKeys,
       genBase: nextGenBase,
       hasSnap: snapBuf.len > 0,
-      bindSeq: addr st.nextBindSeq,
     ),
     decSnap,
     decodedWal.frames,
     nextArena,
     nextEntries,
     builtSeq,
+    builtModRev,
   )
 
   # Precondition: `recoverFromBuffersLocked` runs strictly on RAM volumes (`st.dir.len == 0`).
@@ -491,6 +846,7 @@ proc recoverFromBuffersLocked(
     nextEntries,
     SwapStateMeta(
       builtSeq: builtSeq,
+      builtModRev: builtModRev,
       snapBase: SnapBase(
         size: int64(snapBuf.len),
         crc: storedSnapshotCrc(snapBuf),

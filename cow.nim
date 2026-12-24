@@ -22,12 +22,11 @@
 ##
 ## * `cow/sugar` — re-exports `cow` and adds the `CowException` layer:
 ##   `withVolume`, `vol["k"] = "v"`, `vol["k"]`, `"k" in vol`, iterators.
-## * `cow/hooks` — `VolumeMux` / `SegmentMux` hook multiplexers and the
-##   built-in policies (`coalescedFlush`, `syncOnRotate`, `retentionBudget`).
+## * `cow/hooks` — `chainVolumeHooks` / `chainSegmentHooks` combinators and
+##   built-in policies (`coalescedFlush`, `manualFlush`, `retentionBudget`).
 ## * `cow/keyenc` — FoundationDB Tuple Layer keys (`encodeTuple`, `formatTuple`).
 ## * `cow/zonemap` — segment zone maps, Bloom filters and `xxHash64`.
 ## * `cow/codec` — the full codec (`encodeInto`, `decodeFrom`, the CBOR tags).
-## * `cow/btree` — the standalone off-GC persistent B-tree.
 ## * `cow/crc32` — CRC32C (Castagnoli) helpers.
 ## * `cow/testing` — fault injection for tests (`crash`, `injectBitRot`,
 ##   `crashesSimulated`).
@@ -35,14 +34,18 @@
 import ./cow/[types, codec, volume, index, segments]
 
 export results
-export types except cowErrResult
+export types except cowErrResult, toRawKey
 export cowEncode, cowEncodeResult, cowDecode, cowInspectObject, cowCborToJson,
   cowCborToDiag, CowCborKind, CowFieldRaw, DefaultMaxCodecBytes
-export volume except getOrCreateNsLock, enterExternalHookScope, leaveExternalHookScope,
-  replaceEpoch, commitAtEpoch
+export volume except NsLockBox, getOrCreateNsLock, acquireNsExclusive, releaseNsExclusive,
+  acquireNsShared, releaseNsShared, colWriteDepth, incColWriteDepth, decColWriteDepth,
+  txAddNsLock, txVolId, txSnap, txStat, txEnsureRead,
+  usesSyncCommit, isDiscardClosing,
+  runDeferredAutoCompact, commitDeferCompact, applySnapshotFromFileNoCache,
+  replaceEpoch, commitAtEpoch, validateSyncFlag
 export index
-export segments except segmentDataSnapshot, segmentDataInfo, segmentNeedsSync, segmentDirtySince,
-  enterExternalHookScope, leaveExternalHookScope, mixSegmentFingerprint,
+export segments except segmentDataSnapshot, segmentDataInfo,
+  mixSegmentFingerprint, dropSegmentOffline,
   SegDataMagic, SegRecMagic, SegIdxMagic, SegMetaMagic,
   SegFormatVersion, SegHeaderSize, SegHeaderSlotSize, SegRecordHeaderSize,
   SegIdxHeaderSize, SegTaggedHeaderSize

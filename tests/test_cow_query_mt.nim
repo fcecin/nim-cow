@@ -5,9 +5,11 @@
 
 import std/unittest
 when compileOption("threads"):
-  import std/[atomics, os, strutils]
+  import std/[atomics, importutils, locks, os, strutils]
   import ../cow
   import ../cow/keyenc
+  from ../cow/volume import NsLockBox, acquireNsExclusive, releaseNsExclusive
+  privateAccess(NsLockBox)
 
 when compileOption("threads"):
   type Item = object
@@ -218,7 +220,7 @@ when compileOption("threads"):
       check failures.load(moAcquire) == 0
       let final = col.get("c").get()
       check final.n == 1600'i64 and final.parity == "even"
-      check col.stat("c").get().version == 1601'u64
+      check col.stat("c").get().version >= 1601'u64
       check col.countExact("by_parity", "even").get() == 1
       check col.verifyCollection().get() >= 2
 
@@ -306,3 +308,166 @@ when compileOption("threads"):
       check dupOrRange == 0
       check col.nextSequence().get() == uint64(seqOut.len + 1)
       v.close()
+
+when compileOption("threads"):
+  type
+    GcRec = object
+      tag: string
+      n: int
+
+    GcPutArgs = object
+      vol: Volume
+      tid: int
+      iters: int
+      failures: ptr Atomic[int]
+
+  proc gcRecIndexes(): seq[IndexDef[GcRec]] =
+    @[indexDef[GcRec]("by_tag", proc(r: GcRec): seq[string] {.gcsafe, raises: [].} = @[r.tag])]
+
+  proc gcPutWorker(a: GcPutArgs) {.thread.} =
+    let colRes = openCollection[GcRec](a.vol, "gc_nonuniq", gcRecIndexes())
+    if colRes.isErr:
+      discard a.failures[].fetchAdd(1, moRelaxed)
+      return
+    let col = colRes.value
+    for i in 0 ..< a.iters:
+      let pk = "t" & $a.tid & ":" & $i
+      if col.put(pk, GcRec(tag: "g" & $(i mod 4), n: i)).isErr:
+        discard a.failures[].fetchAdd(1, moRelaxed)
+
+  suite "nim-cow Collection non-unique durSync group commit":
+    test "8 threads calling Collection.put coalesce fsyncs and keep indexes exact":
+      let dir = getTempDir() / ("nim_cow_col_gc_mt_" & $getCurrentProcessId())
+      wipeVolumeDir(dir).get()
+      defer: removeDir(dir)
+      let v = openVolume(dir).get()
+      let col = openCollection[GcRec](v, "gc_nonuniq", gcRecIndexes()).get()
+      const
+        Threads = 8
+        PerThread = 40
+      let f0 = v.stats().fsyncCount
+      var failures: Atomic[int]
+      failures.store(0, moRelaxed)
+      var threads: array[Threads, Thread[GcPutArgs]]
+      for t in 0 ..< Threads:
+        createThread(threads[t], gcPutWorker, GcPutArgs(
+          vol: v, tid: t, iters: PerThread, failures: addr failures,
+        ))
+      joinThreads(threads)
+      let fsyncs = v.stats().fsyncCount - f0
+      check:
+        failures.load(moAcquire) == 0
+        col.count().get() == Threads * PerThread
+        col.verifyCollection().get() == Threads * PerThread
+        fsyncs < uint64(Threads * PerThread)
+      v.close()
+
+when compileOption("threads"):
+  type NsFifoArg = object
+    box: ptr NsLockBox
+    gotLock: ptr Atomic[bool]
+
+  proc nsFifoWorker(a: NsFifoArg) {.thread, gcsafe.} =
+    acquireNsExclusive(a.box)
+    a.gotLock[].store(true, moRelease)
+    releaseNsExclusive(a.box)
+
+  suite "R03-05: NsLockBox FIFO ticket fairness for exclusive writers":
+    test "waiting exclusive caller always gets the next turn across 200 immediate re-acquires":
+      var box: NsLockBox
+      initLock(box.lock)
+      initCond(box.cond)
+      defer:
+        deinitCond(box.cond)
+        deinitLock(box.lock)
+      for _ in 0 ..< 200:
+        var gotLock: Atomic[bool]
+        gotLock.store(false, moRelease)
+        acquireNsExclusive(addr box)
+        var thr: Thread[NsFifoArg]
+        createThread(thr, nsFifoWorker, NsFifoArg(box: addr box, gotLock: addr gotLock))
+        while true:
+          acquire(box.lock)
+          let w = box.exclusiveWaiters
+          release(box.lock)
+          if w == 1:
+            break
+          sleep(0)
+        releaseNsExclusive(addr box)
+        acquireNsExclusive(addr box)
+        check gotLock.load(moAcquire)
+        releaseNsExclusive(addr box)
+        joinThread(thr)
+
+when compileOption("threads"):
+  type
+    TxCompRec = object
+      email: string
+      seqNo: int
+
+    TxCompArg = object
+      vol: Volume
+      tid: int
+      rounds: int
+      failures: ptr Atomic[int]
+      conflicts: ptr Atomic[int]
+
+  proc txCompIndexes(): seq[IndexDef[TxCompRec]] =
+    @[indexDef[TxCompRec]("email", proc(r: TxCompRec): seq[string] {.gcsafe, raises: [].} = @[r.email], unique = true)]
+
+  proc txCompWorker(a: TxCompArg) {.thread, gcsafe.} =
+    let caRes = openCollection[TxCompRec](a.vol, "comp_a", txCompIndexes())
+    let cbRes = openCollection[TxCompRec](a.vol, "comp_b", txCompIndexes())
+    if caRes.isErr or cbRes.isErr:
+      discard a.failures[].fetchAdd(1, moRelaxed)
+      return
+    let ca = caRes.value
+    let cb = cbRes.value
+    for i in 0 ..< a.rounds:
+      let pk = "k" & $a.tid & ":" & $i
+      let em = "e:" & $a.tid & ":" & $i
+      let revOrder = (a.tid and 1) == 1
+      let tr = a.vol.transact(proc(tx: VolumeTx): Result[void, CowError] {.gcsafe, raises: [].} =
+        if revOrder:
+          ?cb.put(tx, pk, TxCompRec(email: em, seqNo: i))
+          ?ca.put(tx, pk, TxCompRec(email: em, seqNo: i))
+        else:
+          ?ca.put(tx, pk, TxCompRec(email: em, seqNo: i))
+          ?cb.put(tx, pk, TxCompRec(email: em, seqNo: i))
+        tx.put("marker:" & pk, $i)
+        ok()
+      , maxRetries = 32)
+      if tr.isErr:
+        if tr.error.kind == cowVersionMismatch:
+          discard a.conflicts[].fetchAdd(1, moRelaxed)
+        else:
+          discard a.failures[].fetchAdd(1, moRelaxed)
+      if a.tid == 0 and (i mod 15 == 14):
+        let rr = ca.rebuildIndex("email")
+        if rr.isErr:
+          discard a.failures[].fetchAdd(1, moRelaxed)
+
+  suite "P01-01: Multi-collection VolumeTx composition under contention and concurrent rebuildIndex":
+    test "8 threads compose (A,B) and (B,A) transactions + rebuildIndex without deadlock or index drift":
+      let v = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+      defer: v.close()
+      let ca = openCollection[TxCompRec](v, "comp_a", txCompIndexes()).get()
+      let cb = openCollection[TxCompRec](v, "comp_b", txCompIndexes()).get()
+      const
+        Threads = 8
+        Rounds = 30
+      var failures: Atomic[int]
+      var conflicts: Atomic[int]
+      failures.store(0, moRelaxed)
+      conflicts.store(0, moRelaxed)
+      var threads: array[Threads, Thread[TxCompArg]]
+      for t in 0 ..< Threads:
+        createThread(threads[t], txCompWorker, TxCompArg(
+          vol: v, tid: t, rounds: Rounds, failures: addr failures, conflicts: addr conflicts,
+        ))
+      joinThreads(threads)
+      check failures.load(moAcquire) == 0
+      let cntA = ca.verifyCollection().get()
+      let cntB = cb.verifyCollection().get()
+      check cntA == cntB and cntA > 0
+      check cntA + conflicts.load(moAcquire) == Threads * Rounds

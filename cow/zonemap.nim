@@ -592,27 +592,125 @@ proc encodeZoneMaps*(maps: openArray[SegmentZoneMap]): seq[byte] =
   encodeManifest(@maps)
 
 proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowError] =
-  ## Decodes and validates a CBOR manifest produced by `encodeZoneMaps`.
+  ## Decodes and validates a CBOR manifest produced by `encodeZoneMaps` in a
+  ## single CBOR pass on valid manifests.
   ##
-  ## Checks `format` and `version` first: non-manifest payloads return
-  ## `cowCorrupt`, and any `version != 1` returns `cowUnsupportedFormat`.
-  ## Then decodes `maps` under `DefaultMaxCodecBytes + 2 * data.len`, skipping
-  ## unknown fields and rejecting malformed CBOR, wrong field types, trailing
-  ## bytes, duplicate `segId`s, inverted ranges, duplicate Bloom field names,
-  ## and invalid Bloom sizes (`cowCorrupt`). `loadZoneMaps` reads from a
-  ## CRC32C-checked `CMET` frame, so disk bit flips surface as `cowBitRot`.
+  ## Checks `format` and `version`: non-manifest payloads return `cowCorrupt`,
+  ## and any `version != 1` returns `cowUnsupportedFormat` (falling back to a
+  ## header-only probe if a future version changes the `maps` schema).
+  ## Rejects malformed CBOR, wrong field types, trailing bytes, duplicate
+  ## `segId`s, inverted ranges, duplicate Bloom field names, and invalid Bloom
+  ## sizes (`cowCorrupt`). `loadZoneMaps` reads from a CRC32C-checked `CMET`
+  ## frame, so disk bit flips surface as `cowBitRot`.
   let budget = zoneMapDecodeBudget(data.len)
-  let head = cowDecode[ZoneMapManifestHead](data, budget).valueOr:
-    return err(cowErr(cowCorrupt, "not a zone map manifest: " & error.msg))
-  if head.format != ZoneMapFormat:
+  let manRes = cowDecode[ZoneMapManifest](data, budget)
+  if manRes.isErr:
+    # Probe header only on decode failure so a future manifest version whose
+    # `maps` schema changed still surfaces `cowUnsupportedFormat`.
+    let head = cowDecode[ZoneMapManifestHead](data, budget).valueOr:
+      return err(cowErr(cowCorrupt, "corrupt zone map manifest: " & manRes.error.msg))
+    if head.format != ZoneMapFormat:
+      return err(cowErr(cowCorrupt, "not a zone map manifest: wrong `format` field"))
+    if head.version != ZoneMapVersion:
+      return err(cowErr(cowUnsupportedFormat,
+        "unsupported zone map manifest version: " & $head.version))
+    return err(cowErr(cowCorrupt, "corrupt zone map manifest: " & manRes.error.msg))
+  var manifest = manRes.value
+  if manifest.format != ZoneMapFormat:
     return err(cowErr(cowCorrupt, "not a zone map manifest: wrong `format` field"))
-  if head.version != ZoneMapVersion:
+  if manifest.version != ZoneMapVersion:
     return err(cowErr(cowUnsupportedFormat,
-      "unsupported zone map manifest version: " & $head.version))
-  var manifest = cowDecode[ZoneMapManifest](data, budget).valueOr:
-    return err(cowErr(cowCorrupt, "corrupt zone map manifest: " & error.msg))
+      "unsupported zone map manifest version: " & $manifest.version))
   ?validateZoneMaps(manifest.maps, cowCorrupt)
   ok(move(manifest.maps))
+
+proc encodeZoneMap*(zm: SegmentZoneMap): seq[byte] =
+  ## Encodes a single `SegmentZoneMap` as a 1-element RFC 8949 CBOR zone-map
+  ## manifest, suitable for storing per-segment inside `seg_<id>.idx` in O(1)
+  ## without rewriting a monolithic all-segments manifest.
+  encodeZoneMaps([zm])
+
+proc decodeZoneMap*(data: openArray[byte]): Result[SegmentZoneMap, CowError] =
+  ## Decodes a single-segment zone map produced by `encodeZoneMap`.
+  let maps = ?decodeZoneMaps(data)
+  if maps.len != 1:
+    return err(cowErr(cowCorrupt, "expected single-segment zone map, found " & $maps.len))
+  ok(maps[0])
+
+proc sealZoneMapIndex*(
+    s: SegmentStore, zm: SegmentZoneMap, sync = true
+): Result[void, CowError] =
+  ## Validates, stamps, and atomically seals `zm` into `seg_<zm.segId>.idx` on
+  ## `s` in O(1) per segment (avoiding O(S^2) monolithic manifest rewrites).
+  ?validateZoneMaps([zm], cowInvalidArg)
+  var copyZm = zm
+  if not copyZm.stale:
+    let info = s.segmentDataInfo(copyZm.segId)
+    if copyZm.segByteLen == 0'u64 and copyZm.segFingerprint == 0'u64:
+      copyZm.segByteLen = info.size
+      copyZm.segFingerprint = info.fingerprint
+    elif copyZm.segFingerprint == 0'u64 and copyZm.segByteLen == info.size:
+      copyZm.segFingerprint = info.fingerprint
+  s.sealIndex(copyZm.segId, encodeZoneMap(copyZm), sync = sync)
+
+proc readZoneMapIndex*(s: SegmentStore, segId: uint64): Result[SegmentZoneMap, CowError] =
+  ## Reads and CRC32C-verifies a single segment's zone map sealed via
+  ## `sealZoneMapIndex`, marking it stale if the segment's live identity differs.
+  var zm = ?decodeZoneMap(?s.readIndex(segId))
+  if zm.segId != segId:
+    return err(cowErr(cowCorrupt, "zone map segId mismatch for segment " & $segId))
+  let info = s.segmentDataInfo(segId)
+  if zm.isMapStale(info.size, info.fingerprint):
+    zm.stale = true
+  ok(zm)
+
+proc loadZoneMapIndexes*(s: SegmentStore): Result[seq[SegmentZoneMap], CowError] =
+  ## Loads per-segment zone maps sealed via `sealZoneMapIndex` across all
+  ## sealed segments in `s` (O(S) per-segment reads, avoiding monolithic
+  ## `meta_zonemaps.meta` manifests). Sealed segments without a valid zone-map
+  ## `.idx` body (e.g. empty `sealSegment` markers) are returned with
+  ## `stale = true` so `pruneSegments` conservatively scans them.
+  var maps: seq[SegmentZoneMap]
+  for segId in s.listSegments():
+    if s.segmentBytes(segId) <= s.segmentDataBytes(segId):
+      continue
+    let r = s.readZoneMapIndex(segId)
+    if r.isOk:
+      maps.add(r.value)
+    elif r.error.kind in {cowNotFound, cowCorrupt, cowBitRot}:
+      # A zone map is only a pruning hint; mark missing or damaged maps stale so
+      # `pruneSegments` conservatively scans that segment without failing the whole archive.
+      var zm = initZoneMap(segId)
+      zm.stale = true
+      maps.add(zm)
+    else:
+      return err(r.error)
+  ok(maps)
+
+proc rebuildZoneMap*(
+    s: SegmentStore,
+    segId: uint64,
+    bloomSpecs: openArray[tuple[field: string, expectedItems: int, fpRate: float64]] = [],
+    observe: proc(loc: SegmentLoc, data: openArray[byte], zm: var SegmentZoneMap) {.gcsafe, raises: [].},
+): Result[SegmentZoneMap, CowError] =
+  ## Rebuilds a `SegmentZoneMap` for `segId` by scanning its records read-only
+  ## via `openSegmentCursor` (never modifies disk) and stamping the observed
+  ## segment identity. Useful for recovering the active segment's zone map on
+  ## restart without losing pruning coverage.
+  var zm = initZoneMap(segId, bloomSpecs)
+  let cur = ?s.openSegmentCursor(segId)
+  defer:
+    cur.close()
+  while cur.valid():
+    let loc = cur.loc()
+    zm.observeLoc(loc)
+    observe(loc, cur.data(), zm)
+    discard cur.next()
+  ?cur.status()
+  if zm.recordCount == 0:
+    zm.segByteLen = uint64(SegHeaderSize)
+    zm.segFingerprint = 0'u64
+  ok(zm)
 
 proc saveZoneMaps*(
     s: SegmentStore,
@@ -620,7 +718,12 @@ proc saveZoneMaps*(
     name = "zonemaps",
     sync = true,
 ): Result[void, CowError] =
-  ## Atomically persists segment zone maps into `meta_<name>.meta` on `s`.
+  ## Atomically persists segment zone maps into one monolithic `meta_<name>.meta`
+  ## file on `s`. Suitable for small archives or one-shot snapshots; for
+  ## continuously rotating archives with hundreds or thousands of segments,
+  ## prefer `sealZoneMapIndex` + `loadZoneMapIndexes` to avoid O(S^2) manifest
+  ## rewrites (~26 KiB x S per rotation).
+  ##
   ## Validates all maps upfront (duplicate `segId`s, duplicate Bloom field
   ## names, Bloom dimensions, and `min <= max` invariants) before writing so a
   ## bad call never overwrites an existing valid manifest (`cowInvalidArg`).

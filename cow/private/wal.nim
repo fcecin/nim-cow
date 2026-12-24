@@ -25,14 +25,14 @@
 ## .. code-block::
 ##
 ##   [4B magic "CSNP"] [4B version=1] [4B flags=0] [8B lineageId]
-##   [8B lastFrameSeq] [4B headerCrc32c(bytes 0..27)]
+##   [8B lastFrameSeq] [8B modRev] [4B headerCrc32c(bytes 0..35)]
 ##   [4B blockCount]
 ##   repeat blockCount:
 ##     [4B valLen] [valLen bytes]
 ##   [4B entryCount]
 ##   repeat entryCount:
 ##     [4B keyLen] [keyLen bytes] [8B version] [4B blockIdx]
-##   [4B crc32c(bytes 0..27 + bytes 32..end-5)]
+##   [4B crc32c(bytes 0..35 + bytes 40..end-5)]
 ##
 ## Every checksum is CRC32C (Castagnoli; see `cow/crc32`). The frame CRC and
 ## snapshot footer CRC intentionally exclude the header CRC: because the CRC of
@@ -66,6 +66,11 @@ const
   WalMagic* = [byte('C'), byte('W'), byte('A'), byte('L')]
   SnapMagic* = [byte('C'), byte('S'), byte('N'), byte('P')]
   FormatVersion* = 1'u32
+    ## Format version of `CWAL` frames.
+  SnapFormatVersion* = 2'u32
+    ## Format version of 40-byte `CSNP` snapshots (v1 in 0.1.0 was 32 bytes without `modRev`).
+  SnapV1HeaderSize* = 32
+  SnapV1HdrCrcSpan = 28
   WalHeaderSize* = 48
     ## Size of the WAL frame header, including both checksums.
   WalHdrCrcSpan* = 40
@@ -82,9 +87,10 @@ const
   SnapFlagsPos = 8
   SnapLineagePos = 12
   SnapSeqPos = 20
-  SnapHeaderSize* = 32
-    ## Size of the snapshot header, including the header CRC.
-  SnapHdrCrcSpan* = 28
+  SnapModRevPos = 28
+  SnapHeaderSize* = 40
+    ## Size of the snapshot header, including `modRev` and the header CRC.
+  SnapHdrCrcSpan* = 36
     ## Number of snapshot header bytes that the header CRC covers.
   SnapMinSize* = SnapHeaderSize + 4 + 4 + 4
     ## Smallest valid snapshot: header, block count, entry count, file CRC.
@@ -161,10 +167,12 @@ type
     ## Decoded fields of a snapshot header.
     lineageId*: uint64
     lastFrameSeq*: uint64
+    modRev*: uint64
 
   DecodedSnapshot* = object
     lineageId*: uint64
     lastFrameSeq*: uint64
+    modRev*: uint64
     blocks*: seq[seq[byte]]
     entries*: seq[SnapEntry]
 
@@ -243,20 +251,20 @@ func walFrameCrcSeed*(hdrBytes: openArray[byte]): uint32 {.inline.} =
   ## Returns the CRC32C state after the WAL header fields (bytes
   ## `0 ..< WalHdrCrcSpan`). The frame CRC continues from it over the payload.
   ## It does not cover the header CRC or the frame CRC.
-  crc32Update(Crc32Init, hdrBytes.toOpenArray(0, WalHdrCrcSpan - 1))
+  crc32cUpdate(Crc32Init, hdrBytes.toOpenArray(0, WalHdrCrcSpan - 1))
 
 func snapCrcSeed*(hdrBytes: openArray[byte]): uint32 {.inline.} =
   ## Returns the CRC32C state after the snapshot header fields (bytes
   ## `0 ..< SnapHdrCrcSpan`). The footer CRC continues from it over the bytes
   ## from `SnapHeaderSize` to the footer. It does not cover the header CRC.
-  crc32Update(Crc32Init, hdrBytes.toOpenArray(0, SnapHdrCrcSpan - 1))
+  crc32cUpdate(Crc32Init, hdrBytes.toOpenArray(0, SnapHdrCrcSpan - 1))
 
 func snapshotBodyCrc*(raw: openArray[byte]): uint32 =
   ## Returns the footer CRC that a complete image `raw` must have. The caller
   ## makes sure that `raw.len >= SnapHeaderSize + 4`.
   var c = snapCrcSeed(raw)
   if raw.len - 4 > SnapHeaderSize:
-    c = crc32Update(c, raw.toOpenArray(SnapHeaderSize, raw.len - 5))
+    c = crc32cUpdate(c, raw.toOpenArray(SnapHeaderSize, raw.len - 5))
   not c
 
 proc checkWalHeader*(hdrBytes: openArray[byte], outHdr: var WalHeader): WalHeaderCheck =
@@ -265,7 +273,7 @@ proc checkWalHeader*(hdrBytes: openArray[byte], outHdr: var WalHeader): WalHeade
   ## header CRC is correct.
   if hdrBytes.len < WalHeaderSize or not hasMagicAt(hdrBytes, 0, WalMagic):
     return whcBad
-  if crc32(hdrBytes.toOpenArray(0, WalHdrCrcSpan - 1)) != loadU32LE(hdrBytes, WalHdrCrcSpan):
+  if crc32c(hdrBytes.toOpenArray(0, WalHdrCrcSpan - 1)) != loadU32LE(hdrBytes, WalHdrCrcSpan):
     return whcBad
   outHdr = WalHeader(
     version: loadU32LE(hdrBytes, WalVersionPos),
@@ -482,12 +490,12 @@ proc writeWalHeader(
   storeU64LE(frame, WalSeqPos, seqNo)
   storeU64LE(frame, WalTimestampPos, cast[uint64](timestampNs))
   storeU32LE(frame, WalPayloadLenPos, payloadLen)
-  storeU32LE(frame, WalHdrCrcSpan, crc32(frame.toOpenArray(0, WalHdrCrcSpan - 1)))
+  storeU32LE(frame, WalHdrCrcSpan, crc32c(frame.toOpenArray(0, WalHdrCrcSpan - 1)))
 
 proc sealWalFrameCrc(frame: var openArray[byte], totalLen: int) {.inline.} =
   var crc = walFrameCrcSeed(frame)
   if totalLen > WalHeaderSize:
-    crc = crc32Update(crc, frame.toOpenArray(WalHeaderSize, totalLen - 1))
+    crc = crc32cUpdate(crc, frame.toOpenArray(WalHeaderSize, totalLen - 1))
   storeU32LE(frame, WalFrameCrcPos, not crc)
 
 proc buildWalFrameFromRawOps*(
@@ -511,7 +519,7 @@ proc buildWalFrameFromRawOps*(
     return err(walPayloadLimitErr())
   let payloadLen = int(payloadLen64)
   let totalLen = WalHeaderSize + payloadLen
-  var frame = newSeq[byte](totalLen)
+  var frame = newSeqUninit[byte](totalLen)
   writeWalHeader(frame, seqNo, lineageId, timestampNs, uint32(payloadLen64))
   storeU32LE(frame, WalHeaderSize, uint32(opCount))
   if prefixLen > 0:
@@ -655,7 +663,7 @@ proc frameCrcMatches*(
   ## Verifies a WAL frame's CRC32C over its header fields and payload slice.
   var c = walFrameCrcSeed(hdrBytes)
   if payload.len > 0:
-    c = crc32Update(c, payload)
+    c = crc32cUpdate(c, payload)
   (not c) == expected
 
 proc frameCrcMatches*(
@@ -825,13 +833,19 @@ proc sliceWalFramesAfter*(
     index: openArray[WalFrameIndexEntry] = [],
     stopAtSeq = high(uint64),
     maxBytes = 0'i64,
-): tuple[bytes: seq[byte], firstSeq: uint64, lastSeq: uint64, slicedFirstSeq: uint64, budgetCut: bool] =
+    checkOnly = false,
+): tuple[
+    bytes: seq[byte], bytesLen: int, firstSeq: uint64, lastSeq: uint64,
+    slicedFirstSeq: uint64, budgetCut: bool,
+] =
   ## Extracts raw encoded WAL bytes for all intact frames with
   ## `sinceSeq < seqNo <= stopAtSeq` (for replication streaming with zero
-  ## re-encoding), also reporting the first and last intact sequence numbers
-  ## read from `raw` and the first exported seq. With `maxBytes > 0`, stops
-  ## before a frame that would make the output larger than `maxBytes`, but
-  ## always exports at least one frame (`budgetCut = true` when it stops so).
+  ## re-encoding), also reporting the total matched byte length `bytesLen`, the
+  ## first and last intact sequence numbers read from `raw`, and the first
+  ## exported seq. With `maxBytes > 0`, stops before a frame that would make the
+  ## output larger than `maxBytes`, always exporting at least one frame
+  ## (`budgetCut = true` when it stops so). With `checkOnly = true`, validates
+  ## in place without copying into `bytes` so callers can move `raw` zero-copy.
   var pos = 0
   while pos + WalHeaderSize <= raw.len:
     let frameStart = pos
@@ -856,8 +870,8 @@ proc sliceWalFramesAfter*(
     if seqNo > sinceSeq:
       if seqNo > stopAtSeq:
         break
-      if maxBytes > 0'i64 and result.bytes.len > 0 and
-          int64(result.bytes.len) + int64(frameEnd - frameStart) > maxBytes:
+      if maxBytes > 0'i64 and result.bytesLen > 0 and
+          int64(result.bytesLen) + int64(frameEnd - frameStart) > maxBytes:
         result.budgetCut = true
         break
     if result.firstSeq == 0'u64:
@@ -866,35 +880,57 @@ proc sliceWalFramesAfter*(
     if seqNo > sinceSeq:
       if result.slicedFirstSeq == 0'u64:
         result.slicedFirstSeq = seqNo
-      result.bytes.appendRaw(raw.toOpenArray(frameStart, frameEnd - 1))
+      result.bytesLen += frameEnd - frameStart
+      if not checkOnly:
+        result.bytes.appendRaw(raw.toOpenArray(frameStart, frameEnd - 1))
     pos = frameEnd
 
 # --- Snapshot ----------------------------------------------------------------
 
-proc encodeSnapshotHeader*(lineageId, lastFrameSeq: uint64): array[SnapHeaderSize, byte] =
-  ## Encodes the 32-byte snapshot header, including its header CRC.
+proc encodeSnapshotHeader*(
+    lineageId, lastFrameSeq: uint64, modRev = 0'u64
+): array[SnapHeaderSize, byte] =
+  ## Encodes the 40-byte v2 snapshot header, including `modRev` and its header CRC.
   storeMagic(result, 0, SnapMagic)
-  storeU32LE(result, SnapVersionPos, FormatVersion)
+  storeU32LE(result, SnapVersionPos, SnapFormatVersion)
   storeU32LE(result, SnapFlagsPos, 0'u32)
   storeU64LE(result, SnapLineagePos, lineageId)
   storeU64LE(result, SnapSeqPos, lastFrameSeq)
-  storeU32LE(result, SnapHdrCrcSpan, crc32(result.toOpenArray(0, SnapHdrCrcSpan - 1)))
+  storeU64LE(result, SnapModRevPos, modRev)
+  storeU32LE(result, SnapHdrCrcSpan, crc32c(result.toOpenArray(0, SnapHdrCrcSpan - 1)))
+
+proc isValidV1SnapshotHeader(hdrBytes: openArray[byte]): bool {.inline.} =
+  ## Recognizes a 0.1.0 32-byte `CSNP` v1 header (`magic`, `ver=1`, `flags=0`,
+  ## `lineageId`, `lastFrameSeq`, 28-byte CRC at offset 28) so 0.2.0 reports
+  ## `cowUnsupportedFormat` cleanly instead of `cowBitRot` or truncation.
+  hdrBytes.len >= SnapV1HeaderSize and
+    hasMagicAt(hdrBytes, 0, SnapMagic) and
+    loadU32LE(hdrBytes, SnapVersionPos) == 1'u32 and
+    loadU32LE(hdrBytes, SnapFlagsPos) == 0'u32 and
+    crc32c(hdrBytes.toOpenArray(0, SnapV1HdrCrcSpan - 1)) == loadU32LE(hdrBytes, SnapV1HdrCrcSpan)
 
 proc checkSnapshotHeader*(
     hdrBytes: openArray[byte], outHdr: var SnapshotHeader
 ): Result[void, CowError] =
   ## Checks a snapshot header in this order: magic, header CRC, version and
   ## flags, sequence number. Returns `cowUnsupportedFormat` for an unknown
-  ## version or unknown flags behind a correct header CRC.
-  if hdrBytes.len < SnapHeaderSize:
+  ## version (including 0.1.0 v1 32-byte snapshots) or unknown flags behind a
+  ## correct header CRC.
+  if hdrBytes.len < SnapV1HeaderSize:
     return err(snapTooShortErr())
   if not hasMagicAt(hdrBytes, 0, SnapMagic):
     return err(cowErr(cowCorrupt, "invalid snapshot magic"))
-  if crc32(hdrBytes.toOpenArray(0, SnapHdrCrcSpan - 1)) != loadU32LE(hdrBytes, SnapHdrCrcSpan):
+  if hdrBytes.len < SnapHeaderSize:
+    if isValidV1SnapshotHeader(hdrBytes):
+      return err(cowErr(cowUnsupportedFormat, "unsupported snapshot format (version 1, flags 0)"))
+    return err(snapTooShortErr())
+  if crc32c(hdrBytes.toOpenArray(0, SnapHdrCrcSpan - 1)) != loadU32LE(hdrBytes, SnapHdrCrcSpan):
+    if isValidV1SnapshotHeader(hdrBytes):
+      return err(cowErr(cowUnsupportedFormat, "unsupported snapshot format (version 1, flags 0)"))
     return err(cowErr(cowBitRot, "snapshot header checksum mismatch"))
   let ver = loadU32LE(hdrBytes, SnapVersionPos)
   let flags = loadU32LE(hdrBytes, SnapFlagsPos)
-  if ver != FormatVersion or flags != 0'u32:
+  if ver != SnapFormatVersion or flags != 0'u32:
     return err(
       cowErr(
         cowUnsupportedFormat,
@@ -904,7 +940,11 @@ proc checkSnapshotHeader*(
   let lastSeq = loadU64LE(hdrBytes, SnapSeqPos)
   if lastSeq == high(uint64):
     return err(cowErr(cowCorrupt, "corrupted snapshot header"))
-  outHdr = SnapshotHeader(lineageId: loadU64LE(hdrBytes, SnapLineagePos), lastFrameSeq: lastSeq)
+  outHdr = SnapshotHeader(
+    lineageId: loadU64LE(hdrBytes, SnapLineagePos),
+    lastFrameSeq: lastSeq,
+    modRev: loadU64LE(hdrBytes, SnapModRevPos),
+  )
   ok()
 
 proc encodeSnapshot*(
@@ -912,6 +952,7 @@ proc encodeSnapshot*(
     blocks: openArray[seq[byte]],
     entries: openArray[SnapEntry],
     lineageId = 0'u64,
+    modRev = 0'u64,
 ): Result[seq[byte], CowError] =
   ## Encodes a deduplicated point-in-time snapshot with a trailing CRC32C
   ## of the header fields and the body (see `snapshotBodyCrc`). Cloned keys
@@ -925,17 +966,20 @@ proc encodeSnapshot*(
     if uint64(b.len) > uint64(high(uint32)):
       return err(cowErr(cowFull, "snapshot block exceeds 4 GiB limit"))
     estBytes += 4'u64 + uint64(b.len)
+  var effModRev = modRev
   for e in entries:
     if uint64(e.key.len) > uint64(high(uint32)):
       return err(snapKeyTooLongErr())
     if uint64(e.blockIdx) >= uint64(blocks.len):
       return err(cowErr(cowInvalidArg, "snapshot block index out of range"))
+    if e.version > effModRev:
+      effModRev = e.version
     estBytes += SnapEntryWireOverhead + uint64(e.key.len)
   if estBytes > uint64(high(int)):
     return err(cowErr(cowFull, "snapshot exceeds addressable memory"))
 
   var res = newSeqOfCap[byte](int(estBytes))
-  res.appendRaw(encodeSnapshotHeader(lineageId, lastFrameSeq))
+  res.appendRaw(encodeSnapshotHeader(lineageId, lastFrameSeq, effModRev))
   res.appendU32LE(uint32(blocks.len))
   for b in blocks:
     res.appendU32LE(uint32(b.len))
@@ -974,22 +1018,22 @@ func snapPlatformLimitErr*(what: string): CowError =
   cowErr(cowUnsupportedFormat, SnapLoadPrefix & what & " exceeds this platform's size limit")
 
 type
-  SnapMemReader = object
+  SnapMemReader* = object
     data: ptr UncheckedArray[byte]
     pos: int
     limit: int
 
-func initSnapMemReader(raw: openArray[byte], startPos, limitPos: int): SnapMemReader {.inline.} =
+func initSnapMemReader*(raw: openArray[byte], startPos, limitPos: int): SnapMemReader {.inline.} =
   SnapMemReader(
     data: if raw.len > 0: cast[ptr UncheckedArray[byte]](unsafeAddr raw[0]) else: nil,
     pos: startPos,
     limit: limitPos,
   )
 
-func remaining(r: SnapMemReader): int64 {.inline.} =
+func remaining*(r: SnapMemReader): int64 {.inline.} =
   int64(r.limit - r.pos)
 
-proc readExact(r: var SnapMemReader, dst: ptr byte, n: int): Result[void, CowError] {.inline, gcsafe.} =
+proc readExact*(r: var SnapMemReader, dst: ptr byte, n: int): Result[void, CowError] {.inline, gcsafe.} =
   if n < 0 or int64(n) > r.remaining():
     return err(snapBodyTruncatedErr())
   if n > 0:
@@ -997,19 +1041,25 @@ proc readExact(r: var SnapMemReader, dst: ptr byte, n: int): Result[void, CowErr
     r.pos += n
   ok()
 
-proc readU32(r: var SnapMemReader): Result[uint32, CowError] {.inline, gcsafe.} =
+proc readU32*(r: var SnapMemReader): Result[uint32, CowError] {.inline, gcsafe.} =
   if r.pos + 4 > r.limit:
     return err(snapBodyTruncatedErr())
   let v = loadU32LE(toOpenArray(r.data, 0, r.limit - 1), r.pos)
   r.pos += 4
   ok(v)
 
-proc readU64(r: var SnapMemReader): Result[uint64, CowError] {.inline, gcsafe.} =
+proc readU64*(r: var SnapMemReader): Result[uint64, CowError] {.inline, gcsafe.} =
   if r.pos + 8 > r.limit:
     return err(snapBodyTruncatedErr())
   let v = loadU64LE(toOpenArray(r.data, 0, r.limit - 1), r.pos)
   r.pos += 8
   ok(v)
+
+template returnIfReadIoErr*(res: untyped, errPrefix: static[string]) =
+  ## Propagates OS read errors with their original kind and `osCode`, keeping
+  ## only framing/truncation errors as `cowCorrupt`.
+  if res.isErr and res.error.kind != cowCorrupt:
+    return err(cowErr(res.error.kind, errPrefix & res.error.msg, res.error.osCode))
 
 template readSnapshotBlockCount*(
     rd: untyped,
@@ -1019,6 +1069,7 @@ template readSnapshotBlockCount*(
   ## Reads and bounds-checks the `CSNP` block count header.
   ## Returns `err(cowCorrupt)` from the enclosing proc on failure.
   let bcRes = rd.readU32()
+  returnIfReadIoErr(bcRes, errPrefix)
   if bcRes.isErr:
     return err(cowErr(cowCorrupt, errPrefix & "corrupted snapshot header"))
   if int64(bcRes.value) > rd.remaining() div 4'i64:
@@ -1037,6 +1088,7 @@ template walkSnapshotBlocks*(
   ## Returns `err(cowCorrupt)` from the enclosing proc on a truncated or invalid length.
   for _ in 0'u32 ..< blockCount:
     let vlRes = rd.readU32()
+    returnIfReadIoErr(vlRes, errPrefix)
     if vlRes.isErr or int64(vlRes.value) > rd.remaining():
       return err(cowErr(cowCorrupt, errPrefix & "corrupted snapshot block"))
     let valLenSym = vlRes.value
@@ -1050,6 +1102,7 @@ template readSnapshotEntryCount*(
   ## Reads and bounds-checks the `CSNP` entry count header.
   ## Returns `err(cowCorrupt)` from the enclosing proc on failure.
   let ecRes = rd.readU32()
+  returnIfReadIoErr(ecRes, errPrefix)
   if ecRes.isErr:
     return err(cowErr(cowCorrupt, errPrefix & "corrupted snapshot entry count"))
   if int64(ecRes.value) > rd.remaining() div int64(SnapEntryWireOverhead):
@@ -1069,6 +1122,7 @@ template walkSnapshotEntries*(
   ## Returns `err(...)` from the enclosing proc on read, format, or platform-limit failure.
   for idxSym in 0'u32 ..< entryCount:
     let klRes = rd.readU32()
+    returnIfReadIoErr(klRes, errPrefix)
     if klRes.isErr or int64(klRes.value) > rd.remaining():
       return err(cowErr(cowCorrupt, errPrefix & "corrupted snapshot entry"))
     if uint64(klRes.value) > uint64(high(int)):
@@ -1078,9 +1132,11 @@ template walkSnapshotEntries*(
     if kLen > 0:
       ?rd.readExact(cast[ptr byte](addr keySym[0]), kLen)
     let verRes = rd.readU64()
+    returnIfReadIoErr(verRes, errPrefix)
     if verRes.isErr:
       return err(cowErr(cowCorrupt, errPrefix & "corrupted snapshot entry"))
     let biRes = rd.readU32()
+    returnIfReadIoErr(biRes, errPrefix)
     if biRes.isErr or biRes.value >= blockCount:
       return err(cowErr(cowCorrupt, errPrefix & "corrupted snapshot entry"))
     let verSym = verRes.value
@@ -1113,11 +1169,14 @@ proc decodeSnapshot*(raw: openArray[byte]): Result[DecodedSnapshot, CowError] =
   readSnapshotEntryCount(rd, "", entryCount)
   var entries = newSeqOfCap[SnapEntry](int(entryCount))
   var seenKeys = initHashSet[string]()
+  var maxVer = hdr.modRev
   walkSnapshotEntries(rd, "", blockCount, entryCount, i, key, kVer, blkIdx):
     discard i
     if key in seenKeys:
       return err(snapDupKeyErr())
     seenKeys.incl(key)
+    if kVer > maxVer:
+      maxVer = kVer
     entries.add(SnapEntry(key: key, version: kVer, blockIdx: blkIdx))
 
   checkSnapshotNoTrailing(rd, "")
@@ -1125,6 +1184,7 @@ proc decodeSnapshot*(raw: openArray[byte]): Result[DecodedSnapshot, CowError] =
     DecodedSnapshot(
       lineageId: hdr.lineageId,
       lastFrameSeq: hdr.lastFrameSeq,
+      modRev: maxVer,
       blocks: blocks,
       entries: entries,
     )

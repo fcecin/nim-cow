@@ -51,11 +51,11 @@ suite "import cow is the Result core, and CowError.osCode":
     # Each other layer is a separate import.
     check:
       not declared(withVolume) and not declared(CowException) # cow/sugar
-      not declared(newVolumeMux) and not declared(coalescedFlush) # cow/hooks
+      not declared(chainVolumeHooks) and not declared(coalescedFlush) # cow/hooks
       not declared(encodeTuple) and not declared(formatTuple) # cow/keyenc
       not declared(initZoneMap) and not declared(xxHash64) # cow/zonemap
       not declared(initBTree) # cow/btree
-      not declared(crc32Update) # cow/crc32
+      not declared(crc32cUpdate) # cow/crc32
       not declared(encodeInto) and not declared(MaxCodecDepth) # the rest of cow/codec
       not declared(injectBitRot) and not declared(crashesSimulated) # cow/testing
       not declared(SegRecordHeaderSize) # internal wire constant
@@ -190,20 +190,21 @@ suite "nim-cow adversarial systems hardening":
     let recVol = recoverCorruptWal(dir).get()
     defer: recVol.close()
     check:
-      recVol.exists("k1")
-      not recVol.exists("k2")
-      not recVol.exists("k3")
+      recVol.exists("k1").get()
+      not recVol.exists("k2").get()
+      not recVol.exists("k3").get()
       recVol.stats().durableFrameSeq == 1'u64
 
   test "patch ENOSPC preserves existing block bytes and CRC32 without corruption":
-    let v = openMemoryVolume(VolumeConfig(durability: durManual, maxBytes: 20'u64, verifyOnRead: true)).get()
+    let v = openMemoryVolume(VolumeConfig(durability: durMemory, maxBytes: 4096'u64, verifyOnRead: true)).get()
     defer: v.close()
 
-    let h = v.putRef("k", "0123456789").get() # 10 bytes
-    # Growing to 25 bytes exceeds 20-byte quota -> MUST fail cleanly!
-    let pRes = v.patch("k", 5, cowBytes("abcdefghijklmnopqrst"))
+    let initVal = repeat('0', 1000)
+    let h = v.putRef("k", initVal).get()
+    # Growing to 3000 bytes exceeds 4096-byte estimatedRamBytes quota -> MUST fail cleanly!
+    let pRes = v.patch("k", 500, cowBytes(repeat('a', 2500)))
     check pRes.isErr
-    check v.readString(h).get() == "0123456789"
+    check v.readString(h).get() == initVal
     check v.stats().bitRotDetected == 0'u64
 
   test "proportional autoCompactWalRatio prevents snapshot write amplification":
@@ -243,8 +244,9 @@ suite "nim-cow adversarial systems hardening":
           removeDir(dir)
 
       let s = (if dir.len > 0: openSegmentStore(dir) else: openMemorySegmentStore()).get()
-      let loc1 = s.append(1'u64, cowBytes("hello-world"), sync = true).get()
-      let loc2 = s.append(1'u64, cowBytes("second-rec"), sync = false).get()
+      let loc1 = s.append(1'u64, cowBytes("hello-world")).get()
+      s.syncSegment(1'u64).get()
+      let loc2 = s.append(1'u64, cowBytes("second-rec")).get()
       check:
         s.read(loc1).get() == cowBytes("hello-world")
         s.read(loc2).get() == cowBytes("second-rec")

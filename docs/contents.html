@@ -71,7 +71,7 @@
             </li>
             <li>
               <span class="toc-ch-num">6.</span><a class="toc-ch-link" href="ch6-indexes.html">Typed records and secondary indexes</a>
-              <div class="toc-sections"><a href="ch6-indexes.html#collections-and-composite-indexes">Collections and composite indexes</a> · <a href="ch6-indexes.html#zigzag-intersection">ZigZag intersection</a> · <a href="ch6-indexes.html#atomic-collection-batches">Atomic collection batches</a> · <a href="ch6-indexes.html#unique-values-and-sequence-numbers">Unique values and sequence numbers</a> · <a href="ch6-indexes.html#evolving-schemas-and-verifying-indexes">Evolving schemas and verifying indexes</a></div>
+              <div class="toc-sections"><a href="ch6-indexes.html#collections-and-composite-indexes">Collections and composite indexes</a> · <a href="ch6-indexes.html#zigzag-intersection">ZigZag intersection</a> · <a href="ch6-indexes.html#atomic-collection-batches">Atomic collection batches</a> · <a href="ch6-indexes.html#unique-values-and-sequence-numbers">Unique values and sequence numbers</a> · <a href="ch6-indexes.html#transactions-across-collections">Transactions across collections</a> · <a href="ch6-indexes.html#evolving-schemas-and-verifying-indexes">Evolving schemas and verifying indexes</a></div>
             </li>
             <li>
               <span class="toc-ch-num">7.</span><a class="toc-ch-link" href="ch7-archives.html">Cold archives bigger than RAM</a>
@@ -83,15 +83,15 @@
       <section class="toc-part" id="toc-part-3" data-rail-label="Part III · Systems &amp; production">
         <p class="part-num">Part III</p>
         <h2 class="toc-part-head">Systems and production</h2>
-        <p class="toc-part-desc">Non-raising Result APIs, zero-copy binary reads, object serialization, staged writes, quotas, live hook pipelines, failure guards, chaos verification, and replication.</p>
+        <p class="toc-part-desc">Non-raising Result APIs, zero-copy binary reads, object serialization, quotas, hook chains, failure guards, chaos verification, and replication.</p>
         <ol class="toc-list">
             <li>
               <span class="toc-ch-num">8.</span><a class="toc-ch-link" href="ch8-binary.html">Core APIs and binary data</a>
-              <div class="toc-sections"><a href="ch8-binary.html#explicit-result-error-handling">Explicit Result error handling</a> · <a href="ch8-binary.html#binary-values-and-zero-copy-reads">Binary values and zero-copy reads</a> · <a href="ch8-binary.html#serializing-and-inspecting-objects">Serializing and inspecting objects</a> · <a href="ch8-binary.html#zero-copy-staged-writes">Zero-copy staged writes</a></div>
+              <div class="toc-sections"><a href="ch8-binary.html#explicit-result-error-handling">Explicit Result error handling</a> · <a href="ch8-binary.html#binary-values-and-zero-copy-reads">Binary values and zero-copy reads</a> · <a href="ch8-binary.html#serializing-and-inspecting-objects">Serializing and inspecting objects</a> · <a href="ch8-binary.html#validating-before-publishing">Validating before publishing</a></div>
             </li>
             <li>
               <span class="toc-ch-num">9.</span><a class="toc-ch-link" href="ch9-hooks.html">Quotas, hooks, and failure guards</a>
-              <div class="toc-sections"><a href="ch9-hooks.html#memory-and-key-quotas">Memory and key quotas</a> · <a href="ch9-hooks.html#composing-hooks-with-volumemux">Composing and toggling hooks live</a> · <a href="ch9-hooks.html#failed-fsyncs-and-hostile-directories">Failed fsyncs and hostile directories</a></div>
+              <div class="toc-sections"><a href="ch9-hooks.html#memory-and-key-quotas">Memory and key quotas</a> · <a href="ch9-hooks.html#composing-hooks-with-chains">Composing hooks in chains</a> · <a href="ch9-hooks.html#failed-fsyncs-and-hostile-directories">Failed fsyncs and hostile directories</a></div>
             </li>
             <li>
               <span class="toc-ch-num">10.</span><a class="toc-ch-link" href="ch10-storms.html">Storms, chaos engines, and replication</a>
@@ -111,8 +111,9 @@
         <p class="part-num">Reference</p>
         <ul class="toc-list">
           <li><a class="toc-ch-link" href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Durability Policies, Locking &amp; Operational Runbook (POLICIES.md)</a></li>
+          <li><a class="toc-ch-link" href="https://github.com/fcecin/nim-cow/blob/main/docs/FORMAT.md">On-Disk and Wire Format Specification (FORMAT.md)</a></li>
           <li><a class="toc-ch-link" href="https://github.com/fcecin/nim-cow/blob/main/ARCHITECTURE.md">Architecture &amp; Module Map (ARCHITECTURE.md)</a></li>
-          <li><a class="toc-ch-link" href="versions.html">Version history</a> <span class="toc-sections">(0.1.0 · 2026-12-20)</span></li>
+          <li><a class="toc-ch-link" href="versions.html">Version history</a> <span class="toc-sections">(0.2.0 · 2026-12-24)</span></li>
         </ul>
       </section>
     </main>

@@ -1,4 +1,4 @@
-## Libc-backed persistent path-copying Copy-on-Write B-tree (`cow/btree.nim`).
+## Libc-backed persistent path-copying Copy-on-Write B-tree (`cow/private/btree.nim`).
 ##
 ## * Zero external dependencies and zero thread-local Nim GC heap ownership for
 ##   `BTree[string, V]` (nodes and byte keys allocate directly through libc
@@ -7,15 +7,15 @@
 ##   atomically increment the root node's reference count.
 ## * Mutations path-copy only shared nodes (`refCount > 1`) in O(log N), with
 ##   optional value retain/release hooks for external arena refcounting.
-## * O(log N) lookup/insert/delete, O(log N + K) ascending/descending range and
+## * O(log N) lookup/insert/delete/range-count, O(log N + K) ascending/descending range and
 ##   prefix scans, and memory-safe `BTreeCursor` (retains an immutable root
 ##   snapshot so mutating or clearing the tree never causes use-after-free).
 
 {.push raises: [].}
 
 import std/atomics
-import ./private/cmem
-import ./types
+import ./cmem
+import ../types
 
 export types.prefixStop
 
@@ -24,8 +24,10 @@ when not (defined(gcArc) or defined(gcOrc) or defined(gcAtomicArc)):
 
 const
   BTreeOrder* = 16
-    ## Minimum degree `t`: each non-root node holds `[t - 1, 2*t - 1]` keys
-    ## (`15 .. 31` keys) and up to `32` children.
+    ## Minimum degree `t`: each internal node except the root holds
+    ## `[t - 1, 2*t - 1]` keys (`15 .. 31` keys) and up to `32` children. A leaf
+    ## holds up to `2*t - 1` keys; a leaf created by a right-biased split starts
+    ## with one key, so a leaf may hold fewer than `t - 1` keys.
   BTreeMaxKeys = 2 * BTreeOrder - 1
 
 type
@@ -37,6 +39,7 @@ type
     refCount: Atomic[int32]
     leaf: bool
     nKeys: uint8
+    subtreeCount: int
     when K is string:
       keys: array[BTreeMaxKeys, CBytes]
     else:
@@ -53,6 +56,10 @@ type
     root: BTreeNode[K, V]
     count: int
     keyBytes: int ## Sum of `storedKeyBytes` over the keys of the tree.
+    heapKeys: int ## Count of string keys allocated on the libc heap (`len > CBytesInlineCap`).
+    heapKeyBytes: int ## Sum of byte lengths of heap-allocated string keys.
+    leafNodes: int ## Live leaf node count in `root`.
+    internalNodes: int ## Live internal node count in `root`.
 
   BTreePathFrame[K, V] = object
     node: BTreeNode[K, V]
@@ -95,10 +102,15 @@ proc freeStoredKey[K](sk: var auto) {.inline, gcsafe.} =
 proc moveStoredKey[K](sk: var auto): auto {.inline, gcsafe.} =
   when K is string:
     result = sk
-    sk.data = nil
-    sk.len = 0
+    zeroMem(addr sk, sizeof(CBytes))
   else:
     move(sk)
+
+func isHeapKey[K](k: K): bool {.inline.} =
+  when K is string:
+    k.len > CBytesInlineCap
+  else:
+    false
 
 func storedKeyBytes[K](k: K): int {.inline.} =
   ## Bytes of one key in `keyBytes`: the length of a `string` key, or
@@ -140,8 +152,14 @@ proc lowerBound[K, V](n: BTreeNode[K, V], key: K): int {.inline, gcsafe.} =
 
 # --- Node allocation, reference counting, and path-copying -------------------
 
+func leafNodeSize*[K, V](): int {.inline.} =
+  ## Exact byte size of a leaf `BTreeNodeObj[K, V]` (omits the trailing
+  ## `children` pointer array, which is never accessed when `leaf == true`).
+  offsetOf(BTreeNodeObj[K, V], children)
+
 proc newNode[K, V](leaf: bool): BTreeNode[K, V] {.gcsafe.} =
-  result = cast[BTreeNode[K, V]](cCalloc(1, sizeof(BTreeNodeObj[K, V])))
+  let sz = if leaf: leafNodeSize[K, V]() else: sizeof(BTreeNodeObj[K, V])
+  result = cast[BTreeNode[K, V]](cCalloc(1, sz))
   result.refCount.store(1'i32, moRelaxed)
   result.leaf = leaf
   result.nKeys = 0'u8
@@ -196,6 +214,7 @@ proc ensureUnique[K, V](
   let nk = int(n.nKeys)
   result = newNode[K, V](n.leaf)
   result.nKeys = n.nKeys
+  result.subtreeCount = n.subtreeCount
   for i in 0 ..< nk:
     result.keys[i] = cloneStoredKey[K](n.keys[i])
     result.vals[i] = n.vals[i]
@@ -218,25 +237,48 @@ proc `=sink`*[K, V](dest: var BTree[K, V], src: BTree[K, V]) =
   dest.root = src.root
   dest.count = src.count
   dest.keyBytes = src.keyBytes
+  dest.heapKeys = src.heapKeys
+  dest.heapKeyBytes = src.heapKeyBytes
+  dest.leafNodes = src.leafNodes
+  dest.internalNodes = src.internalNodes
 
 proc `=copy`*[K, V](dest: var BTree[K, V], src: BTree[K, V]) =
   if dest.root == src.root:
     dest.count = src.count
     dest.keyBytes = src.keyBytes
+    dest.heapKeys = src.heapKeys
+    dest.heapKeyBytes = src.heapKeyBytes
+    dest.leafNodes = src.leafNodes
+    dest.internalNodes = src.internalNodes
     return
   retainNode(src.root)
   releaseNode(dest.root)
   dest.root = src.root
   dest.count = src.count
   dest.keyBytes = src.keyBytes
+  dest.heapKeys = src.heapKeys
+  dest.heapKeyBytes = src.heapKeyBytes
+  dest.leafNodes = src.leafNodes
+  dest.internalNodes = src.internalNodes
 
 proc `=dup`*[K, V](src: BTree[K, V]): BTree[K, V] =
   retainNode(src.root)
-  BTree[K, V](root: src.root, count: src.count, keyBytes: src.keyBytes)
+  BTree[K, V](
+    root: src.root,
+    count: src.count,
+    keyBytes: src.keyBytes,
+    heapKeys: src.heapKeys,
+    heapKeyBytes: src.heapKeyBytes,
+    leafNodes: src.leafNodes,
+    internalNodes: src.internalNodes,
+  )
 
 proc initBTree*[K, V](): BTree[K, V] =
   ## Creates an empty persistent CoW `BTree`.
-  BTree[K, V](root: nil, count: 0, keyBytes: 0)
+  BTree[K, V](
+    root: nil, count: 0, keyBytes: 0, heapKeys: 0, heapKeyBytes: 0,
+    leafNodes: 0, internalNodes: 0,
+  )
 
 func len*[K, V](t: BTree[K, V]): int {.inline.} =
   ## Returns the number of entries in `t` in O(1).
@@ -247,6 +289,43 @@ func keyBytes*[K, V](t: BTree[K, V]): int {.inline.} =
   ## key counts its length, and a key of another type counts `sizeof(K)`.
   t.keyBytes
 
+func heapKeys*[K, V](t: BTree[K, V]): int {.inline.} =
+  ## Returns the number of keys stored in separate libc heap allocations (`len > 15`).
+  t.heapKeys
+
+func heapKeyBytes*[K, V](t: BTree[K, V]): int {.inline.} =
+  ## Returns the total byte length of heap-allocated keys (`len > 15`).
+  t.heapKeyBytes
+
+func leafNodeCount*[K, V](t: BTree[K, V]): int {.inline.} =
+  ## Returns the exact number of leaf nodes currently in `t` in O(1).
+  t.leafNodes
+
+func internalNodeCount*[K, V](t: BTree[K, V]): int {.inline.} =
+  ## Returns the exact number of internal nodes currently in `t` in O(1).
+  t.internalNodes
+
+proc swapRootDetached*[K, V](
+    dest: var BTree[K, V], src: var BTree[K, V]
+): BTreeNode[K, V] {.inline, gcsafe.} =
+  ## Moves `src` into `dest` and returns `dest`'s previous root without freeing
+  ## it (caller owns releasing it via `releaseNodeCow`).
+  result = dest.root
+  dest.root = src.root
+  dest.count = src.count
+  dest.keyBytes = src.keyBytes
+  dest.heapKeys = src.heapKeys
+  dest.heapKeyBytes = src.heapKeyBytes
+  dest.leafNodes = src.leafNodes
+  dest.internalNodes = src.internalNodes
+  src.root = nil
+  src.count = 0
+  src.keyBytes = 0
+  src.heapKeys = 0
+  src.heapKeyBytes = 0
+  src.leafNodes = 0
+  src.internalNodes = 0
+
 proc clearCow*[K, V](
     t: var BTree[K, V], ctx: pointer, onRelease: BTreeValHook[V]
 ) {.gcsafe.} =
@@ -255,6 +334,10 @@ proc clearCow*[K, V](
   t.root = nil
   t.count = 0
   t.keyBytes = 0
+  t.heapKeys = 0
+  t.heapKeyBytes = 0
+  t.leafNodes = 0
+  t.internalNodes = 0
   releaseNodeCow(oldRoot, ctx, onRelease)
 
 proc clear*[K, V](t: var BTree[K, V]) =
@@ -264,9 +347,31 @@ proc clear*[K, V](t: var BTree[K, V]) =
 proc cloneShallow*[K, V](t: BTree[K, V]): BTree[K, V] {.inline, gcsafe.} =
   ## Returns an O(1) Copy-on-Write snapshot of `t` (increments root refCount).
   retainNode(t.root)
-  BTree[K, V](root: t.root, count: t.count, keyBytes: t.keyBytes)
+  BTree[K, V](
+    root: t.root,
+    count: t.count,
+    keyBytes: t.keyBytes,
+    heapKeys: t.heapKeys,
+    heapKeyBytes: t.heapKeyBytes,
+    leafNodes: t.leafNodes,
+    internalNodes: t.internalNodes,
+  )
 
 # --- Point lookups -----------------------------------------------------------
+
+proc tryGetNode*[K, V](root: BTreeNode[K, V], key: K, val: var V): bool {.gcsafe.} =
+  ## Looks up `key` directly on an immutable pinned `root` node in O(log N)
+  ## with zero heap allocation.
+  var cur = root
+  while not cur.isNil:
+    let i = lowerBound(cur, key)
+    if i < int(cur.nKeys) and not keyGreater[K](cur.keys[i], key):
+      val = cur.vals[i]
+      return true
+    if cur.leaf:
+      return false
+    cur = cur.children[i]
+  false
 
 proc tryGetImpl[K, V](
     t: BTree[K, V], key: K, val: var V, shared: var bool, checkSharing: static bool
@@ -310,6 +415,55 @@ proc contains*[K, V](t: BTree[K, V], key: K): bool {.gcsafe.} =
     cur = cur.children[i]
   false
 
+func keyHeapRamBytes*(key: string, allocOverhead = 16'u64): uint64 {.inline.} =
+  ## Extra libc heap RAM for a string key stored in a B-tree node (`0` when
+  ## `key.len <= CBytesInlineCap`).
+  if key.len > CBytesInlineCap: uint64(key.len) + allocOverhead else: 0'u64
+
+proc estimateInsertNodeRam*[K, V](
+    t: BTree[K, V], key: K, allocOverhead = 16'u64
+): uint64 {.gcsafe.} =
+  ## Exact extra B-tree node RAM bytes that `putCow(key, ...)` will allocate
+  ## due to root creation or top-down proactive splits along `key`'s path.
+  let leafBytes = uint64(leafNodeSize[K, V]()) + allocOverhead
+  if t.root.isNil:
+    return leafBytes
+  let internalBytes = uint64(sizeof(BTreeNodeObj[K, V])) + allocOverhead
+  var cur = t.root
+  if int(cur.nKeys) == BTreeMaxKeys:
+    result += internalBytes + (if cur.leaf: leafBytes else: internalBytes)
+  while true:
+    let nk = int(cur.nKeys)
+    let i = lowerBound(cur, key)
+    if i < nk and not keyGreater[K](cur.keys[i], key):
+      return result
+    if cur.leaf:
+      return result
+    let ch = cur.children[i]
+    if int(ch.nKeys) == BTreeMaxKeys:
+      result += (if ch.leaf: leafBytes else: internalBytes)
+    cur = ch
+
+const BTreeMaxDepth* = 16
+  ## An internal node has 16 or more children, so no real tree reaches this depth.
+
+type BTreePathNode* = tuple[id: uint, nKeys: int, leaf: bool]
+  ## One node along a key's insertion path (`id` is the node's stable C address).
+
+proc insertPath*[K, V](
+    t: BTree[K, V], key: K, path: var array[BTreeMaxDepth, BTreePathNode]
+): int {.gcsafe.} =
+  ## Records the nodes visited by `putCow(key, ...)` from root downward,
+  ## stopping at the node containing `key` or the leaf. Returns path length.
+  var cur = t.root
+  while not cur.isNil and result < BTreeMaxDepth:
+    path[result] = (cast[uint](cur), int(cur.nKeys), cur.leaf)
+    inc result
+    let i = lowerBound(cur, key)
+    if cur.leaf or (i < int(cur.nKeys) and not keyGreater[K](cur.keys[i], key)):
+      return
+    cur = cur.children[i]
+
 proc getOrDefault*[K, V](t: BTree[K, V], key: K): V {.gcsafe.} =
   ## Returns the value for `key` or `default(V)` if absent.
   var v: V
@@ -344,15 +498,30 @@ proc ensurePathUniqueCow*[K, V](
     cur.children[i] = ensureUnique(cur.children[i], hooks)
     cur = cur.children[i]
 
+proc recalcSubtreeCount[K, V](n: BTreeNode[K, V]) {.inline, gcsafe.} =
+  var total = int(n.nKeys)
+  if not n.leaf:
+    for j in 0 .. int(n.nKeys):
+      total += n.children[j].subtreeCount
+  n.subtreeCount = total
+
 proc splitChild[K, V](
-    parent: BTreeNode[K, V], idx: int, hooks: BTreeCowHooks[V]
+    t: var BTree[K, V], parent: BTreeNode[K, V], idx: int, hooks: BTreeCowHooks[V],
+    rightBias = false,
 ) {.gcsafe.} =
   ## Splits full child `parent.children[idx]` (`parent` must already be unique).
+  ## When `rightBias` is true on a leaf (the incoming key sorts after all
+  ## existing keys of the leaf), splits at `fullN - 1` so ascending loads pack
+  ## leaves to ~97% fill instead of 48%.
   parent.children[idx] = ensureUnique(parent.children[idx], hooks)
   let full = parent.children[idx]
   let right = newNode[K, V](full.leaf)
-  let mid = BTreeOrder - 1
+  if full.leaf:
+    inc t.leafNodes
+  else:
+    inc t.internalNodes
   let fullN = int(full.nKeys)
+  let mid = if rightBias and full.leaf: fullN - 1 else: BTreeOrder - 1
 
   let midKey = moveStoredKey[K](full.keys[mid])
   let midVal = move(full.vals[mid])
@@ -370,6 +539,11 @@ proc splitChild[K, V](
       let srcIdx = mid + 1 + j
       right.children[j] = full.children[srcIdx]
       full.children[srcIdx] = nil
+    recalcSubtreeCount(full)
+    recalcSubtreeCount(right)
+  else:
+    full.subtreeCount = mid
+    right.subtreeCount = rightN
 
   let pN = int(parent.nKeys)
   var j = pN
@@ -388,12 +562,18 @@ proc splitChild[K, V](
   parent.nKeys = uint8(pN + 1)
 
 proc insertNonFullCow[K, V](
-    node: BTreeNode[K, V], key: K, val: V, replacedVal: var V, hooks: BTreeCowHooks[V]
+    t: var BTree[K, V], node: BTreeNode[K, V], key: K, val: V, replacedVal: var V,
+    hooks: BTreeCowHooks[V],
 ): bool {.gcsafe.} =
   ## Inserts or updates `(key, val)` in uniquely-owned `node`.
   ## Returns `true` if `key` existed (storing old value in `replacedVal`).
+  var path: array[BTreeMaxDepth, BTreeNode[K, V]]
+  var depth = 0
   var cur = node
   while true:
+    doAssert depth < BTreeMaxDepth
+    path[depth] = cur
+    inc depth
     let nk = int(cur.nKeys)
     let i = lowerBound(cur, key)
     if i < nk and not keyGreater[K](cur.keys[i], key):
@@ -409,10 +589,18 @@ proc insertNonFullCow[K, V](
       cur.keys[i] = storeKey[K](key)
       cur.vals[i] = val
       cur.nKeys = uint8(nk + 1)
+      for d in 0 ..< depth:
+        inc path[d].subtreeCount
       return false
     var childIdx = i
     if int(cur.children[childIdx].nKeys) == BTreeMaxKeys:
-      splitChild(cur, childIdx, hooks)
+      let ch = cur.children[childIdx]
+      # Use right-biased split only at the rightmost child or when the right
+      # sibling already holds >= t-1 keys, preventing descending small groups
+      # from repeatedly spawning 1-key leaves.
+      let rBias = ch.leaf and keyLess[K](ch.keys[BTreeMaxKeys - 1], key) and
+        (childIdx == nk or int(cur.children[childIdx + 1].nKeys) >= BTreeOrder - 1)
+      splitChild(t, cur, childIdx, hooks, rightBias = rBias)
       if not keyGreater[K](cur.keys[childIdx], key):
         if not keyLess[K](cur.keys[childIdx], key):
           replacedVal = move(cur.vals[childIdx])
@@ -438,21 +626,38 @@ proc putCow*[K, V](
     r.keys[0] = storeKey[K](key)
     r.vals[0] = val
     r.nKeys = 1'u8
+    r.subtreeCount = 1
     t.root = r
     t.count = 1
-    t.keyBytes = storedKeyBytes(key)
+    t.leafNodes = 1
+    t.internalNodes = 0
+    let kb = storedKeyBytes(key)
+    t.keyBytes = kb
+    if isHeapKey(key):
+      t.heapKeys = 1
+      t.heapKeyBytes = kb
+    else:
+      t.heapKeys = 0
+      t.heapKeyBytes = 0
     return false
   let hooks = BTreeCowHooks[V](ctx: ctx, onRetain: onRetain, onRelease: onRelease)
   t.root = ensureUnique(t.root, hooks)
   if int(t.root.nKeys) == BTreeMaxKeys:
+    let rBias = t.root.leaf and keyLess[K](t.root.keys[BTreeMaxKeys - 1], key)
     let newRoot = newNode[K, V](leaf = false)
+    inc t.internalNodes
     newRoot.children[0] = t.root
-    splitChild(newRoot, 0, hooks)
+    newRoot.subtreeCount = t.root.subtreeCount
+    splitChild(t, newRoot, 0, hooks, rightBias = rBias)
     t.root = newRoot
-  let replaced = insertNonFullCow(t.root, key, val, replacedVal, hooks)
+  let replaced = insertNonFullCow(t, t.root, key, val, replacedVal, hooks)
   if not replaced:
     inc t.count
-    t.keyBytes += storedKeyBytes(key)
+    let kb = storedKeyBytes(key)
+    t.keyBytes += kb
+    if isHeapKey(key):
+      inc t.heapKeys
+      t.heapKeyBytes += kb
   replaced
 
 proc put*[K, V](t: var BTree[K, V], key: K, val: V): bool {.gcsafe.} =
@@ -466,7 +671,7 @@ proc `[]=`*[K, V](t: var BTree[K, V], key: K, val: V) {.inline, gcsafe.} =
 # --- Path-copying CoW deletion (CLRS top-down borrow/merge) ------------------
 
 proc mergeChildren[K, V](
-    node: BTreeNode[K, V], idx: int, hooks: BTreeCowHooks[V]
+    t: var BTree[K, V], node: BTreeNode[K, V], idx: int, hooks: BTreeCowHooks[V]
 ) {.gcsafe.} =
   node.children[idx] = ensureUnique(node.children[idx], hooks)
   node.children[idx + 1] = ensureUnique(node.children[idx + 1], hooks)
@@ -488,6 +693,7 @@ proc mergeChildren[K, V](
       right.children[j] = nil
 
   left.nKeys = uint8(lN + 1 + rN)
+  left.subtreeCount += 1 + right.subtreeCount
 
   let pN = int(node.nKeys)
   for j in idx ..< pN - 1:
@@ -497,6 +703,10 @@ proc mergeChildren[K, V](
     node.children[j] = node.children[j + 1]
   node.children[pN] = nil
   node.nKeys = uint8(pN - 1)
+  if right.leaf:
+    dec t.leafNodes
+  else:
+    dec t.internalNodes
   freeEmptyNode(right)
 
 proc borrowFromPrev[K, V](
@@ -529,6 +739,9 @@ proc borrowFromPrev[K, V](
   node.vals[idx - 1] = move(sibling.vals[sN - 1])
   child.nKeys = uint8(cN + 1)
   sibling.nKeys = uint8(sN - 1)
+  let moved = 1 + (if child.leaf: 0 else: child.children[0].subtreeCount)
+  child.subtreeCount += moved
+  sibling.subtreeCount -= moved
 
 proc borrowFromNext[K, V](
     node: BTreeNode[K, V], idx: int, hooks: BTreeCowHooks[V]
@@ -558,9 +771,12 @@ proc borrowFromNext[K, V](
 
   child.nKeys = uint8(cN + 1)
   sibling.nKeys = uint8(sN - 1)
+  let moved = 1 + (if child.leaf: 0 else: child.children[cN + 1].subtreeCount)
+  child.subtreeCount += moved
+  sibling.subtreeCount -= moved
 
 proc fillChild[K, V](
-    node: BTreeNode[K, V], idx: int, hooks: BTreeCowHooks[V]
+    t: var BTree[K, V], node: BTreeNode[K, V], idx: int, hooks: BTreeCowHooks[V]
 ) {.gcsafe.} =
   let nk = int(node.nKeys)
   if idx > 0 and int(node.children[idx - 1].nKeys) >= BTreeOrder:
@@ -569,9 +785,9 @@ proc fillChild[K, V](
     borrowFromNext(node, idx, hooks)
   else:
     if idx < nk:
-      mergeChildren(node, idx, hooks)
+      mergeChildren(t, node, idx, hooks)
     else:
-      mergeChildren(node, idx - 1, hooks)
+      mergeChildren(t, node, idx - 1, hooks)
 
 proc getPred[K, V](node: BTreeNode[K, V], idx: int): (K, V) {.gcsafe.} =
   var cur = node.children[idx]
@@ -587,7 +803,7 @@ proc getSucc[K, V](node: BTreeNode[K, V], idx: int): (K, V) {.gcsafe.} =
   (readStoredKey[K](cur.keys[0]), cur.vals[0])
 
 proc deleteFromNodeCow[K, V](
-    node: BTreeNode[K, V], key: K, removedVal: var V, hooks: BTreeCowHooks[V]
+    t: var BTree[K, V], node: BTreeNode[K, V], key: K, removedVal: var V, hooks: BTreeCowHooks[V]
 ): bool {.gcsafe.} =
   ## Precondition: `node` is uniquely owned (`refCount == 1`) and `key` exists
   ## in the subtree rooted at `node`.
@@ -601,6 +817,7 @@ proc deleteFromNodeCow[K, V](
         node.keys[j] = moveStoredKey[K](node.keys[j + 1])
         node.vals[j] = move(node.vals[j + 1])
       node.nKeys = uint8(nk - 1)
+      dec node.subtreeCount
       return true
     if int(node.children[idx].nKeys) >= BTreeOrder:
       let (pk, pv) = getPred(node, idx)
@@ -609,7 +826,8 @@ proc deleteFromNodeCow[K, V](
       node.vals[idx] = pv
       node.children[idx] = ensureUnique(node.children[idx], hooks)
       var dummy: V
-      discard deleteFromNodeCow(node.children[idx], pk, dummy, hooks)
+      discard deleteFromNodeCow(t, node.children[idx], pk, dummy, hooks)
+      dec node.subtreeCount
       return true
     elif int(node.children[idx + 1].nKeys) >= BTreeOrder:
       let (sk, sv) = getSucc(node, idx)
@@ -618,24 +836,30 @@ proc deleteFromNodeCow[K, V](
       node.vals[idx] = sv
       node.children[idx + 1] = ensureUnique(node.children[idx + 1], hooks)
       var dummy: V
-      discard deleteFromNodeCow(node.children[idx + 1], sk, dummy, hooks)
+      discard deleteFromNodeCow(t, node.children[idx + 1], sk, dummy, hooks)
+      dec node.subtreeCount
       return true
     else:
       # Put `removedVal` back temporarily so `mergeChildren` transfers it into
       # the merged child, where the recursive call extracts it cleanly.
       node.vals[idx] = move(removedVal)
-      mergeChildren(node, idx, hooks)
-      return deleteFromNodeCow(node.children[idx], key, removedVal, hooks)
+      mergeChildren(t, node, idx, hooks)
+      result = deleteFromNodeCow(t, node.children[idx], key, removedVal, hooks)
+      if result:
+        dec node.subtreeCount
+      return result
 
   if node.leaf:
     return false
 
   let isLast = (idx == nk)
   if int(node.children[idx].nKeys) < BTreeOrder:
-    fillChild(node, idx, hooks)
+    fillChild(t, node, idx, hooks)
   let targetIdx = if isLast and idx > int(node.nKeys): idx - 1 else: idx
   node.children[targetIdx] = ensureUnique(node.children[targetIdx], hooks)
-  return deleteFromNodeCow(node.children[targetIdx], key, removedVal, hooks)
+  result = deleteFromNodeCow(t, node.children[targetIdx], key, removedVal, hooks)
+  if result:
+    dec node.subtreeCount
 
 proc delCow*[K, V](
     t: var BTree[K, V],
@@ -652,15 +876,21 @@ proc delCow*[K, V](
     return false
   let hooks = BTreeCowHooks[V](ctx: ctx, onRetain: onRetain, onRelease: onRelease)
   t.root = ensureUnique(t.root, hooks)
-  let found = deleteFromNodeCow(t.root, key, removedVal, hooks)
+  let found = deleteFromNodeCow(t, t.root, key, removedVal, hooks)
   if found:
     dec t.count
-    t.keyBytes -= storedKeyBytes(key)
+    let kb = storedKeyBytes(key)
+    t.keyBytes -= kb
+    if isHeapKey(key):
+      dec t.heapKeys
+      t.heapKeyBytes -= kb
     if t.root.nKeys == 0'u8:
       let oldRoot = t.root
       if oldRoot.leaf:
+        dec t.leafNodes
         t.root = nil
       else:
+        dec t.internalNodes
         t.root = oldRoot.children[0]
         oldRoot.children[0] = nil
       freeEmptyNode(oldRoot)
@@ -819,22 +1049,20 @@ proc keysNode*[K, V](root: BTreeNode[K, V], capHint = 0): seq[K] {.gcsafe.} =
     result = newSeqOfCap[K](capHint)
   collectKeysForward(root, result)
 
-proc countForward[K, V](
-    node: BTreeNode[K, V], bounds: BTreeKeyBounds[K], acc: var int
-) {.gcsafe.} =
-  if node.isNil:
-    return
-  let nk = int(node.nKeys)
-  let startIdx = if bounds.hasStart: lowerBound(node, bounds.startKey) else: 0
-  for i in startIdx ..< nk:
-    if not node.leaf:
-      countForward(node.children[i], bounds, acc)
-    if bounds.hasStop and not keyLess[K](node.keys[i], bounds.stopKey):
-      return
-    if not bounds.hasStart or not keyLess[K](node.keys[i], bounds.startKey):
-      inc acc
-  if not node.leaf:
-    countForward(node.children[nk], bounds, acc)
+proc rankNode[K, V](root: BTreeNode[K, V], key: K): int {.gcsafe.} =
+  ## Returns the count of keys strictly `< key` in `root` in O(log N).
+  var cur = root
+  while not cur.isNil:
+    let nk = int(cur.nKeys)
+    let i = lowerBound(cur, key)
+    if cur.leaf:
+      return result + i
+    result += i
+    for c in 0 ..< i:
+      result += cur.children[c].subtreeCount
+    if i < nk and not keyGreater[K](cur.keys[i], key):
+      return result + cur.children[i].subtreeCount
+    cur = cur.children[i]
 
 proc countRangeNode*[K, V](
     root: BTreeNode[K, V],
@@ -843,15 +1071,17 @@ proc countRangeNode*[K, V](
     hasStop = false,
     stopKey: K = default(K),
 ): int {.gcsafe.} =
-  ## Counts entries in `[startKey, stopKey)` directly on an immutable pinned `root`.
+  ## Counts entries in `[startKey, stopKey)` directly on an immutable pinned
+  ## `root` in O(log N) via node subtree counts (O(1) when unbounded).
   if root.isNil:
     return 0
   if hasStart and hasStop and not (startKey < stopKey):
     return 0
-  let bounds = BTreeKeyBounds[K](
-    hasStart: hasStart, startKey: startKey, hasStop: hasStop, stopKey: stopKey
-  )
-  countForward(root, bounds, result)
+  if not hasStart and not hasStop:
+    return root.subtreeCount
+  let lo = if hasStart: rankNode(root, startKey) else: 0
+  let hi = if hasStop: rankNode(root, stopKey) else: root.subtreeCount
+  if hi > lo: hi - lo else: 0
 
 proc countRange*[K, V](
     t: BTree[K, V],
@@ -860,10 +1090,30 @@ proc countRange*[K, V](
     hasStop = false,
     stopKey: K = default(K),
 ): int {.gcsafe.} =
-  ## Counts entries in half-open range `[startKey, stopKey)` in O(log N + K).
+  ## Counts entries in half-open range `[startKey, stopKey)` in O(log N).
   if not hasStart and not hasStop:
     return t.count
   countRangeNode(t.root, hasStart, startKey, hasStop, stopKey)
+
+proc verifySubtreeNode[K, V](n: BTreeNode[K, V], outCount: var int): bool {.gcsafe.} =
+  if n.isNil:
+    outCount = 0
+    return true
+  var total = int(n.nKeys)
+  if not n.leaf:
+    for i in 0 .. int(n.nKeys):
+      var childTotal = 0
+      if not verifySubtreeNode(n.children[i], childTotal):
+        return false
+      total += childTotal
+  outCount = total
+  n.subtreeCount == total
+
+proc verifySubtreeCounts*[K, V](t: BTree[K, V]): bool {.gcsafe.} =
+  ## Verifies that every node's cached `subtreeCount` matches its exact subtree
+  ## cardinality and `t.len`.
+  var total = 0
+  verifySubtreeNode(t.root, total) and total == t.count
 
 proc visitForward[K, V](
     node: BTreeNode[K, V],
@@ -925,6 +1175,8 @@ proc forEachRange*[K, V](
 ) {.gcsafe.} =
   ## Streams entries in half-open range `[startKey, stopKey)` in ascending or
   ## descending order with zero intermediate allocation. Return `false` to stop.
+  ## Retains an O(1) CoW snapshot of `t.root` for the duration of the walk so
+  ## `visitor` can safely mutate `t` without invalidating traversal.
   if t.root.isNil:
     return
   if hasStart and hasStop and not (startKey < stopKey):
@@ -932,12 +1184,24 @@ proc forEachRange*[K, V](
   let bounds = BTreeKeyBounds[K](
     hasStart: hasStart, startKey: startKey, hasStop: hasStop, stopKey: stopKey
   )
+  let root = t.root
+  retainNode(root)
+  defer:
+    releaseNode(root)
   if reverse:
-    discard visitReverse(t.root, bounds, visitor)
+    discard visitReverse(root, bounds, visitor)
   else:
-    discard visitForward(t.root, bounds, visitor)
+    discard visitForward(root, bounds, visitor)
 
 # --- Memory-safe O(log N) seekable BTreeCursor -------------------------------
+
+proc pathHasSharedNode*[K, V](c: BTreeCursor[K, V]): bool {.inline, gcsafe.} =
+  ## Returns `true` when any B-tree node along the cursor's current root-to-entry
+  ## path has `refCount > 1` (shared with a snapshot or another root).
+  for i in 0 ..< c.stack.len:
+    if c.stack[i].node.refCount.load(moAcquire) > 1'i32:
+      return true
+  false
 
 proc close*[K, V](c: var BTreeCursor[K, V]) {.gcsafe.} =
   ## Releases the cursor's CoW root reference and clears its stack.
@@ -1008,6 +1272,17 @@ func key*[K, V](c: BTreeCursor[K, V]): K {.inline, gcsafe.} =
     raise newException(IndexDefect, "BTreeCursor is not positioned at a valid entry")
   let top = c.stack[^1]
   readStoredKey[K](top.node.keys[top.idx])
+
+func cmpKey*[K, V](c: BTreeCursor[K, V], target: K): int {.inline, gcsafe.} =
+  ## Compares the cursor's current key against `target` without allocating a
+  ## copy of the key. Requires `c.valid`.
+  if not c.valid or c.stack.len == 0:
+    raise newException(IndexDefect, "BTreeCursor is not positioned at a valid entry")
+  let top = c.stack[^1]
+  when K is string:
+    cmpCBytesStr(top.node.keys[top.idx], target)
+  else:
+    cmp(top.node.keys[top.idx], target)
 
 func val*[K, V](c: BTreeCursor[K, V]): V {.inline, gcsafe.} =
   ## Returns the value at the cursor's current position. Requires `c.valid`.

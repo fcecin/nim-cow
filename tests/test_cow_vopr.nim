@@ -505,7 +505,7 @@ proc kvEqual(a, b: Table[string, seq[byte]]): bool =
   true
 
 proc checkBankAndCollection(v: Volume, col: Collection[VoprItem], ctx: string) =
-  if v.exists("bank:a"):
+  if v.exists("bank:a").get():
     let a = readVal[int64](v, "bank:a")
     let b = readVal[int64](v, "bank:b")
     doAssert a.isOk and b.isOk, ctx & ": bank read failed"
@@ -1040,7 +1040,8 @@ proc runSegmentVoprSeed(seed: uint64, numOps: int, rootDir: string) =
     for t in gDisk.traceLog: stderr.writeLine("  " & t)
     doAssert false, msg
 
-  var s = openSegmentStore(activeDir, SegmentStoreConfig(createDir: true)).get()
+  let durMode = if (seed and 1'u64) == 0'u64: durSync else: durBuffered
+  var s = openSegmentStore(activeDir, SegmentStoreConfig(createDir: true, durability: durMode)).get()
   var segs = initTable[uint64, SegOracle]()
   var syncedMeta = initTable[string, seq[byte]]()
   var possibleMeta = initTable[string, seq[seq[byte]]]()
@@ -1063,10 +1064,10 @@ proc runSegmentVoprSeed(seed: uint64, numOps: int, rootDir: string) =
     let opChoice = rng.nextInt(100)
 
     if opChoice < 36:
-      # 1. append(segId, payload, sync = true/false)
+      # 1. append(segId, payload) under durMode
       let payload = makePayload(rng, 300)
-      let wantSync = rng.chance(1, 2)
-      let r = s.append(segId, payload, sync = wantSync)
+      let wantSync = durMode == durSync
+      let r = s.append(segId, payload)
       logOp("step=" & $step & " append(" & $segId & ",len=" & $payload.len & ",sync=" & $wantSync & ") -> " & (if r.isOk: "ok(off=" & $r.value.offset & ",inc=" & $r.value.incarnation & ")" else: $r.error.kind) & " fault=" & gFault.lastFaultOp)
       if r.isOk:
         let loc = r.value
@@ -1136,15 +1137,9 @@ proc runSegmentVoprSeed(seed: uint64, numOps: int, rootDir: string) =
           segs[segId].droppedPossible = true
 
     elif opChoice < 80:
-      # 5. iterRecords(segId) — triggers poisoned-segment osPwriteAll re-dirty + torn-tail repair!
-      var seenCount = 0
-      let r = s.iterRecords(
-        segId,
-        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
-          inc seenCount
-          true,
-      )
-      logOp("step=" & $step & " iterRecords(" & $segId & ") -> " & (if r.isOk: "ok(n=" & $r.value.count & ")" else: $r.error.kind) & " fault=" & gFault.lastFaultOp)
+      # 5. recoverSegment(segId) — triggers poisoned-segment osPwriteAll re-dirty + torn-tail repair!
+      let r = s.recoverSegment(segId)
+      logOp("step=" & $step & " recoverSegment(" & $segId & ") -> " & (if r.isOk: "ok(n=" & $r.value.count & ")" else: $r.error.kind) & " fault=" & gFault.lastFaultOp)
 
     elif opChoice < 87:
       # 6. writeMeta / saveZoneMaps
@@ -1198,7 +1193,9 @@ proc runSegmentVoprSeed(seed: uint64, numOps: int, rootDir: string) =
       materializeImage(reopenDir, crashImg)
 
       gFault.active = false
-      let reopenRes = openSegmentStore(reopenDir, SegmentStoreConfig(createDir: false))
+      let reopenRes = openSegmentStore(
+        reopenDir, SegmentStoreConfig(createDir: false, durability: durMode)
+      )
       logOp("step=" & $step & " POWER_CUT(mode=" & $cutMode & ") -> " & (if reopenRes.isOk: "ok" else: $reopenRes.error))
       if reopenRes.isErr:
         failVopr("openSegmentStore failed after power cut mode=" & $cutMode & ": " & $reopenRes.error)

@@ -2,6 +2,38 @@
 
 All notable changes to `nim-cow` are documented in this file.
 
+## 0.2.0 — 2026-12-24
+
+Architectural hardening, multi-collection transactions, O(log N) range/collection counts, unified durability/key/quota contracts, and explicit v2 format bumps for snapshots and collection catalogs.
+
+### Breaking API changes from `0.1.0`
+
+- **Removed staged block primitives:** dropped `alloc`, `link`, and `release` from `Volume` (use `put`, `putRef`, `WriteBatch`, `VolumeTx`, or `clone`).
+- **Removed `putIfEntry` and `EntryMeta.bindSeq`:** `putIfVersion` now uses persisted volume-wide monotonic revisions (`modRev`) that are ABA-free across delete-and-recreate, compaction, and reopen without a separate `bindSeq`.
+- **Replaced dynamic hook multiplexers with static chains:** replaced `VolumeMux`, `SegmentMux`, and `syncOnRotate` in `cow/hooks` with `chainVolumeHooks` and `chainSegmentHooks` (FIFO events, LIFO teardown).
+- **Unified `SegmentStore` durability:** `SegmentStoreConfig.durability` (`durBuffered` / `durSync`) replaces `syncOnRotate`; clean `close()` flushes and syncs dirty segments.
+- **Made `iterRecords` strictly read-only:** `SegmentStore.iterRecords` no longer mutates or truncates torn tails on disk; explicit `recoverSegment` and `recoverSegmentStore` perform tail repair.
+- **Unified `CowKey` (`string | uint64`):** replaced separate `int`/`int64` key overloads across `Volume`, `WriteBatch`, `VolumeTx`, `Collection[T]`, and `cow/sugar` with `CowKey = string | uint64` (signed `int64` keys use explicit `cowKey(i)`).
+- **Moved `cow/btree` private:** relocated internal B-tree implementation to `cow/private/btree` (public ordered operations go through `Volume` and `Collection[T]`).
+- **Removed `Volume.len` and changed `exists` return type:** use `v.stats().liveKeys` for live key count; `exists`/`existsAt` now return `Result[bool, CowError]` so closed/invalid handles never masquerade as `false`.
+
+### Breaking on-disk format changes (`docs/FORMAT.md`)
+
+- **`CSNP` snapshot format v1 -> v2 (`SnapFormatVersion = 2`):** snapshot headers grew from 32 bytes to 40 bytes to persist volume-wide `modRev` at bytes `28..35`. `0.2.0` readers detect valid `0.1.0` 32-byte `CSNP` v1 header CRCs and return `cowUnsupportedFormat` cleanly (never `cowBitRot` or silent truncation).
+- **`Collection[T]` index catalog format v1 -> v2 (`CatalogFormatVersion = 2`):** unique secondary indexes now store point keys `(ns, "i", index, gen, value) -> pk` instead of `(ns, "i", index, gen, value, pk)`. `0.2.0` rejects `0.1.0` `formatVer = 1` catalogs with `cowUnsupportedFormat`.
+- **Unchanged formats:** `CWAL` v1, `CSEG`/`CREC`/`CIDX`/`CMET` v1, and zone map manifest v1 remain wire-compatible with `0.1.0`.
+
+### New features and engine improvements
+
+- **Multi-collection `VolumeTx` composition (`cow/index`):** every `Collection[T]` write routes through `VolumeTx`, and callers can compose `get(tx, pk)`, `exists(tx, pk)`, `put(tx, pk, val)`, `del(tx, pk)`, `nextSequence(tx)`, and `insert(tx, val)` across multiple collections and raw `Volume` keys in one atomic WAL frame and one `fsync`.
+- **Point-key unique indexes & group commit:** `unique = true` secondary indexes verify uniqueness via a single point lookup in `VolumeTx`, coalesce across concurrent writers in `durSync` group commit, and remain swap-safe in `putBatch`.
+- **O(log N) range and collection counts:** B-tree nodes maintain exact subtree counts (`subtreeCount`), making `Volume.countRange`, `Volume.countPrefix`, `Collection.count()`, `countExact`, `countPrefix`, `countRange`, and `delRange` counting run in O(log N) instead of O(K) (~500×+ faster on 20k+ records).
+- **Full `estimatedRamBytes` `maxBytes` quota:** `maxBytes` now caps total `estimatedRamBytes` (live blocks + B-tree nodes + heap keys + WAL frame index + `durManual` buffered frames) across writes, batches, transactions, snapshot installs, and reopens, with accurate batch B-tree split accounting.
+- **Clean-close `.lock` marker:** clean writable `Volume` closes record `clean=<walSize>,<lastFrameSeq>` on line 2 of `.lock` so the next exclusive open skips rewriting `wal.cow` when unchanged.
+- **Operator recovery verbs & `cowctl` updates:** added `recoverSegment`/`recoverSegmentStore` and `cowctl recover-wal`, `cowctl restore`, and `cowctl seg-drop` (with accurate dry-run cut offsets and 16-digit hex segment IDs).
+- **Performance and lock-contention overhaul:** right-biased ~97%-fill B-tree splits, unlocked group-commit B-tree assembly, vectored `preadv`, O(1)-RAM streaming `backupTo`/`verifyCollection`/`cowctl`, 64 KiB read-ahead, single-pass multi-index rebuild, zero-alloc B-tree lookups and cursors, and O(min(R, M)) transaction read-set checks.
+- **Hardening:** resolved 170+ edge-case defects across crash-model reordering, Windows NTFS resealing, tight quotas, concurrent teardown/pinning, replication scrubbing, and cross-handle sequence hints.
+
 ## 0.1.0 — 2026-12-20
 
 First public release of `nim-cow`: a pure-Nim embedded storage library with one small dependency (`results`). Combines an off-GC Copy-on-Write in-memory `Volume` (backed by a CRC32C write-ahead log and streaming snapshots), typed RFC 8949 CBOR `Collection[T]` secondary indexes, and an append-only `SegmentStore` cold archive with Parquet split-block Bloom zone maps.

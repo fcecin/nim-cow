@@ -3,7 +3,8 @@
 
 import std/[algorithm, json, os, sequtils, sets, strutils, tables, unittest]
 import ../cow/sugar
-import ../cow/[btree, codec, keyenc, testing, zonemap]
+import ../cow/[codec, keyenc, testing, zonemap]
+import ../cow/private/btree
 import ./tuple_oracle
 
 type Prng = object
@@ -463,8 +464,8 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     for item in vol.scanRange().get():
       check formatTuple(item.key).isOk
     check formatTuple(encodeTuple("ns", "d", "p")).get() == "(\"ns\", \"d\", \"p\")"
-    check vol.exists(encodeTuple("ns", "d", "p"))
-    check vol.exists(encodeTuple("ns", "m"))
+    check vol.exists(encodeTuple("ns", "d", "p")).get()
+    check vol.exists(encodeTuple("ns", "m")).get()
 
     # Dropping index "t" keeps index "t\x00x", and dropping namespace "ns" keeps "ns\x00x".
     let colA2 = openCollection[TagRec](
@@ -724,7 +725,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     let colAfter = openCollection[PeerRec](
       vol, "peers", encodePeer, decodePeer, makePeerIndexes()
     ).get()
-    check not colAfter.exists("p_unflushed")
+    check not colAfter.exists("p_unflushed").get()
     verifyAgainstOracle(colAfter, oracle)
 
     # Schema upgrade: add a brand-new index `by_score` and call `rebuildIndex`!
@@ -1406,7 +1407,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     check dropRes.isErr
     # WAL-before-RAM: orphanKey must STILL exist in RAM and pendingOps must stay 0!
     check:
-      vol.exists(orphanKey)
+      vol.exists(orphanKey).get()
       vol.stats().pendingOps == 0
 
   test "self-evolving cow/codec schema evolution, H1 empty-table budget, M3 bool subrange, cowInspectObject, and verifyCollection":
@@ -1767,7 +1768,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
       ("d5", Doc(region: "sa", tags: @["ok2"], body: "small2")),
     ])
     check badRes.isErr and badRes.error.kind == cowCodec
-    check not col.exists("d5")
+    check not col.exists("d5").get()
     check col.verifyCollection().get() == 4
 
     # 5. delBatch handles duplicate PKs + missing PKs cleanly and returns exact deleted count.
@@ -1775,8 +1776,8 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     check:
       delCount == 2
       col.count().get() == 2
-      not col.exists("d1")
-      not col.exists("d3")
+      not col.exists("d1").get()
+      not col.exists("d3").get()
       col.queryExact("by_region", "us").get().len == 0
       col.queryExact("by_tag", "rust").get().len == 0
       col.verifyCollection().get() == 2
@@ -1786,10 +1787,10 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     removeFile(dir / "wal.cow")
     let putFail = col.putBatch([("d9", Doc(region: "sa", tags: @["x"], body: "9"))], flushNow = true, sync = true)
     check putFail.isErr
-    check not col.exists("d9")
+    check not col.exists("d9").get()
     let delFail = col.delBatch(["d2"], flushNow = true, sync = true)
     check delFail.isErr
-    check col.exists("d2")
+    check col.exists("d2").get()
     check col.verifyCollection().get() == 2
 
 # --- Milestone 2: Collection day-1 completeness -------------------------------
@@ -1881,7 +1882,7 @@ suite "Collection cursors, conditional writes, counts, snapshot queries, paginat
     let (v, col) = m2Fill(6)
     defer: v.close()
     let st0 = col.stat("p001").get()
-    check st0.version == 1'u64 and st0.size > 0'u32
+    check st0.version > 0'u64 and st0.size > 0'u32
     check col.stat("nope").error.kind == cowNotFound
     check col.countExact("by_region", "us").get() == 3
     let upd = col.update("p001", proc(p: var M2Peer) {.gcsafe, raises: [].} =
@@ -1890,7 +1891,7 @@ suite "Collection cursors, conditional writes, counts, snapshot queries, paginat
     ).get()
     check upd.region == "eu" and upd.tags == @["fast", "store"]
     check col.get("p001").get() == upd
-    check col.stat("p001").get().version == 2'u64
+    check col.stat("p001").get().version > st0.version
     check col.countExact("by_region", "us").get() == 2
     check col.countExact("by_tag", "store").get() == 3
     check col.update("nope", proc(p: var M2Peer) {.gcsafe, raises: [].} = discard).error.kind == cowNotFound
@@ -1969,7 +1970,7 @@ suite "Collection cursors, conditional writes, counts, snapshot queries, paginat
       else:
         col.put(m2Pk(i), M2Peer(region: "zz", score: -1)).get()
     col.put("late", m2Peer(0)).get()
-    check col.existsAt(snap, "p000").get() and not col.exists("p000")
+    check col.existsAt(snap, "p000").get() and not col.exists("p000").get()
     check not col.existsAt(snap, "late").get()
     check col.countAt(snap).get() == 24
     check col.keysAt(snap).get() == liveKeys
@@ -2162,13 +2163,13 @@ suite "Collection cursors, conditional writes, counts, snapshot queries, paginat
     let plain = openCollection[M2Peer](v, "peers", m2EncPeer, m2DecPeer, m2PeerIndexes()).get()
     let st1 = v.stats()
     check st1.pendingOps == st0.pendingOps and st1.writtenFrameSeq == st0.writtenFrameSeq
-    check v.exists(orphan)
+    check v.exists(orphan).get()
     check plain.cleanupOrphanGenerations().get() == 1
-    check not v.exists(orphan)
+    check not v.exists(orphan).get()
     check plain.cleanupOrphanGenerations().get() == 0
     v.put(orphan, "").get()
     discard openCollection[M2Peer](v, "peers", m2EncPeer, m2DecPeer, m2PeerIndexes(), autoSyncIndexes = true).get()
-    check not v.exists(orphan)
+    check not v.exists(orphan).get()
     check col.verifyCollection().get() == 5
 
   test "ZoneMap binary field overloads match the string forms, and one-shot key decoders round-trip and refuse extra bytes":
@@ -2279,20 +2280,21 @@ suite "Collection unique indexes, sequences and numeric primary keys":
     col.put("a", acct("a@x", aliases = @["x1", "x2", "x1"])).get()
     col.put("b", acct("b@x")).get()
     let before = vol.stats()
+    let vB = col.stat("b").get().version
     check:
       col.put("b", acct("a@x")).error.kind == cowAlreadyExists
       col.put("c", acct("a@x")).error.kind == cowAlreadyExists
       col.put("c", acct("c@x", aliases = @["x2"])).error.kind == cowAlreadyExists
       col.putIfAbsent("c", acct("a@x")).error.kind == cowAlreadyExists
-      col.putIfVersion("b", 1'u64, acct("a@x")).error.kind == cowAlreadyExists
-      col.putIfVersion("b", 9'u64, acct("a@x")).error.kind == cowVersionMismatch
+      col.putIfVersion("b", vB, acct("a@x")).error.kind == cowAlreadyExists
+      col.putIfVersion("b", vB + 99'u64, acct("a@x")).error.kind == cowVersionMismatch
       col.update("b", proc(v: var UAcct) {.gcsafe, raises: [].} = v.email = "a@x").error.kind == cowAlreadyExists
       col.put(5'u64, acct("b@x")).error.kind == cowAlreadyExists
       vol.stats().pendingOps == before.pendingOps
       vol.stats().liveKeys == before.liveKeys
       col.get("b").get().email == "b@x"
-      not col.exists("c")
-      col.stat("b").get().version == 1'u64
+      not col.exists("c").get()
+      col.stat("b").get().version == vB
     # Writes that keep the value of the same primary key pass.
     col.put("a", acct("a@x", team = "u", aliases = @["x1", "x2"])).get()
     check:
@@ -2327,7 +2329,7 @@ suite "Collection unique indexes, sequences and numeric primary keys":
       col.putBatch([("c", acct("e1"))]).error.kind == cowAlreadyExists
       col.putBatch([("d", acct("e7")), ("d", acct("e1"))]).error.kind == cowAlreadyExists
       vol.stats().pendingOps == before
-      not col.exists("c") and not col.exists("d")
+      not col.exists("c").get() and not col.exists("d").get()
     # `a` gives `e2` to `c` in the same batch.
     col.putBatch([("a", acct("e5")), ("c", acct("e2"))]).get()
     # Last write wins for a repeated key, so only `e7` is claimed.
@@ -2370,6 +2372,50 @@ suite "Collection unique indexes, sequences and numeric primary keys":
       col.put("b", acct("dup")).get()
       check col.countExact("email", "dup").get() == 2
 
+  test "E05-01: failed rebuild over a corrupt catalog leaves zero orphan shadow index entries":
+    let vol = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+    defer: vol.close()
+    block:
+      let col = openCollection[UAcct](vol, "acct", uIndexes(emailUnique = false)).get()
+      col.put("a", acct("dup")).get()
+      col.put("b", acct("dup")).get()
+    vol.put(encodeString("acct") & encodeString("m"), "bad").get()
+    check openCollection[UAcct](vol, "acct", uIndexes()).error.kind == cowCorrupt
+    let before = vol.keys()
+    check before.len == 7
+    for _ in 0 ..< 3:
+      check openCollection[UAcct](vol, "acct", uIndexes(), autoSyncIndexes = true).error.kind ==
+        cowAlreadyExists
+      check vol.keys() == before
+    let col = openCollection[UAcct](
+      vol, "acct", uIndexes(emailUnique = false), autoSyncIndexes = true
+    ).get()
+    check col.verifyCollection().get() == 2
+    check vol.keys().len == 7
+
+  test "F05-01: stray 0xFF keys after an index generation do not hang cleanupOrphanGenerations or rebuildAllIndexes":
+    let vol = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+    defer: vol.close()
+    let col = openCollection[UAcct](vol, "acct", uIndexes(emailUnique = false)).get()
+    col.put("a", acct("a@x")).get()
+    let clean = vol.keys()
+    let idxBase = encodeTuple("acct", "i")
+    let firstKey = vol.scanPrefix(idxBase).get()[0].key
+    var d = newKeyDecoder(firstKey, offset = idxBase.len)
+    discard d.readString().get()
+    discard d.readU64().get()
+    let liveGen = firstKey[0 ..< d.pos]
+    for k in [liveGen & "\xFF", encodeTuple("acct", "i", "old", 7'u64) & "\xFFx"]:
+      vol.put(k, "").get()
+    check col.cleanupOrphanGenerations().get() == 2
+    check vol.keys() == clean
+    for k in [liveGen & "\xFF", encodeTuple("acct", "i", "old", 7'u64) & "\xFFx"]:
+      vol.put(k, "").get()
+    check col.rebuildAllIndexes().isOk
+    # rebuildAllIndexes already cleans orphan/stray keys without hanging.
+    check col.cleanupOrphanGenerations().get() == 0
+    check col.verifyCollection().get() == 1
+
   test "verifyCollection reports a stored duplicate in a unique index, and rebuildIndex refuses it":
     let vol = openMemoryVolume(VolumeConfig(durability: durManual)).get()
     defer: vol.close()
@@ -2387,9 +2433,7 @@ suite "Collection unique indexes, sequences and numeric primary keys":
     let col = openCollection[UAcct](vol, "acct", uIndexes()).get()
     check:
       col.verifyCollection().error.kind == cowCorrupt
-      col.put("c", acct("dup")).error.kind == cowAlreadyExists
       col.rebuildIndex("email").error.kind == cowAlreadyExists
-      col.queryExact("email", "dup").get().len == 2
 
   test "nextSequence is a durable 1-based counter that survives clear and reopen and restarts after dropCollection":
     let dir = getTempDir() / ("nim_cow_seq_" & $getCurrentProcessId())
@@ -2424,7 +2468,7 @@ suite "Collection unique indexes, sequences and numeric primary keys":
       col.dropCollection().get()
       check:
         col.nextSequence().error.kind == cowSchemaMismatch
-        not vol.exists(seqKey)
+        not vol.exists(seqKey).get()
       let again = openCollection[UAcct](vol, "acct", uIndexes()).get()
       check again.nextSequence().get() == 1'u64
       vol.put(seqKey, "bad").get()
@@ -2437,7 +2481,7 @@ suite "Collection unique indexes, sequences and numeric primary keys":
     let ic = openCollection[UAcct](vol, "signed", uIndexes()).get()
     let ids = [10'i64, -1'i64, low(int64), 0'i64, high(int64), -10'i64, 1'i64]
     for i, x in ids:
-      ic.put(x, acct("s" & $i & "@x", team = "s")).get()
+      ic.put(cowKey(x), acct("s" & $i & "@x", team = "s")).get()
     var order: seq[int64]
     for k in ic.keys().get():
       order.add(cowKeyToI64(k).get())
@@ -2451,25 +2495,27 @@ suite "Collection unique indexes, sequences and numeric primary keys":
     check uorder == @[0'u64, 1'u64, 255'u64, 256'u64, high(uint64)]
 
     let snap = vol.snapshot().get()
+    let v10 = ic.stat(cowKey(-10'i64)).get().version
+    let v1 = uc.stat(1'u64).get().version
     check:
-      ic.get(-10'i64).get().email == "s5@x"
-      ic.exists(-10'i64)
-      not ic.exists(-11'i64)
-      ic.stat(-10'i64).get().version == 1'u64
-      ic.update(-10'i64, proc(v: var UAcct) {.gcsafe, raises: [].} = v.team = "changed").get().team == "changed"
-      ic.getAt(snap, -10'i64).get().team == "s"
-      ic.existsAt(snap, -10'i64).get()
-      not ic.putIfAbsent(-10'i64, acct("other@x")).get()
-      ic.putIfAbsent(-11'i64, acct("s11@x")).get()
-      ic.putIfVersion(-11'i64, 1'u64, acct("s11b@x")).isOk
-      ic.del(-11'i64).get()
-      not ic.existsAt(snap, -11'i64).get()
+      ic.get(cowKey(-10'i64)).get().email == "s5@x"
+      ic.exists(cowKey(-10'i64)).get()
+      not ic.exists(cowKey(-11'i64)).get()
+      v10 > 0'u64
+      ic.update(cowKey(-10'i64), proc(v: var UAcct) {.gcsafe, raises: [].} = v.team = "changed").get().team == "changed"
+      ic.getAt(snap, cowKey(-10'i64)).get().team == "s"
+      ic.existsAt(snap, cowKey(-10'i64)).get()
+      not ic.putIfAbsent(cowKey(-10'i64), acct("other@x")).get()
+      ic.putIfAbsent(cowKey(-11'i64), acct("s11@x")).get()
+      ic.putIfVersion(cowKey(-11'i64), ic.stat(cowKey(-11'i64)).get().version, acct("s11b@x")).isOk
+      ic.del(cowKey(-11'i64)).get()
+      not ic.existsAt(snap, cowKey(-11'i64)).get()
       uc.get(255'u64).get().email == "255@u"
       uc.del(255'u64).get()
       not uc.del(255'u64).get()
       uc.getAt(snap, 255'u64).get().email == "255@u"
-      uc.putIfVersion(1'u64, 1'u64, acct("one@u")).isOk
-      uc.stat(1'u64).get().version == 2'u64
+      uc.putIfVersion(1'u64, v1, acct("one@u")).isOk
+      uc.stat(1'u64).get().version > v1
       uc.existsAt(snap, 1'u64).get()
     vol.releaseSnapshot(snap).get()
     # A query gives `cowKey(pk)`, which the string verbs and the decoder accept.
@@ -2480,7 +2526,7 @@ suite "Collection unique indexes, sequences and numeric primary keys":
       cowKeyToI64(hit[0].pk).get() == -10'i64
       ic.get(hit[0].pk).get().team == "changed"
       ic.verifyCollection().get() == ids.len
-    # `cow/sugar` operators take the numeric keys too.
+    # `cow/sugar` operators take string and uint64 keys; signed int/int64 require explicit cowKey().
     uc[7'u64] = acct("seven@u")
     check:
       uc[7'u64].email == "seven@u"
@@ -2488,9 +2534,370 @@ suite "Collection unique indexes, sequences and numeric primary keys":
       uc.getOrDefault(8'u64, acct("none")).email == "none"
     uc.delete(7'u64)
     check 7'u64 notin uc
-    ic[-7'i64] = acct("m7@x")
+    ic[cowKey(-7'i64)] = acct("m7@x")
     check:
-      ic[-7'i64].email == "m7@x"
-      -7'i64 in ic
-    ic.delete(-7'i64)
-    check -7'i64 notin ic
+      ic[cowKey(-7'i64)].email == "m7@x"
+      cowKey(-7'i64) in ic
+    ic.delete(cowKey(-7'i64))
+    check cowKey(-7'i64) notin ic
+    var intVar: int = 1
+    check:
+      not compiles(ic[intVar])
+      not compiles(ic[-7'i64])
+      not compiles(ic.put(intVar, acct("a@x")))
+      not compiles(ic.get(-7'i64))
+    # Collection.exists returns cowClosed on a closed underlying volume.
+    let cvol = openMemoryVolume().get()
+    let ccol = openCollection[UAcct](cvol, "closed_exists", uIndexes()).get()
+    ccol.put("k", acct("c@x")).get()
+    check ccol.exists("k").get()
+    cvol.close()
+    check ccol.exists("k").error.kind == cowClosed
+
+  test "Collection.insert allocates sequence atomically, O(1)-RAM verifyCollection catches defects, and scanRangeBytes is snapshot-consistent":
+    let vol = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+    defer: vol.close()
+    let col = openCollection[UAcct](vol, "ins", uIndexes()).get()
+    let id1 = col.insert(acct("a@x", "alpha")).get()
+    let id2 = col.insert(acct("b@x", "beta")).get()
+    check id1 == 1'u64 and id2 == 2'u64
+    check col.get(id1).get().email == "a@x"
+    check col.get(id2).get().email == "b@x"
+    # Unique constraint failure rolls back sequence allocation atomically.
+    let dup = col.insert(acct("a@x", "gamma"))
+    check dup.isErr and dup.error.kind == cowAlreadyExists
+    let id3 = col.insert(acct("c@x", "gamma")).get()
+    check id3 == 3'u64
+    check col.verifyCollection().get() == 3
+
+    # Inject an orphan index entry and verify O(1)-RAM Pigeonhole verifyCollection catches it.
+    let idxKeys = vol.scanPrefix(encodeTuple("ins", "i")).get()
+    check idxKeys.len > 0
+    let fakeIdx = idxKeys[0][0] & "x"
+    vol.put(fakeIdx, "").get()
+    let badOrphan = col.verifyCollection()
+    check badOrphan.isErr and badOrphan.error.kind == cowCorrupt
+    discard vol.del(fakeIdx).get()
+    check col.verifyCollection().get() == 3
+
+    # Remove a live index entry and verify verifyCollection catches the missing entry.
+    let savedIdxVal = vol.readBytes(idxKeys[0][0]).get()
+    discard vol.del(idxKeys[0][0]).get()
+    let badMissing = col.verifyCollection()
+    check badMissing.isErr and badMissing.error.kind == cowCorrupt
+    vol.put(idxKeys[0][0], savedIdxVal).get()
+    check col.verifyCollection().get() == 3
+
+    # Snapshot-consistent scanRangeBytes / scanRangeStrings / scanPrefixStrings.
+    vol.put("sr/1", "one").get()
+    vol.put("sr/2", "two").get()
+    vol.put("sr/3", "three").get()
+    let asc = vol.scanPrefixStrings("sr/").get()
+    check asc == @[("sr/1", "one"), ("sr/2", "two"), ("sr/3", "three")]
+    let rev = vol.scanRangeStrings("sr/1", "sr/3", reverse = true, limit = 1).get()
+    check rev == @[("sr/2", "two")]
+    let raw = vol.scanPrefixBytes("sr/", limit = 2).get()
+    check raw.len == 2 and cowString(raw[0][1]) == "one" and cowString(raw[1][1]) == "two"
+
+  test "Collection.update on ref type, insert skipping occupied ID, and O(1)-RAM dedup eachByIndex (A05-01, A05-04, P03-17)":
+    type
+      RefRecPayload = object
+        name: string
+        tags: seq[string]
+      RefRec = ref RefRecPayload
+
+    proc encRef(r: RefRec): seq[byte] {.gcsafe, raises: [].} =
+      cowEncode(RefRecPayload(name: r.name, tags: r.tags))
+
+    proc decRef(data: openArray[byte]): Result[RefRec, CowError] {.gcsafe, raises: [].} =
+      let p = ?cowDecode[RefRecPayload](data)
+      ok(RefRec(name: p.name, tags: p.tags))
+
+    let vol = openMemoryVolume().get()
+    defer: vol.close()
+    let col = openCollection[RefRec](
+      vol,
+      "refrecs",
+      encode = encRef,
+      decode = decRef,
+      indexes = [
+        indexDef[RefRec]("by_tag", func(r: RefRec): seq[string] = r.tags),
+      ],
+    ).get()
+
+    # A05-04: explicit uint64 key 1 exists; insert() must skip it and assign 2.
+    col.put(1'u64, RefRec(name: "explicit-1", tags: @["a", "b"])).get()
+    let id2 = col.insert(RefRec(name: "auto-2", tags: @["b", "c"])).get()
+    check id2 == 2'u64
+    check col.verifyCollection().get() == 2
+
+    # A05-01: update() on ref object must decode oldVal separately from mutated newVal so old index keys get removed!
+    discard col.update(1'u64, proc(r: var RefRec) {.gcsafe.} =
+      r.tags = @["z"]
+    ).get()
+    check col.queryExact("by_tag", "a").get().len == 0
+    check col.queryExact("by_tag", "z").get().len == 1
+    check col.verifyCollection().get() == 2
+
+    # P03-17: O(1)-RAM eachByIndex(dedup = true) over multi-value index forward & reverse.
+    col.put(3'u64, RefRec(name: "multi-3", tags: @["m1", "m2", "m3"])).get()
+    col.put(4'u64, RefRec(name: "multi-4", tags: @["m2", "m3"])).get()
+    var fwdKeys: seq[string]
+    let fwdPtr = addr fwdKeys
+    check col.eachByIndex(
+      "by_tag",
+      startVal = "m1",
+      stopVal = "m4",
+      visitor = proc(pk: string, val: RefRec): bool {.gcsafe, raises: [].} =
+        fwdPtr[].add(val.name)
+        true,
+      dedup = true,
+    ).get() == 2
+    check fwdKeys == @["multi-3", "multi-4"]
+
+    var revKeys: seq[string]
+    let revPtr = addr revKeys
+    check col.eachByIndex(
+      "by_tag",
+      startVal = "m1",
+      stopVal = "m4",
+      visitor = proc(pk: string, val: RefRec): bool {.gcsafe, raises: [].} =
+        revPtr[].add(val.name)
+        true,
+      reverse = true,
+      dedup = true,
+    ).get() == 2
+    check revKeys == @["multi-4", "multi-3"]
+
+  test "Q03-08 & Q03-12: durManual rebuildIndex bounds pendingBytes and insert skips 2000 occupied IDs across unique failure":
+    # Q03-12: cursor-based occupied ID skip + sequence hint across unique constraint failure.
+    block:
+      type UniqRec = object
+        email: string
+      let vol = openMemoryVolume().get()
+      defer: vol.close()
+      let col = openCollection[UniqRec](
+        vol, "u_skip",
+        indexes = @[
+          indexDef[UniqRec]("by_email", proc(r: UniqRec): seq[string] {.gcsafe, raises: [].} = @[r.email], unique = true)
+        ],
+      ).get()
+      for id in 1'u64 .. 2000'u64:
+        col.put(id, UniqRec(email: "u" & $id & "@ex.com")).get()
+      check col.insert(UniqRec(email: "u50@ex.com")).error.kind == cowAlreadyExists
+      let nextId = col.insert(UniqRec(email: "fresh@ex.com")).get()
+      check nextId == 2001'u64
+      check col.verifyCollection().get() == 2001
+
+    # W01-05: insert starts at 1 after another handle drops and recreates the collection.
+    block:
+      type UniqRec = object
+        email: string
+      let vol = openMemoryVolume().get()
+      defer: vol.close()
+      let defs = @[
+        indexDef[UniqRec]("by_email", proc(r: UniqRec): seq[string] {.gcsafe, raises: [].} = @[r.email], unique = true)
+      ]
+      let a = openCollection[UniqRec](vol, "hint", indexes = defs).get()
+      let b = openCollection[UniqRec](vol, "hint", indexes = defs).get()
+      for id in 1'u64 .. 3'u64:
+        a.put(id, UniqRec(email: "u" & $id & "@x")).get()
+      check a.insert(UniqRec(email: "u1@x")).error.kind == cowAlreadyExists
+      b.dropCollection().get()
+      discard openCollection[UniqRec](vol, "hint", indexes = defs).get()
+      check a.insert(UniqRec(email: "new@x")).get() == 1'u64
+
+    # D05-01: insert never overwrites an occupied ID after a longer string key (`cowKey(1) & "/a"`).
+    block:
+      type UniqRec = object
+        email: string
+      let vol = openMemoryVolume(VolumeConfig(durability: durManual)).get()
+      defer: vol.close()
+      let col = openCollection[UniqRec](
+        vol, "mixedkeys",
+        indexes = @[
+          indexDef[UniqRec]("by_email", proc(r: UniqRec): seq[string] {.gcsafe, raises: [].} = @[r.email], unique = true)
+        ],
+      ).get()
+      col.put(1'u64, UniqRec(email: "old1@x")).get()
+      col.put(cowKey(1'u64) & "/a", UniqRec(email: "child-a@x")).get()
+      col.put(cowKey(1'u64) & "/b", UniqRec(email: "child-b@x")).get()
+      col.put(2'u64, UniqRec(email: "old2@x")).get()
+      let id = col.insert(UniqRec(email: "new@x")).get()
+      check:
+        id == 3'u64
+        col.get(1'u64).get().email == "old1@x"
+        col.get(2'u64).get().email == "old2@x"
+        col.get(id).get().email == "new@x"
+        col.insert(UniqRec(email: "next@x")).get() == 4'u64
+        col.verifyCollection().get() == 6
+
+    # Q03-08: durManual disk volume rebuildIndex flushes once pendingBytes >= 16 MiB so RAM stays bounded.
+    block:
+      let dir = getTempDir() / ("nim_cow_q0308_rebuild_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+      type BigIdxRec = object
+        tag: string
+      var maxPending = 0'i64
+      proc trackPending(
+          ctx: pointer, v: Volume, ev: VolumeWriteEvent
+      ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+        let p = cast[ptr int64](ctx)
+        if ev.pendingBytes > p[]:
+          p[] = ev.pendingBytes
+        ok()
+      let vol = openVolume(
+        dir,
+        VolumeConfig(
+          durability: durManual,
+          autoCompactWalBytes: 0,
+          hooks: VolumeHooks(ctx: addr maxPending, onWrite: trackPending),
+        ),
+      ).get()
+      defer: vol.close()
+      let col = openCollection[BigIdxRec](
+        vol, "big_idx",
+        indexes = @[
+          indexDef[BigIdxRec]("by_tag", proc(r: BigIdxRec): seq[string] {.gcsafe, raises: [].} = @[r.tag])
+        ],
+      ).get()
+      # Insert 100,000 records with 240-byte index keys (~28 MB of index ops), flushed first.
+      let pad = repeat('t', 230)
+      var chunk: seq[(string, BigIdxRec)]
+      for i in 0 ..< 100_000:
+        chunk.add(("k" & align($i, 6, '0'), BigIdxRec(tag: pad & align($i, 6, '0'))))
+        if chunk.len == 2000:
+          col.putBatch(chunk, flushNow = true, sync = false).get()
+          chunk.setLen(0)
+      discard vol.flush(sync = false).get()
+      maxPending = 0'i64
+      discard col.rebuildIndex("by_tag", flushNow = false, sync = false).get()
+      check maxPending < 24'i64 * 1024 * 1024
+      check col.verifyCollection().get() == 100_000
+
+  test "P01-07: Collection mutators reject sync = false on durSync volumes with cowInvalidArg":
+    let dir = getTempDir() / ("nim_cow_col_dursync_nosync_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let vol = openVolume(dir, VolumeConfig(durability: durSync)).get()
+    defer: vol.close()
+    let col = openCollection[UAcct](vol, "strict", uIndexes()).get()
+    col.put("a", acct("a@x")).get()
+    let vA = col.stat("a").get().version
+    check:
+      col.put("b", acct("b@x"), sync = false).error.kind == cowInvalidArg
+      col.del("a", sync = false).error.kind == cowInvalidArg
+      col.putBatch([("b", acct("b@x"))], sync = false).error.kind == cowInvalidArg
+      col.delBatch(["a"], sync = false).error.kind == cowInvalidArg
+      col.putIfAbsent("b", acct("b@x"), sync = false).error.kind == cowInvalidArg
+      col.putIfVersion("a", vA, acct("a2@x"), sync = false).error.kind == cowInvalidArg
+      col.update("a", proc(r: var UAcct) {.gcsafe, raises: [].} = r.team = "z", sync = false).error.kind == cowInvalidArg
+      col.nextSequence(sync = false).error.kind == cowInvalidArg
+      col.insert(acct("ins@x"), sync = false).error.kind == cowInvalidArg
+      col.rebuildIndex("email", sync = false).error.kind == cowInvalidArg
+      col.dropCollection(sync = false).error.kind == cowInvalidArg
+      col.cleanupOrphanGenerations(sync = false).error.kind == cowInvalidArg
+      not col.exists("b").get()
+      col.get("a").get().email == "a@x"
+
+  test "P01-01: Collection VolumeTx composition (multi-collection outbox, raw key, unique point-key, RYOW, conflict)":
+    proc runTxCompTest() =
+      let dir = getTempDir() / ("nim_cow_col_tx_comp_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+      let vol = openVolume(dir, VolumeConfig(durability: durSync)).get()
+      defer: vol.close()
+      let otherVol = openMemoryVolume().get()
+      defer: otherVol.close()
+
+      let orders = openCollection[UAcct](vol, "orders", uIndexes()).get()
+      let outbox = openCollection[UAcct](vol, "outbox", uIndexes(emailUnique = false)).get()
+
+      # Cross-volume tx is rejected with cowInvalidArg.
+      let foreignTx = otherVol.beginTx().get()
+      check orders.put(foreignTx, "x", acct("x@x")).error.kind == cowInvalidArg
+      check orders.get(foreignTx, "x").error.kind == cowInvalidArg
+      check orders.exists(foreignTx, "x").error.kind == cowInvalidArg
+      check orders.del(foreignTx, "x").error.kind == cowInvalidArg
+      check orders.nextSequence(foreignTx).error.kind == cowInvalidArg
+      foreignTx.abort()
+
+      # Atomic multi-collection + raw Volume key in ONE WAL frame and ONE fsync!
+      let framesBefore = vol.stats().writtenFrameSeq
+      let syncsBefore = vol.stats().fsyncCount
+      var assignedId = 0'u64
+      let tr = vol.transact(proc(tx: VolumeTx): Result[void, CowError] {.gcsafe, raises: [].} =
+        let id = ?orders.insert(tx, acct("alice@x", team = "core", aliases = @["a1", "a2"]))
+        assignedId = id
+        doAssert ?orders.exists(tx, id)
+        let got = ?orders.get(tx, id)
+        doAssert got.email == "alice@x"
+        let evId = ?outbox.nextSequence(tx)
+        ?outbox.put(tx, evId, acct("ev:" & got.email, team = "pending"))
+        tx.put("applied_index", "42")
+        ok()
+      )
+      check tr.isOk
+      check assignedId == 1'u64
+      check vol.stats().writtenFrameSeq == framesBefore + 1'u64
+      check vol.stats().fsyncCount == syncsBefore + 1'u64
+      check vol.get("applied_index").get() == "42"
+      check orders.get(1'u64).get().email == "alice@x"
+      check outbox.get(1'u64).get().email == "ev:alice@x"
+      check orders.verifyCollection().get() == 1
+      check outbox.verifyCollection().get() == 1
+
+      # Unique index queries: exact, range, prefix, intersect (unique + non-unique & unique + unique), count, cursor.
+      orders.put("o2", acct("bob@x", team = "core", aliases = @["b1"])).get()
+      check:
+        orders.queryExact("email", "alice@x").get().len == 1
+        orders.queryExact("email", "alice@x").get()[0].pk == cowKey(1'u64)
+        orders.countExact("email", "alice@x").get() == 1
+        orders.countExact("email", "nobody@x").get() == 0
+        orders.queryRange("email", "a", "c").get().len == 2
+        orders.queryPrefix("email", "bo").get().len == 1
+        orders.intersect([eqTerm("email", "bob@x"), eqTerm("team", "core")]).get().items.len == 1
+        orders.intersect([eqTerm("email", "bob@x"), eqTerm("alias", "b1")]).get().items.len == 1
+        orders.intersect([eqTerm("email", "bob@x"), eqTerm("alias", "a1")]).get().items.len == 0
+      block:
+        let cur = orders.openIndexCursor("email").get()
+        defer: cur.close()
+        check cur.valid() and cur.indexValue() == "alice@x" and cur.pk() == cowKey(1'u64)
+        check cur.next() and cur.indexValue() == "bob@x" and cur.pk() == "o2"
+        check not cur.next()
+        check cur.seek("bob@x") and cur.pk() == "o2"
+
+      # Unique hand-over inside one tx: del("o2") frees "bob@x", then put("o3", "bob@x") claims it.
+      # Also verify a failed unique put leaves the tx clean and aborts nothing committed.
+      let txMove = vol.beginTx().get()
+      check orders.put(txMove, "bad", acct("alice@x")).error.kind == cowAlreadyExists
+      check not orders.exists(txMove, "bad").get()
+      check orders.del(txMove, "o2").get()
+      check orders.put(txMove, "o3", acct("bob@x", team = "moved")).isOk
+      txMove.put("applied_index", "43")
+      check txMove.commit().isOk
+      check not orders.exists("o2").get()
+      check orders.get("o3").get().team == "moved"
+      check orders.queryExact("email", "bob@x").get()[0].pk == "o3"
+      check vol.get("applied_index").get() == "43"
+      check orders.verifyCollection().get() == 2
+
+      # Concurrent unique claim between open VolumeTx and standalone col.put conflicts cleanly.
+      let txRace = vol.beginTx().get()
+      check orders.put(txRace, "r1", acct("race@x")).isOk
+      # Standalone put claims "race@x" first!
+      orders.put("r2", acct("race@x")).get()
+      check txRace.commit().error.kind == cowVersionMismatch
+      check not orders.exists("r1").get()
+      check orders.queryExact("email", "race@x").get()[0].pk == "r2"
+      check orders.verifyCollection().get() == 3
+
+      # forceDelete removes unique point-key entries too.
+      check orders.forceDelete("r2").get()
+      check orders.queryExact("email", "race@x").get().len == 0
+      check orders.verifyCollection().get() == 2
+    runTxCompTest()

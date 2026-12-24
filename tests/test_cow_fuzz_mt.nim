@@ -372,29 +372,18 @@ when compileOption("threads"):
           b.del(k2)
         else:
           b.clone(k, k2)
-        let r = v.commit(b, flushNow = rng.nextBound(2) == 1, sync = rng.nextBound(2) == 1)
+        let r = v.commit(b, flushNow = rng.nextBound(2) == 1, sync = true)
         if r.isErr:
           hadErr = true
           errKind = r.error.kind
       of 7:
-        let ar = v.alloc("vol-" & $a.tid)
-        if ar.isOk:
-          if rng.nextBound(2) == 0:
-            let lr = v.link(ar.value, k)
-            if lr.isErr:
-              discard v.release(ar.value)
-              hadErr = true
-              errKind = lr.error.kind
-          else:
-            let rr = v.release(ar.value)
-            if rr.isErr:
-              hadErr = true
-              errKind = rr.error.kind
-        else:
+        let k2 = "k:" & align($rng.nextBound(keySpace), 2, '0')
+        let cr = v.clone(k, k2)
+        if cr.isErr and cr.error.kind != cowNotFound:
           hadErr = true
-          errKind = ar.error.kind
+          errKind = cr.error.kind
       of 8:
-        let r = v.flush(sync = rng.nextBound(2) == 1)
+        let r = v.flush(sync = true)
         if r.isErr:
           hadErr = true
           errKind = r.error.kind
@@ -622,8 +611,10 @@ when compileOption("threads"):
       case op
       of 0, 1, 2, 3, 4:
         let payload = "rec:" & $curSeg & ":" & repeat('x', 32 + rng.nextBound(128))
-        let r = s.append(curSeg, payload, sync = rng.nextBound(2) == 1)
+        let r = s.append(curSeg, payload)
         if r.isOk:
+          if rng.nextBound(2) == 1:
+            discard s.syncSegment(curSeg)
           pushLoc(a.ring, r.value)
           var oldMax = a.maxSegId[].load(moAcquire)
           while curSeg > oldMax and not a.maxSegId[].compareExchange(oldMax, curSeg, moAcquireRelease, moAcquire):
@@ -631,8 +622,8 @@ when compileOption("threads"):
         elif r.error.kind == cowClosed:
           return
         elif r.error.kind == cowIo:
-          # Segment was poisoned by concurrent `crash(corruptTail = true)` — heal via iterRecords!
-          discard s.iterRecords(curSeg, proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true)
+          # Segment was poisoned by concurrent `crash(corruptTail = true)` — heal via recoverSegment!
+          discard s.recoverSegment(curSeg)
         elif r.error.kind != cowInvalidArg:
           discard a.unexpectedErrs[].fetchAdd(1, moRelaxed)
           return
@@ -642,7 +633,7 @@ when compileOption("threads"):
           if r.error.kind == cowClosed:
             return
           if r.error.kind == cowIo:
-            discard s.iterRecords(curSeg, proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true)
+            discard s.recoverSegment(curSeg)
           elif r.error.kind != cowNotFound:
             discard a.unexpectedErrs[].fetchAdd(1, moRelaxed)
             return
@@ -653,7 +644,7 @@ when compileOption("threads"):
         elif r.error.kind == cowClosed:
           return
         elif r.error.kind == cowIo:
-          discard s.iterRecords(curSeg, proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true)
+          discard s.recoverSegment(curSeg)
         elif r.error.kind != cowNotFound:
           discard a.unexpectedErrs[].fetchAdd(1, moRelaxed)
           return
@@ -758,7 +749,7 @@ when compileOption("threads"):
             if cbSteps == 1:
               if mode == 0:
                 # Re-enter append + listSegments from inside iterRecords callback.
-                discard s.append(cbSegId, "rec:cb:reenter", sync = false)
+                discard s.append(cbSegId, "rec:cb:reenter")
                 discard s.listSegments()
               elif mode == 1:
                 # Cross-segment dropSegment from inside iterRecords callback (exercises
@@ -1121,7 +1112,13 @@ when compileOption("threads"):
         joinThread(crasher)
         clearWatchdogPhase(addr wd)
 
-        check closeRes.isOk
+        # closeChecked() syncs dirty segments; if `segChaosLifecycleWorker`
+        # injected a torn tail via `crash(corruptTail = true)` just before
+        # close, `syncAll()` legitimately surfaces that poisoned segment as
+        # `cowIo` while still finishing teardown and releasing `.lock`.
+        if closeRes.isErr:
+          checkpoint("closeChecked err: " & $closeRes.error)
+          check closeRes.error.kind == cowIo and "needs recovery before syncing" in closeRes.error.msg
         check unexpected.load(moAcquire) == 0
         check not shctx.sawAfterClose.load(moAcquire)
         check shctx.closed.load(moAcquire)

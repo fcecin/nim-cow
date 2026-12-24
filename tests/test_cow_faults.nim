@@ -20,17 +20,16 @@ func nextInt(r: var MiniRng, hi: int): int =
   int(r.nextU64() mod uint64(hi))
 
 suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz)":
-  test "crash() drops unflushed ops & volatile scratch, truncates torn tail, invalidates pre-crash handles":
+  test "crash() drops unflushed ops & RAM snapshots, truncates torn tail, invalidates pre-crash handles":
     let vol = openMemoryVolume(VolumeConfig(durability: durManual)).get()
     defer: vol.close()
 
     let hDurable = vol.putRef(1'u64, "safe").get()
     check vol.flush().get() == 1'u64
 
-    # Unflushed overwrite + volatile scratch + RAM snapshot
+    # Unflushed overwrite + RAM snapshot
     vol.put(1'u64, "unflushed-overwrite").get()
     vol.put(2'u64, "unflushed-new").get()
-    let scratch = vol.alloc("ephemeral-buf").get()
     let snap = vol.snapshot().get()
 
     let rec = vol.crash(corruptTail = true).get()
@@ -39,15 +38,13 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
       rec.truncatedTail == true
       vol.crashesSimulated() == 1'u64
       vol.stats().pendingOps == 0
-      vol.stats().pinnedScratch == 0
       vol.stats().liveSnapshots == 0
       # Pre-crash handles MUST fail cleanly as stale!
       vol.readString(hDurable).isErr
-      vol.readString(scratch).isErr
       vol.lookupAt(snap, 1'u64).isErr
       # Durable state recovered intact!
       vol.readString(vol.lookup(1'u64).get()).get() == "safe"
-      not vol.exists(2'u64)
+      not vol.exists(2'u64).get()
 
   test "injectBitRot is caught immediately on readView/readBytes by per-block CRC32C":
     let vol = openMemoryVolume(VolumeConfig(durability: durManual, verifyOnRead: true)).get()
@@ -82,48 +79,6 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
         vol.exportFrames().get().bytes == wal
       discard vol.crash().get()
       check vol.readString("alias").get() == payload
-
-  test "link rejects damaged scratch bytes before replacing a key or writing the WAL":
-    let vol = openMemoryVolume(VolumeConfig(durability: durManual)).get()
-    defer: vol.close()
-    vol.put("k", "original").get()
-    discard vol.flush().get()
-    let h = vol.alloc("hello").get()
-    vol.injectBitRot(h).get()
-    let linked = vol.link(h, "k")
-    check:
-      linked.isErr and linked.error.kind == cowBitRot
-      vol.stats().bitRotDetected == 1
-      vol.stats().pendingOps == 0
-      vol.stats().pinnedScratch == 1
-      vol.release(h).isOk
-    discard vol.flush().get()
-    discard vol.crash().get()
-    check vol.readString("k").get() == "original"
-
-  test "link checks empty and already linked blocks even when read checks are off":
-    for withWal in [true, false]:
-      let vol = openMemoryVolume(
-        VolumeConfig(durability: if withWal: durManual else: durMemory, verifyOnRead: false)
-      ).get()
-      defer: vol.close()
-      let dst = vol.putRef("dest", "good").get()
-      let live = vol.putRef("source", "hello").get()
-      let scratch = vol.alloc("").get()
-      let before = vol.stats()
-      for h in [scratch, live]:
-        vol.injectBitRot(h).get()
-        let linked = vol.link(h, "dest")
-        check:
-          linked.isErr and linked.error.kind == cowBitRot
-          vol.lookup("dest").get() == dst
-          vol.stats().pendingOps == before.pendingOps
-          vol.stats().pendingBytes == before.pendingBytes
-          vol.stats().pinnedScratch == 1
-      check vol.stats().bitRotDetected == 2
-      vol.release(scratch).get()
-      discard vol.del("source").get()
-      check vol.stats().liveBlocks == 1
 
   test "patch rejects a damaged base before in-place and copy-on-write updates":
     for shared in [false, true]:
@@ -160,8 +115,8 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
       let committed = vol.commit(batch, flushNow = flushNow)
       check:
         committed.isErr and committed.error.kind == cowBitRot
-        not vol.exists("first")
-        not vol.exists("alias")
+        not vol.exists("first").get()
+        not vol.exists("alias").get()
         vol.lookup("k").get() == h
         vol.stats().bitRotDetected == 1
         vol.stats().pendingOps == 1
@@ -197,7 +152,7 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
     let applied = follower.applyFrames(tail)
     check:
       applied.isErr and applied.error.kind == cowBitRot
-      not follower.exists("alias")
+      not follower.exists("alias").get()
       follower.stats().bitRotDetected == 1
       follower.exportFrames().get().bytes == first
     discard follower.crash().get()
@@ -205,35 +160,113 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
     check follower.readString("alias").get() == "hell!"
 
   test "maxBytes enforces ENOSPC without corrupting live state or leaking partial batches":
-    let vol = openMemoryVolume(VolumeConfig(durability: durManual, maxBytes: 32'u64)).get()
+    let vol = openMemoryVolume(VolumeConfig(durability: durMemory, maxBytes: 3000'u64)).get()
     defer: vol.close()
 
-    vol.put("a", "0123456789012345").get() # 16 bytes
-    let tooBig = vol.put("b", "012345678901234567890") # 21 bytes -> 37 > 32
+    vol.put("a", repeat('a', 1000)).get()
+    check vol.stats().estimatedRamBytes <= 3000'u64
+    let tooBig = vol.put("b", repeat('b', 500)) # exceeds 3000 B estimatedRamBytes
     check:
       tooBig.isErr
       "ENOSPC" in $tooBig.error
-      not vol.exists("b")
-      vol.stats().liveBytes == 16'u64
+      not vol.exists("b").get()
+      vol.stats().liveBytes == 1000'u64
+      vol.stats().estimatedRamBytes <= 3000'u64
 
     # Atomic batch exceeding quota leaves nothing applied!
     var batch: WriteBatch
-    batch.put("b", "1234567890") # 10 bytes
-    batch.put("c", "1234567890") # 10 bytes -> 16 + 20 = 36 > 32
+    batch.put("b", repeat('b', 200))
+    batch.put("c", repeat('c', 200))
     let bRes = vol.commit(batch)
     check:
       bRes.isErr
       "ENOSPC" in $bRes.error
-      not vol.exists("b")
-      not vol.exists("c")
+      not vol.exists("b").get()
+      not vol.exists("c").get()
+      vol.stats().estimatedRamBytes <= 3000'u64
+
+  test "maxBytes caps estimatedRamBytes including B-tree nodes and metadata on 32-byte values":
+    const Limit = 32'u64 * 1024'u64
+    for dur in [durMemory, durManual]:
+      let vol = openMemoryVolume(VolumeConfig(durability: dur, maxBytes: Limit)).get()
+      defer: vol.close()
+      let val32 = repeat('x', 32)
+      var inserted = 0
+      var hitFull = false
+      for i in 0 ..< 1000:
+        let r = vol.put("k:" & align($i, 5, '0'), val32)
+        if r.isErr:
+          check r.error.kind == cowFull
+          hitFull = true
+          break
+        inc inserted
+        check vol.stats().estimatedRamBytes <= Limit
+      check hitFull
+      check inserted > 0 and inserted < 500
+      check vol.stats().estimatedRamBytes <= Limit
+
+  test "W01-01: a batch that splits many leaves stays in maxBytes and the volume opens again":
+    let dir = getTempDir() / ("nim_cow_w0101_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    var load: WriteBatch
+    for i in 0'u64 ..< 3100'u64:
+      load.put(i * 10'u64, "")
+    var split: WriteBatch
+    for j in 0'u64 ..< 99'u64:
+      let mid = (31'u64 * j + 15'u64) * 10'u64
+      split.put(mid + 1'u64, "")
+      split.put(mid + 2'u64, "")
+    block:
+      let v = openVolume(dir).get()
+      v.commit(load).get()
+      v.closeChecked().get()
+    var limit = 0'u64
+    block:
+      let v = openVolume(dir).get()
+      limit = v.stats().estimatedRamBytes + 32'u64 * 1024'u64
+      v.closeChecked().get()
+    block:
+      let v = openVolume(dir, VolumeConfig(maxBytes: limit)).get()
+      let r = v.commit(split)
+      check r.isOk or r.error.kind == cowFull
+      check v.stats().estimatedRamBytes <= limit
+      v.closeChecked().get()
+    let again = openVolume(dir, VolumeConfig(maxBytes: limit))
+    check again.isOk
+    if again.isOk:
+      again.value.close()
+
+  test "W01-03: flush and compact on a durManual RAM volume stay in maxBytes and release buffers":
+    const Quota = 1024'u64 * 1024'u64
+    let vol = openMemoryVolume(VolumeConfig(durability: durManual, maxBytes: Quota)).get()
+    defer: vol.close()
+    vol.put("k", repeat('v', 300_000)).get()
+    check vol.stats().estimatedRamBytes <= Quota
+    discard vol.flush().get()
+    check vol.stats().estimatedRamBytes <= Quota
+    check vol.put("x", "y").isOk
+    check vol.del("k").get()
+    discard vol.del("x").get()
+    discard vol.compact().get()
+    check vol.stats().liveKeys == 0
+    check vol.stats().estimatedRamBytes < 64'u64 * 1024'u64
+    check vol.put("x", "y").isOk
 
   test "batch and replication quotas follow peak live bytes across operations":
-    let vol = openMemoryVolume(VolumeConfig(durability: durManual, maxBytes: 5)).get()
-    let follower = openMemoryVolume(VolumeConfig(durability: durManual, maxBytes: 5)).get()
+    let big1 = "hello" & repeat('x', 4091)
+    let big2 = "world" & repeat('y', 4091)
+    let big3 = "works" & repeat('z', 4091)
+    # 1 live 4 KiB block + tree/arena + WAL buffers fits 36 KiB,
+    # whereas holding 2 simultaneous 4 KiB blocks would grow past tight quota.
+    const Quota = 36'u64 * 1024'u64
+    let vol = openMemoryVolume(VolumeConfig(durability: durManual, maxBytes: Quota)).get()
+    let follower = openMemoryVolume(VolumeConfig(durability: durManual, maxBytes: Quota)).get()
     defer:
       vol.close()
       follower.close()
-    vol.put("k", "hello").get()
+    vol.put("k", big1).get()
     discard vol.flush().get()
     var batch: WriteBatch
     batch.clone("k", "alias")
@@ -241,33 +274,38 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
     batch.patch("alias", 4, cowBytes("!"))
     batch.patch("alias", 0, cowBytes("H"))
     check vol.commit(batch, flushNow = true).isOk
-    check vol.readString("alias").get("") == "Hell!"
+    check vol.readString("alias").get("").startsWith("Hell!")
     var replace: WriteBatch
     replace.delPrefix("a")
-    replace.put("b", "world")
+    replace.put("b", big2)
     replace.clone("b", "c")
     replace.delRange("b", "d")
-    replace.put("final", "works")
+    replace.put("final", big3)
     check vol.commit(replace).isOk
     discard vol.flush().get()
     let applied = follower.applyFrames(vol.exportFrames().get().bytes)
     check applied.isOk and applied.get() == 3
     discard follower.crash().get()
-    check follower.readString("final").get("") == "works"
-    check follower.stats().liveBytes == 5
+    check follower.readString("final").get("") == big3
+    check follower.stats().liveBytes == 4096'u64
+    check follower.stats().estimatedRamBytes <= Quota
 
-  test "batch quota respects clones, snapshot paths, scratch and pinned readers":
-    let vol = openMemoryVolume(VolumeConfig(durability: durManual, maxBytes: 6)).get()
+  test "batch quota respects clones, snapshot paths, and pinned readers":
+    # >4096 B so readView pins the block instead of using the 4 KiB inline fast path.
+    # 1 x 5000 B block + pendingOps + ramWal + tree/arena fits 25 KiB (~23.8 KiB),
+    # while any CoW copy of the 5000 B block (+5.0 KiB) exceeds 25 KiB.
+    let bigVal = "hello" & repeat('x', 4995)
+    let vol = openMemoryVolume(VolumeConfig(durability: durManual, maxBytes: 25'u64 * 1024'u64)).get()
     defer: vol.close()
-    let h = vol.putRef("k", "hello").get()
-    let scratch = vol.alloc("x").get()
+    let h = vol.putRef("k", bigVal).get()
+    vol.put("hold", "x").get()
     var batch: WriteBatch
     batch.put("marker", "")
     batch.patch("k", 4, cowBytes("!"))
     let snap = vol.snapshot().get()
     let snapResult = vol.commit(batch, flushNow = true)
     check snapResult.isErr and snapResult.error.kind == cowFull
-    check vol.readString(vol.lookupAt(snap, "k").get()).get() == "hello"
+    check vol.readString(vol.lookupAt(snap, "k").get()).get() == bigVal
     vol.releaseSnapshot(snap).get()
     var blocked = false
     vol.readView(h, proc(data: openArray[byte]) {.gcsafe, raises: [].} =
@@ -283,11 +321,11 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
     let r = vol.commit(shared, flushNow = true)
     check:
       r.isErr and r.error.kind == cowFull
-      not vol.exists("marker")
-      not vol.exists("alias")
-      vol.stats().pendingOps == 1
+      not vol.exists("marker").get()
+      not vol.exists("alias").get()
+      vol.stats().pendingOps == 2
       vol.stats().walBytes == 0
-    vol.release(scratch).get()
+    discard vol.del("hold").get()
     check vol.commit(batch, flushNow = true).isOk
 
   test "maxKeys enforces key-count quota across 0-byte values, WriteBatch, Collection indexes, applySnapshot, and reopen":
@@ -311,10 +349,7 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
       check vol.put("d", "").error.kind == cowFull
       check vol.patch("d", 0, "x").error.kind == cowFull
       check vol.clone("a", "d").error.kind == cowFull
-      let scratch = vol.alloc("sc").get()
-      check vol.link(scratch, "d").error.kind == cowFull
-      # Scratch remains valid and can overwrite an existing key.
-      discard vol.link(scratch, "c").get()
+      vol.put("c", "sc").get()
       check vol.readString("c").get() == "sc"
 
       # WriteBatch: replacing a deleted key in the same batch succeeds; exceeding peak fails atomically.
@@ -322,13 +357,13 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
       swapBatch.del("c")
       swapBatch.put("d", "")
       check vol.commit(swapBatch).isOk
-      check not vol.exists("c") and vol.exists("d")
+      check not vol.exists("c").get() and vol.exists("d").get()
 
       var overPeak: WriteBatch
       overPeak.put("e", "")
       overPeak.del("a")
       check vol.commit(overPeak).error.kind == cowFull
-      check vol.exists("a") and not vol.exists("e")
+      check vol.exists("a").get() and not vol.exists("e").get()
 
       # WriteBatch delRange reclaims key slots for subsequent puts in the same batch.
       var rangeReplace: WriteBatch
@@ -390,6 +425,57 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
     let rOk = openVolume(dir, VolumeConfig(durability: durManual, maxKeys: 3)).get()
     check rOk.stats().liveKeys == 3
     rOk.close()
+
+  test "G02-01: WriteBatch, VolumeTx, and Collection writes over maxKeys name the maxKeys quota":
+    block:
+      let vol = openMemoryVolume(VolumeConfig(durability: durManual, maxKeys: 2)).get()
+      defer: vol.close()
+      vol.put("a", "1").get()
+      vol.put("b", "2").get()
+      let snap = vol.snapshot().get()
+      defer: discard vol.releaseSnapshot(snap)
+
+      let direct = vol.put("c", "3").error
+      check direct.kind == cowFull and "maxKeys" in direct.msg
+
+      var putBatch: WriteBatch
+      putBatch.put("c", "3")
+      let viaPut = vol.commit(putBatch).error
+      check viaPut.kind == cowFull and "maxKeys" in viaPut.msg and "snapshot" notin viaPut.msg
+
+      var patchBatch: WriteBatch
+      patchBatch.patch("c", 0, "3")
+      let viaPatch = vol.commit(patchBatch).error
+      check viaPatch.kind == cowFull and "maxKeys" in viaPatch.msg
+
+      let tx = vol.beginTx().get()
+      tx.put("c", "3")
+      let viaTx = tx.commit().error
+      check viaTx.kind == cowFull and "maxKeys" in viaTx.msg
+      check vol.stats().liveKeys == 2
+
+    block:
+      type TagRec = object
+        tag: string
+      let vol = openMemoryVolume(VolumeConfig(durability: durManual, maxKeys: 4)).get()
+      defer: vol.close()
+      let col = openCollection[TagRec](
+        vol, "tags",
+        indexes = @[indexDef[TagRec]("by_tag", func(r: TagRec): seq[string] = @[r.tag])],
+      ).get()
+      col.put("n1", TagRec(tag: "t1")).get()
+      let over = col.put("n2", TagRec(tag: "t2"))
+      check over.isErr and over.error.kind == cowFull and "maxKeys" in over.error.msg
+
+    block:
+      let vol = openMemoryVolume(
+        VolumeConfig(durability: durManual, maxBytes: 4'u64, maxKeys: 10)
+      ).get()
+      defer: vol.close()
+      var big: WriteBatch
+      big.put("k", "12345")
+      let r = vol.commit(big)
+      check r.isErr and r.error.kind == cowFull and "maxKeys" notin r.error.msg
 
   test "50-seed randomized chaos fuzz against shadow reference model (put/patch/clone/del/snap/flush/save/crash)":
     for seed in 1'u64 .. 50'u64:

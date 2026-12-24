@@ -25,7 +25,7 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     # 1) uint64 binary key (8 raw bytes)
     let h1 = vol.putRef(0x0102030405060708'u64, "inode-payload").get()
     check:
-      vol.exists(0x0102030405060708'u64)
+      vol.exists(0x0102030405060708'u64).get()
       vol.readString(h1).get() == "inode-payload"
       readString(h1).get() == "inode-payload" # handle-only lookup via volId!
 
@@ -86,7 +86,7 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     # Deleting key 1 keeps snapshot block alive until releaseSnapshot!
     check vol.del(1'u64).get() == true
     check:
-      not vol.exists(1'u64)
+      not vol.exists(1'u64).get()
       vol.readString(vol.lookupAt(snap, 1'u64).get()).get() == "aaBBaaaaaa"
       vol.stats().liveBlocks == 1
 
@@ -118,32 +118,21 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
       vol.readString(vol.lookup("orig").get()).get() == "0123456789"
       vol.readString(vol.lookup("copy").get()).get() == "XXXX456789"
 
-  test "volatile alloc() -> zero-copy link() promotion and release()":
+  test "O(1) reflink clone() shares physical block without scratch alloc/link/release":
     let vol = openMemoryVolume(VolumeConfig(durability: durManual)).get()
     defer: vol.close()
 
-    # Volatile scratch block (never queued in WAL!)
-    let s1 = vol.alloc("drop-me").get()
-    let s2 = vol.alloc("promote-me").get()
     check:
-      vol.stats().pinnedScratch == 2
-      vol.stats().pendingOps == 0
-      vol.readString(s1).get() == "drop-me"
-
-    # Drop rejected scratch block -> immediately freed & stale!
-    check vol.release(s1).isOk
+      not compiles(vol.alloc("x"))
+      not compiles(vol.release(default(BlockRef)))
+    let orig = vol.putRef(99'u64, "promote-me").get()
+    let cloned = vol.clone(99'u64, 100'u64).get()
     check:
-      vol.stats().pinnedScratch == 1
-      vol.readString(s1).isErr
-
-    # Promote accepted scratch block into persistent KV map with ZERO RAM copy!
-    let meta = vol.link(s2, 99'u64).get()
-    check:
-      meta.handle.slot == s2.slot
-      meta.handle.gen == s2.gen
-      vol.stats().pinnedScratch == 0
-      vol.stats().pendingOps == 1
-      vol.readString(vol.lookup(99'u64).get()).get() == "promote-me"
+      cloned.slot == orig.slot
+      cloned.gen == orig.gen
+      vol.stats().liveBlocks == 1
+      vol.stats().pendingOps == 2
+      vol.readString(vol.lookup(100'u64).get()).get() == "promote-me"
 
   test "optimistic CAS putIfVersion and atomic WriteBatch":
     let vol = openMemoryVolume(VolumeConfig(durability: durManual)).get()
@@ -168,7 +157,7 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     check:
       vol.readString(vol.lookup("k1").get()).get() == "One"
       vol.readString(vol.lookup("k2").get()).get() == "two"
-      not vol.exists(10'u64)
+      not vol.exists(10'u64).get()
       vol.stats().durableFrameSeq == 1'u64
       vol.stats().pendingOps == 0
 
@@ -218,16 +207,22 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     # Each key type of each put form writes the key that the read finds.
     vol.put("s", "str").get()
     vol.put(1'u64, cowBytes("u")).get()
-    vol.put(-1'i64, "i").get()
+    vol.put(cowKey(-1'i64), "i").get()
     vol.putVal("p", PointPod(x: 3, y: 7)).get()
     vol.putVal(2'u64, PointPod(x: 4, y: 8)).get()
-    vol.putVal(-2'i64, PointPod(x: 5, y: 9)).get()
+    vol.putVal(cowKey(-2'i64), PointPod(x: 5, y: 9)).get()
     vol.putEncoded("n", Note(title: "t", tags: @["a"])).get()
     vol.putEncoded(3'u64, Note(title: "u")).get()
-    vol.putEncoded(-3'i64, Note(title: "i")).get()
+    vol.putEncoded(cowKey(-3'i64), Note(title: "i")).get()
     check:
       vol.readString("s").get() == "str" and vol.readString(1'u64).get() == "u"
-      vol.readString(-1'i64).get() == "i"
+      vol.readString(cowKey(-1'i64)).get() == "i"
+    var intVar: int = 1
+    check:
+      not compiles(vol.put(intVar, "x"))
+      not compiles(vol.put(-1'i64, "x"))
+      not compiles(vol.get(intVar))
+      not compiles(vol.get(-1'i64))
     let hp = vol.putValRef("p2", PointPod(x: 6, y: 1)).get()
     let hn = vol.putEncodedRef("n2", Note(title: "ref")).get()
     let hs = vol.putRef(9'u64, "nine").get()
@@ -239,11 +234,11 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     check:
       vol.readVal("p", PointPod).get() == readVal[PointPod](vol, "p").get()
       vol.readVal(2'u64, PointPod).get() == PointPod(x: 4, y: 8)
-      vol.readVal(-2'i64, PointPod).get() == PointPod(x: 5, y: 9)
+      vol.readVal(cowKey(-2'i64), PointPod).get() == PointPod(x: 5, y: 9)
       vol.readVal("s", PointPod).error.kind == cowCodec
       vol.readEncoded("n", Note).get() == readEncoded[Note](vol, "n").get()
       vol.readEncoded(3'u64, Note).get().title == "u"
-      vol.readEncoded(-3'i64, Note).get().title == "i"
+      vol.readEncoded(cowKey(-3'i64), Note).get().title == "i"
       vol.readEncoded("n", Note, maxBytes = 4).error.kind == cowCodec
     let snap = vol.snapshot().get()
     vol.putVal("p", PointPod(x: 0, y: 0)).get()
@@ -251,10 +246,10 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     check:
       vol.readValAt(snap, "p", PointPod).get() == PointPod(x: 3, y: 7)
       vol.readValAt(snap, 2'u64, PointPod).get() == PointPod(x: 4, y: 8)
-      vol.readValAt(snap, -2'i64, PointPod).get() == PointPod(x: 5, y: 9)
+      vol.readValAt(snap, cowKey(-2'i64), PointPod).get() == PointPod(x: 5, y: 9)
       vol.readEncodedAt(snap, "n", Note).get().title == "t"
       vol.readEncodedAt(snap, 3'u64, Note).get().title == "u"
-      vol.readEncodedAt(snap, -3'i64, Note).get().title == "i"
+      vol.readEncodedAt(snap, cowKey(-3'i64), Note).get().title == "i"
       snap.volId == vol.id()
     check vol.releaseSnapshot(snap).isOk
     let tx = vol.beginTx().get()
@@ -262,10 +257,10 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     check:
       tx.readVal("txp", PointPod).get() == PointPod(x: 7, y: 7)
       tx.readVal(2'u64, PointPod).get() == PointPod(x: 4, y: 8)
-      tx.readVal(-2'i64, PointPod).get() == PointPod(x: 5, y: 9)
+      tx.readVal(cowKey(-2'i64), PointPod).get() == PointPod(x: 5, y: 9)
       tx.readEncoded("n", Note).get().title == "changed"
       tx.readEncoded(3'u64, Note).get().title == "u"
-      tx.readEncoded(-3'i64, Note).get().title == "i"
+      tx.readEncoded(cowKey(-3'i64), Note).get().title == "i"
     tx.abort()
     # `sync()` writes the pending writes in one frame and makes it durable.
     check vol.stats().pendingOps > 0
@@ -331,7 +326,7 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     check vol.readString("doc").get() == "hello nim!!"
     check vol.readString("doc_copy").get() == "hello nim!!"
     check vol.readString("r/1").get() == "reborn"
-    check not vol.exists("r/2")
+    check not vol.exists("r/2").get()
     check vol.stats().pendingOps == 0
     check vol.stats().liveSnapshots == 0
 
@@ -369,10 +364,10 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
 
     # Standard RFC 3720 Castagnoli check vector ("123456789" -> 0xE3069283)
     let stdVec = cowBytes("123456789")
-    check crc32(stdVec) == 0xE3069283'u32
     check crc32c(stdVec) == 0xE3069283'u32
-    check (not crc32SoftwareUpdate(0xFFFFFFFF'u32, stdVec)) == 0xE3069283'u32
-    check crc32(stdVec) == refCrc32c(stdVec)
+    check crc32c(stdVec) == 0xE3069283'u32
+    check (not crc32cSoftwareUpdate(0xFFFFFFFF'u32, stdVec)) == 0xE3069283'u32
+    check crc32c(stdVec) == refCrc32c(stdVec)
 
     # All lengths 0..65 and unaligned start offsets 0..7 (both HW and SW paths)
     var buf = newSeq[byte](128)
@@ -382,11 +377,11 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
       for off in 0 .. 7:
         if n == 0:
           var empty: array[0, byte]
-          check crc32(empty) == refCrc32c(empty)
-          check (not crc32SoftwareUpdate(0xFFFFFFFF'u32, empty)) == refCrc32c(empty)
+          check crc32c(empty) == refCrc32c(empty)
+          check (not crc32cSoftwareUpdate(0xFFFFFFFF'u32, empty)) == refCrc32c(empty)
         else:
-          let got = crc32(buf.toOpenArray(off, off + n - 1))
-          let sw = not crc32SoftwareUpdate(0xFFFFFFFF'u32, buf.toOpenArray(off, off + n - 1))
+          let got = crc32c(buf.toOpenArray(off, off + n - 1))
+          let sw = not crc32cSoftwareUpdate(0xFFFFFFFF'u32, buf.toOpenArray(off, off + n - 1))
           let exp = refCrc32c(buf.toOpenArray(off, off + n - 1))
           check got == exp
           check sw == exp
@@ -396,40 +391,40 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     for i in 0 ..< big.len:
       big[i] = byte((i * 131 + (i shr 5) + 7) and 0xFF)
     let bigExpected = refCrc32c(big)
-    check crc32(big) == bigExpected
-    check (not crc32SoftwareUpdate(0xFFFFFFFF'u32, big)) == bigExpected
+    check crc32c(big) == bigExpected
+    check (not crc32cSoftwareUpdate(0xFFFFFFFF'u32, big)) == bigExpected
     for split in [1, 3, 7, 8, 9, 15, 16, 17, 63, 64, 1000, 4095, 4096]:
       var acc = 0xFFFFFFFF'u32
-      acc = crc32Update(acc, big.toOpenArray(0, split - 1))
-      acc = crc32Update(acc, big.toOpenArray(split, big.len - 1))
+      acc = crc32cUpdate(acc, big.toOpenArray(0, split - 1))
+      acc = crc32cUpdate(acc, big.toOpenArray(split, big.len - 1))
       check (not acc) == bigExpected
       var swAcc = 0xFFFFFFFF'u32
-      swAcc = crc32SoftwareUpdate(swAcc, big.toOpenArray(0, split - 1))
-      swAcc = crc32SoftwareUpdate(swAcc, big.toOpenArray(split, big.len - 1))
+      swAcc = crc32cSoftwareUpdate(swAcc, big.toOpenArray(0, split - 1))
+      swAcc = crc32cSoftwareUpdate(swAcc, big.toOpenArray(split, big.len - 1))
       check (not swAcc) == bigExpected
 
 suite "nim-cow core: get, atomic inc and numeric key ranges":
-  test "get and getAt pair with put for string, uint64 and int64 keys":
+  test "get and getAt pair with put for string, uint64 and cowKey(int64) keys":
     let vol = openMemoryVolume().get()
     defer: vol.close()
     vol.put("k", "v1").get()
     vol.put(7'u64, "seven").get()
-    vol.put(-7'i64, "minus seven").get()
+    vol.put(cowKey(-7'i64), "minus seven").get()
     check:
       vol.get("k").get() == "v1"
       vol.get(7'u64).get() == "seven"
-      vol.get(-7'i64).get() == "minus seven"
+      vol.get(cowKey(-7'i64)).get() == "minus seven"
       vol.get("missing").error.kind == cowNotFound
       vol.get(8'u64).error.kind == cowNotFound
     let snap = vol.snapshot().get()
     vol.put("k", "v2").get()
     discard vol.del(7'u64).get()
-    vol.put(-7'i64, "changed").get()
+    vol.put(cowKey(-7'i64), "changed").get()
     check:
       vol.get("k").get() == "v2"
       vol.getAt(snap, "k").get() == "v1"
       vol.getAt(snap, 7'u64).get() == "seven"
-      vol.getAt(snap, -7'i64).get() == "minus seven"
+      vol.getAt(snap, cowKey(-7'i64)).get() == "minus seven"
       vol.getAt(snap, "missing").error.kind == cowNotFound
     vol.releaseSnapshot(snap).get()
     check vol.getAt(snap, "k").error.kind == cowStaleHandle
@@ -446,9 +441,9 @@ suite "nim-cow core: get, atomic inc and numeric key ranges":
       vol.readVal("c", int64).get() == -8
       vol.inc("fresh", -3).get() == -3
       vol.inc(5'u64, 2).get() == 2
-      vol.inc(-5'i64, 3).get() == 3
+      vol.inc(cowKey(-5'i64), 3).get() == 3
       vol.readVal(5'u64, int64).get() == 2
-      vol.readVal(-5'i64, int64).get() == 3
+      vol.readVal(cowKey(-5'i64), int64).get() == 3
     let raw = vol.readBytes("c").get()
     check raw == @[byte 0xF8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
     vol.putVal("pv", 1000'i64).get()
@@ -522,7 +517,7 @@ suite "nim-cow core: get, atomic inc and numeric key ranges":
       vol.inc("a").get() == 1
       vol.inc("b").error.kind == cowFull
       vol.inc("a").get() == 2
-      not vol.exists("b")
+      not vol.exists("b").get()
 
   test "delRange with uint64 and int64 bounds deletes numeric key ranges":
     # The two key types share one byte space (`cowKey`), so each volume here
@@ -533,35 +528,35 @@ suite "nim-cow core: get, atomic inc and numeric key ranges":
       u.put(k, $k).get()
     check:
       u.delRange(3'u64, 7'u64).get() == 4
-      not u.exists(3'u64)
-      not u.exists(6'u64)
-      u.exists(2'u64)
-      u.exists(7'u64)
+      not u.exists(3'u64).get()
+      not u.exists(6'u64).get()
+      u.exists(2'u64).get()
+      u.exists(7'u64).get()
     var ub: WriteBatch
     ub.delRange(0'u64, 3'u64)
     u.commit(ub).get()
     check:
-      not u.exists(0'u64)
-      not u.exists(2'u64)
-      u.exists(7'u64)
+      not u.exists(0'u64).get()
+      not u.exists(2'u64).get()
+      u.exists(7'u64).get()
       u.countRange(Opt.none(string), Opt.none(string)).get() == 3
 
     let i = openMemoryVolume().get()
     defer: i.close()
     for k in -5'i64 .. 5'i64:
-      i.put(k, $k).get()
+      i.put(cowKey(k), $k).get()
     check:
-      i.delRange(-3'i64, 2'i64).get() == 5
-      i.exists(-4'i64)
-      not i.exists(-3'i64)
-      not i.exists(1'i64)
-      i.exists(2'i64)
+      i.delRange(cowKey(-3'i64), cowKey(2'i64)).get() == 5
+      i.exists(cowKey(-4'i64)).get()
+      not i.exists(cowKey(-3'i64)).get()
+      not i.exists(cowKey(1'i64)).get()
+      i.exists(cowKey(2'i64)).get()
     var ib: WriteBatch
-    ib.delRange(low(int64), -4'i64)
+    ib.delRange(cowKey(low(int64)), cowKey(-4'i64))
     i.commit(ib).get()
     check:
-      not i.exists(-5'i64)
-      i.exists(-4'i64)
+      not i.exists(cowKey(-5'i64)).get()
+      i.exists(cowKey(-4'i64)).get()
       i.countRange(Opt.none(string), Opt.none(string)).get() == 5
 
   test "cowKeyToU64 and cowKeyToI64 invert cowKey and keep the key order":
@@ -576,8 +571,17 @@ suite "nim-cow core: get, atomic inc and numeric key ranges":
     defer: vol.close()
     let xs = [5'i64, -1'i64, low(int64), 0'i64, high(int64), -100'i64]
     for x in xs:
-      vol.put(x, "v").get()
+      vol.put(cowKey(x), "v").get()
     var got: seq[int64]
     for k in vol.keys():
       got.add(cowKeyToI64(k).get())
     check got == @[low(int64), -100'i64, -1'i64, 0'i64, 5'i64, high(int64)]
+
+  test "exists returns cowClosed on closed volume and cowInvalidArg on nil":
+    var nilVol: Volume
+    check nilVol.exists("k").error.kind == cowInvalidArg
+    let vol = openMemoryVolume().get()
+    vol.put("k", "v").get()
+    check vol.exists("k").get()
+    vol.close()
+    check vol.exists("k").error.kind == cowClosed

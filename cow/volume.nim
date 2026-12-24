@@ -26,13 +26,14 @@
 
 {.push raises: [].}
 
-import std/[atomics, importutils, locks, os, sets, tables, typetraits]
+import std/[atomics, importutils, locks, monotimes, os, sets, tables, typetraits]
 from std/strutils import toHex, toLowerAscii
 from std/times import getTime, nanosecond, toUnix
-import ./[btree, codec, crc32, types]
+import ./[codec, crc32, types]
+import ./private/btree
 import ./private/[arena, cmem, errors, fsops, ids, layout, prefix, wal]
 
-export types except cowErrResult
+export types except cowErrResult, toRawKey
 
 # `volume` makes and reads the private fields of the handles and batches.
 privateAccess(BlockRef)
@@ -44,12 +45,13 @@ type
     slot: uint32
     size: uint32
     gen: uint64
-    version: uint64
-    bindSeq: uint64 ## New for each write of the key. It never repeats in a volume.
+    version: uint64 ## Persisted volume-wide monotonic modification revision (`nextModRev`).
 
   SnapDataObj = object
     root: BTreeNode[string, LiveEntry]
     count: int
+    openedAtNs: int64
+    frameSeq: uint64
     releasedByUser: bool
     activeCursors: int
     memRefs: Atomic[int]
@@ -60,9 +62,20 @@ type
     id: uint64
     data: SnapData
 
+  NsLockBox* = object
+    lock: Lock
+    cond: Cond
+    sharedCount: int
+    exclusive: bool
+    exclusiveWaiters: int
+    sharedWaiters: int
+    sharedGrants: int ## Waiting shared callers granted a turn before the next exclusive waiter.
+    nextTicket: uint64    ## FIFO ticket assigned to the next exclusive caller.
+    servingTicket: uint64 ## Ticket of the exclusive caller allowed to enter next.
+
   NsLockSlot = object
     ns: CBytes
-    lock: ptr Lock
+    box: ptr NsLockBox
 
   PendingOps = object
     ## Off-GC encoded op buffer paired with its op count so the two stay in sync.
@@ -72,9 +85,6 @@ type
   TxReadEntry = object
     existed: bool
     version: uint64
-    slot: uint32
-    gen: uint64
-    bindSeq: uint64
 
   GroupCommitKind = enum
     gckPut
@@ -93,10 +103,11 @@ type
     dataLen: int
     opsPtr: ptr UncheckedArray[WalOp]
     opsLen: int
-    txSnap: SnapId
+    txStartEpoch: uint64
     txReadSet: ptr Table[string, TxReadEntry]
     checkEpoch: bool    ## `gckBatch`: refuse the batch if `stateEpoch != expectEpoch`.
     expectEpoch: uint64
+    deferAutoCompact: ptr bool ## Non-nil when caller runs auto-compaction after releasing outer locks.
     allowDuringClosing: bool
     accepted: bool
     noOp: bool
@@ -109,7 +120,6 @@ type
     incDelta: int64 ## `gckInc`: the value to add.
     incBytes: array[8, byte] ## `gckInc`: the new value (little-endian `int64`) that the leader computed.
     outInc: int64 ## `gckInc`: the new value.
-    txSnapReclaimed: bool
     reservedWriteHook: bool
     stagedOff: int ## Index of this request's first reserved block in the leader's staging list.
     writeEv: VolumeWriteEvent
@@ -122,7 +132,6 @@ type
     Del
     DelRange
     Commit
-    Link
 
   VolumeWriteEvent* = object
     ## Stack-allocated snapshot of volume metrics captured atomically right
@@ -172,8 +181,8 @@ type
     ##
     ## Every callback runs **outside** the volume's internal lock, so hooks may
     ## freely invoke `v.flush()`, `v.compact()`, `v.exportFrames()`, `v.stats()`,
-    ## etc. without deadlocking. Compose multiple independent policies with
-    ## `VolumeMux` (`cow/hooks.nim`). Note that hooks triggered during a
+    ## etc. without deadlocking. Compose multiple hooks with
+    ## `chainVolumeHooks` (`cow/hooks.nim`). Note that hooks triggered during a
     ## `Collection[T]` mutation still execute inside that collection's
     ## per-namespace write lock and must not re-enter mutating `Collection`
     ## methods or `openCollection` on the same `(Volume, namespace)`.
@@ -197,6 +206,7 @@ type
     flushes: Atomic[uint64]
     fsyncs: Atomic[uint64]
     compactions: Atomic[uint64]
+    autoCompactFailures: Atomic[uint64]
     txCommits: Atomic[uint64]
     txConflicts: Atomic[uint64]
     groupCommitBatches: Atomic[uint64]
@@ -257,7 +267,6 @@ type
     liveSnapshotCount: int
     activeRootPins: int
     nextSnapId: uint64
-    scratchSlots: CVec[uint32]
     pendingOps: PendingOps
     writtenFrameSeq: uint64 ## Last WAL frame written to `wal.cow` (or the RAM WAL).
     durableFrameSeq: uint64  ## Last WAL frame that `fsync` made durable.
@@ -278,7 +287,7 @@ type
     diskReplacers: int
       ## `writeLock` holders that replace or cut these files. While it is not
       ## `0`, no scrub reads them.
-    nextBindSeq: uint64 ## Last `LiveEntry.bindSeq`. Only a `writeLock` holder changes it.
+    nextModRev: uint64 ## Persisted volume-wide monotonic revision assigned to `LiveEntry.version`. Only a `writeLock` holder changes it.
     hooks: VolumeHooks
 
 static:
@@ -312,6 +321,22 @@ func syncEachWrite(st: ptr VolumeState): bool {.inline.} =
   ## `true` if each write also syncs its WAL frame before it returns.
   st.durability == durSync
 
+func checkSyncArg(v: Volume, sync: bool): Result[void, CowError] {.inline.} =
+  ## Rejects an explicit `sync = false` on a `durSync` volume instead of
+  ## silently ignoring the flag.
+  if not sync and not v.raw.isNil and v.raw.durability == durSync:
+    return err(
+      cowErr(
+        cowInvalidArg,
+        "sync = false is invalid on a durSync volume (durSync always syncs each write)",
+      )
+    )
+  ok()
+
+proc validateSyncFlag*(v: Volume, sync: bool): Result[void, CowError] {.inline, gcsafe.} =
+  ## Internal for `cow/index`: rejects `sync = false` on a `durSync` volume.
+  checkSyncArg(v, sync)
+
 func commitSyncs(st: ptr VolumeState, flushNow, sync: bool): bool {.inline.} =
   ## Returns `true` if a `commit` with these arguments syncs its WAL frame.
   ## `durSync` always syncs. `durBuffered` syncs only for `flushNow = true`.
@@ -328,8 +353,8 @@ func isEmpty*(h: VolumeHooks): bool {.inline.} =
     h.onCompact.isNil and h.onCrash.isNil and h.onClose.isNil and h.onDestroy.isNil
 
 proc destroy*(h: var VolumeHooks) {.inline, gcsafe.} =
-  ## Idempotently destroys an unconsumed `VolumeHooks` (e.g. a `mux.toHooks()`
-  ## or `chainVolumeHooks(...)` value aborted before calling `openVolume`).
+  ## Idempotently destroys an unconsumed `VolumeHooks` (e.g. a
+  ## `chainVolumeHooks(...)` value aborted before calling `openVolume`).
   let d = h.onDestroy
   let c = h.ctx
   h = default(VolumeHooks)
@@ -340,23 +365,21 @@ proc bump(counter: var Atomic[uint64]) {.inline, gcsafe.} =
   ## Adds 1 to a counter of `VolumeCounters`.
   discard counter.fetchAdd(1'u64, moRelaxed)
 
-proc takeBindSeq(counter: ptr uint64): uint64 {.inline, gcsafe.} =
-  ## Returns a new bind sequence number. The caller holds `writeLock`. A
-  ## replacement state continues the same counter, so a number never repeats
-  ## in one volume, also after `crash()` or a snapshot install.
+proc takeModRev(counter: ptr uint64): uint64 {.inline, gcsafe.} =
+  ## Advances and returns the next volume-wide monotonic modification revision.
+  ## Caller holds `writeLock` (or owns private offline recovery state).
   inc counter[]
   counter[]
 
 func readEntryStillLive(
     expected: TxReadEntry, liveExisted: bool, liveEnt: LiveEntry
 ): bool {.inline.} =
-  ## Returns `true` if the key still has the entry that a transaction read.
-  ## `bindSeq` is new for each write, so a delete followed by a clone of the
-  ## same block back to the key (same version, slot and gen) is a conflict.
+  ## Returns `true` if the key still has the exact entry that a transaction read.
+  ## Because `version` comes from persisted volume-wide `nextModRev`, every
+  ## write (including delete followed by re-insert or re-clone of the same
+  ## block) assigns a strictly higher `version`.
   liveExisted == expected.existed and
-    (not liveExisted or (
-      liveEnt.version == expected.version and liveEnt.slot == expected.slot and
-      liveEnt.gen == expected.gen and liveEnt.bindSeq == expected.bindSeq))
+    (not liveExisted or liveEnt.version == expected.version)
 
 # --- Internal implementation chapters (ordered include spine) ----------------
 

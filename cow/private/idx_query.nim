@@ -71,7 +71,10 @@ proc eachByIndexImpl[T](
 ): Result[int, CowError] =
   if col.isNil:
     return err(colNilErr())
-  let prefix = ?col.resolveNamedIndexPrefixAt(snap, spec.idxName)
+  let idxPos = col.findIndex(spec.idxName)
+  if idxPos < 0:
+    return err(unknownIndexErr(spec.idxName))
+  let prefix = ?col.resolveIndexPrefixAt(snap, idxPos)
   let bounds = indexRangeBounds(prefix, spec.startVal, spec.stopVal)
 
   let cur = ?col.vol.openCursorAt(
@@ -83,16 +86,46 @@ proc eachByIndexImpl[T](
   defer:
     cur.close()
 
-  var seenPks = initHashSet[string]()
+  let extract = col.indexes[idxPos].extract
+  let isUnique = col.indexes[idxPos].unique
   var visited = 0
   while cur.valid():
-    let pk = (?decodeIndexEntry(cur.key(), prefix.len)).pk
-    if not spec.dedup or not sets.contains(seenPks, pk):
-      if spec.dedup:
-        sets.incl(seenPks, pk)
-      let recRes = col.getAt(snap, pk)
-      if recRes.isErr:
-        return err(mapRecordReadErr(pk, recRes.unsafeError))
+    var entryVal, pk: string
+    if isUnique:
+      entryVal = ?decodeLastString(cur.key(), prefix.len)
+      pk = ?col.vol.readString(cur.handle())
+    else:
+      let entry = ?decodeIndexEntry(cur.key(), prefix.len)
+      entryVal = entry.value
+      pk = entry.pk
+    let recRes = col.getAt(snap, pk)
+    if recRes.isErr:
+      return err(mapRecordReadErr(pk, recRes.unsafeError))
+    var emit = true
+    if spec.dedup:
+      # O(1)-RAM deduplication: emit each multi-value record only at its
+      # canonical first matching value in scan order (min forward, max reverse).
+      var hasCanonical = false
+      var canonical = ""
+      var matchedCur = false
+      for v in extract(recRes.value):
+        if (spec.startVal.isNone or v >= spec.startVal.get()) and
+            (spec.stopVal.isNone or v < spec.stopVal.get()):
+          if v == entryVal:
+            matchedCur = true
+          if not hasCanonical or
+              (if spec.reverse: v > canonical else: v < canonical):
+            canonical = v
+            hasCanonical = true
+      if not matchedCur:
+        return err(
+          cowErr(
+            cowCorrupt,
+            "secondary index `" & spec.idxName & "` drifted for primary key `" & pk & "`",
+          )
+        )
+      emit = entryVal == canonical
+    if emit:
       inc visited
       if not visitor(pk, recRes.value):
         break
@@ -289,7 +322,30 @@ proc queryExactImpl[T](
     return err(colNilErr())
   if limit < 0:
     return err(negativeQueryLimitErr())
-  let exactPrefix = ?col.resolveNamedIndexPrefixAt(snap, spec.idxName) & encodeString(spec.val)
+  let idxPos = col.findIndex(spec.idxName)
+  if idxPos < 0:
+    return err(unknownIndexErr(spec.idxName))
+  let prefix = ?col.resolveIndexPrefixAt(snap, idxPos)
+  let exactPrefix = prefix & encodeString(spec.val)
+
+  var outItems: seq[tuple[pk: string, val: T]]
+  if col.indexes[idxPos].unique:
+    let pkRes = col.vol.readStringAt(snap, exactPrefix)
+    if pkRes.isErr:
+      if pkRes.error.kind == cowNotFound:
+        return ok(outItems)
+      return err(pkRes.error)
+    let pk = pkRes.value
+    if spec.hasAfterPk or spec.afterPk.len > 0:
+      if (not spec.reverse and pk <= spec.afterPk) or
+          (spec.reverse and pk >= spec.afterPk):
+        return ok(outItems)
+    let recRes = col.getAt(snap, pk)
+    if recRes.isErr:
+      return err(mapRecordReadErr(pk, recRes.unsafeError))
+    if filter.isNil or filter(pk, recRes.value):
+      outItems.add((pk, recRes.value))
+    return ok(outItems)
 
   let cur = ?col.vol.openTupleCursorAt(snap, exactPrefix, reverse = spec.reverse)
   defer:
@@ -297,7 +353,6 @@ proc queryExactImpl[T](
   if spec.hasAfterPk or spec.afterPk.len > 0:
     cur.seekPastAfterPk(exactPrefix, spec.afterPk)
 
-  var outItems: seq[tuple[pk: string, val: T]]
   while cur.valid():
     let pk = ?decodeLastString(cur.key(), exactPrefix.len)
     let recRes = col.getAt(snap, pk)
@@ -375,8 +430,45 @@ proc eachIntersectImpl[T](
     idxPositions.add(pos)
 
   var prefixes = newSeqOfCap[string](terms.len)
+  var uniqueTermIdx = -1
   for i, t in terms:
     prefixes.add(?col.resolveIndexPrefixAt(snap, idxPositions[i]) & encodeString(t.value))
+    if uniqueTermIdx < 0 and col.indexes[idxPositions[i]].unique:
+      uniqueTermIdx = i
+
+  # Fast O(T log N) point-lookup path when at least one term is a unique index:
+  # a unique index maps `(prefix, val)` directly to at most one `pk`.
+  if uniqueTermIdx >= 0:
+    var stats = IntersectStats()
+    let pkRes = col.vol.readStringAt(snap, prefixes[uniqueTermIdx])
+    if pkRes.isErr:
+      if pkRes.error.kind == cowNotFound:
+        return ok(stats)
+      return err(pkRes.error)
+    let candPk = pkRes.value
+    if (hasAfterPk or afterPk.len > 0) and candPk <= afterPk:
+      return ok(stats)
+    for i in 0 ..< terms.len:
+      if i == uniqueTermIdx:
+        continue
+      if col.indexes[idxPositions[i]].unique:
+        let otherRes = col.vol.readStringAt(snap, prefixes[i])
+        if otherRes.isErr:
+          if otherRes.error.kind == cowNotFound:
+            return ok(stats)
+          return err(otherRes.error)
+        if otherRes.value != candPk:
+          return ok(stats)
+      else:
+        if not (?col.vol.existsAt(snap, prefixes[i] & encodeString(candPk))):
+          return ok(stats)
+    inc stats.matches
+    let recRes = col.getAt(snap, candPk)
+    if recRes.isErr:
+      return err(mapRecordReadErr(candPk, recRes.unsafeError))
+    inc stats.returned
+    discard visitor(candPk, recRes.value)
+    return ok(stats)
 
   var cursors = newSeqOfCap[VolumeCursor](terms.len)
   defer:
@@ -391,18 +483,22 @@ proc eachIntersectImpl[T](
 
   # The cursors compare the encoded `pk` elements after their prefixes. The
   # encoding keeps the order and the equality of the primary keys, so a step
-  # decodes a primary key only for a match.
+  # decodes a primary key only for a match. Cache each cursor's current tail
+  # and advance `maxTail` greedily when a seek overshoots (avoids redundant
+  # seeks to stale `maxTail` when intersecting >= 3 terms).
+  var tails = newSeq[string](cursors.len)
   var stats = IntersectStats()
+  for i in 0 ..< cursors.len:
+    if not cursors[i].valid():
+      return ok(stats)
+    tails[i] = cursors[i].key()[prefixes[i].len .. ^1]
+
   while true:
-    var maxTail = ""
+    var maxTail = tails[0]
     var allEqual = true
-    for i in 0 ..< cursors.len:
-      if not cursors[i].valid():
-        return ok(stats)
-      let tail = cursors[i].key()[prefixes[i].len .. ^1]
-      if i == 0:
-        maxTail = tail
-      elif tail != maxTail:
+    for i in 1 ..< cursors.len:
+      let tail = tails[i]
+      if tail != maxTail:
         allEqual = false
         if tail > maxTail:
           maxTail = tail
@@ -423,13 +519,17 @@ proc eachIntersectImpl[T](
         inc stats.steps
         if not cursors[i].next():
           return ok(stats)
+        tails[i] = cursors[i].key()[prefixes[i].len .. ^1]
     else:
       for i in 0 ..< cursors.len:
-        let tail = cursors[i].key()[prefixes[i].len .. ^1]
-        if tail < maxTail:
+        if tails[i] < maxTail:
           inc stats.seeks
           if not cursors[i].seek(prefixes[i] & maxTail):
             return ok(stats)
+          let landed = cursors[i].key()[prefixes[i].len .. ^1]
+          tails[i] = landed
+          if landed > maxTail:
+            maxTail = landed
 
 proc eachIntersect*[T](
     col: Collection[T],
@@ -543,7 +643,19 @@ proc verifyCollection*[T](col: Collection[T]): Result[int, CowError] =
         )
       )
 
-    var expectedKeys = default(HashSet[string])
+    # O(1)-extra-RAM exact verification over the frozen snapshot `snap`:
+    # 1. Walk primary records once: for each record, dedup only its own
+    #    extracted index keys, prove every implied entry exists in `snap`
+    #    (zero-alloc `existsAt`), and tally per-index expected counts. Since
+    #    primary keys are distinct and tuple encoding is injective, per-record
+    #    secondary key sets are pairwise disjoint, so sum(expected) equals the
+    #    exact cardinality of all valid entries in each index.
+    # 2. Walk each secondary index once: validate key decoding, check `unique`
+    #    duplicates in O(1) RAM via adjacent `UniqueValueTracker`, and verify
+    #    `actualCount == expectedCounts[i]` (Pigeonhole Principle: with every
+    #    expected entry proven present in Pass 1, any excess proves an orphan).
+    var expectedCounts = newSeq[int](col.indexes.len)
+    var recKeys = newSeqOfCap[string](16)
     var primaryCount = 0
     let pCur = ?col.vol.openTupleCursorAt(snap, col.dataPrefix)
     defer:
@@ -555,37 +667,73 @@ proc verifyCollection*[T](col: Collection[T]): Result[int, CowError] =
         return err(mapRecordReadErr(pk, decRes.unsafeError))
       inc primaryCount
       for i, d in col.indexes:
+        recKeys.setLen(0)
+        var overflow: HashSet[string]
+        var useSet = false
         for iv in d.extract(decRes.value):
-          expectedKeys.incl(buildIndexKey(prefixes[i], iv, pk))
+          let ik =
+            if d.unique: buildUniqueIndexKey(prefixes[i], iv)
+            else: buildIndexKey(prefixes[i], iv, pk)
+          var isNew = true
+          if useSet:
+            isNew = not sets.containsOrIncl(overflow, ik)
+          else:
+            for existing in recKeys:
+              if existing == ik:
+                isNew = false
+                break
+            if isNew and recKeys.len >= 16:
+              overflow = sets.initHashSet[string](32)
+              for existing in recKeys:
+                sets.incl(overflow, existing)
+              sets.incl(overflow, ik)
+              useSet = true
+          if isNew:
+            recKeys.add(ik)
+            if d.unique:
+              let ownerRes = col.vol.readStringAt(snap, ik)
+              if ownerRes.isErr:
+                if ownerRes.error.kind == cowNotFound:
+                  return err(
+                    cowErr(
+                      cowCorrupt,
+                      "missing secondary index entry in `" & d.name & "` (index drift detected)",
+                    )
+                  )
+                return err(ownerRes.error)
+              if ownerRes.value != pk:
+                return err(
+                  cowErr(
+                    cowCorrupt,
+                    "unique index `" & d.name & "` holds one value for two primary keys",
+                  )
+                )
+            elif not (?col.vol.existsAt(snap, ik)):
+              return err(
+                cowErr(
+                  cowCorrupt,
+                  "missing secondary index entry in `" & d.name & "` (index drift detected)",
+                )
+              )
+            inc expectedCounts[i]
       discard pCur.next()
 
     for i, d in col.indexes:
       let iCur = ?col.vol.openTupleCursorAt(snap, prefixes[i])
       defer:
         iCur.close()
-      var uniqueTracker: UniqueValueTracker
+      var actualCount = 0
       while iCur.valid():
-        let ik = iCur.key()
-        if ik notin expectedKeys:
-          return err(
-            cowErr(cowCorrupt, "orphan or stale secondary index entry in `" & d.name & "`")
-          )
-        expectedKeys.excl(ik)
         if d.unique:
-          let entry = ?decodeIndexEntry(ik, prefixes[i].len)
-          if uniqueTracker.seenDuplicate(entry.value):
-            return err(
-              cowErr(cowCorrupt, "unique index `" & d.name & "` holds one value for two primary keys")
-            )
+          discard ?decodeLastString(iCur.key(), prefixes[i].len)
+        else:
+          discard ?decodeIndexEntry(iCur.key(), prefixes[i].len)
+        inc actualCount
         discard iCur.next()
-
-    if expectedKeys.len > 0:
-      return err(
-        cowErr(
-          cowCorrupt,
-          "missing " & $expectedKeys.len & " secondary index entries (index drift detected)",
+      if actualCount != expectedCounts[i]:
+        return err(
+          cowErr(cowCorrupt, "orphan or stale secondary index entry in `" & d.name & "`")
         )
-      )
     return ok(primaryCount)
 
 # --- Zero-decode secondary index counts ---------------------------------------
@@ -608,7 +756,12 @@ proc countExactAt*[T](
   ## snapshot `snap` (zero record reads, zero decoding).
   if col.isNil:
     return err(colNilErr())
-  let prefix = ?col.resolveNamedIndexPrefixAt(snap, idxName)
+  let idxPos = col.findIndex(idxName)
+  if idxPos < 0:
+    return err(unknownIndexErr(idxName))
+  let prefix = ?col.resolveIndexPrefixAt(snap, idxPos)
+  if col.indexes[idxPos].unique:
+    return ok(if ?col.vol.existsAt(snap, buildUniqueIndexKey(prefix, value)): 1 else: 0)
   col.vol.countTupleAt(snap, prefix & encodeString(value))
 
 proc countExact*[T](col: Collection[T], idxName, value: string): Result[int, CowError] =
@@ -659,6 +812,8 @@ type
     snap: SnapId
     owned: OwnedSnapshot
     prefix: string
+    isUnique: bool
+    reverse: bool
     curValue: string
     curPk: string
     closed: bool
@@ -685,6 +840,20 @@ proc loadIndexEntry[T](c: CollectionIndexCursor[T]): bool =
   ## Parses the current index key into `value` and `pk`.
   if c.closed or not c.cur.valid():
     return false
+  if c.isUnique:
+    let valRes = decodeLastString(c.cur.key(), c.prefix.len)
+    if valRes.isErr:
+      c.lastErr = Opt.some(valRes.error)
+      c.cur.close()
+      return false
+    let pkRes = c.col.vol.readString(c.cur.handle())
+    if pkRes.isErr:
+      c.lastErr = Opt.some(pkRes.error)
+      c.cur.close()
+      return false
+    c.curValue = valRes.value
+    c.curPk = pkRes.value
+    return true
   let entry = decodeIndexEntry(c.cur.key(), c.prefix.len)
   if entry.isErr:
     c.lastErr = Opt.some(entry.error)
@@ -748,6 +917,17 @@ proc seek*[T](c: CollectionIndexCursor[T], value: string, pk = ""): bool =
   ## cursor, the last entry `<=` it for a reverse cursor, within the bounds.
   if c.isNil or c.closed or c.lastErr.isSome:
     return false
+  if c.isUnique:
+    let target = buildUniqueIndexKey(c.prefix, value)
+    if not c.cur.seek(target):
+      return false
+    if not c.loadIndexEntry():
+      return false
+    if c.curValue == value and pk.len > 0:
+      if (not c.reverse and c.curPk < pk) or (c.reverse and c.curPk > pk):
+        discard c.cur.next()
+        return c.loadIndexEntry()
+    return true
   discard c.cur.seek(buildIndexKey(c.prefix, value, pk))
   c.loadIndexEntry()
 
@@ -756,7 +936,11 @@ proc openIndexCursorImpl[T](
     snap: SnapId,
     spec: IndexCursorSpec,
 ): Result[CollectionIndexCursor[T], CowError] =
-  let prefix = ?col.resolveNamedIndexPrefixAt(snap, spec.idxName)
+  let idxPos = col.findIndex(spec.idxName)
+  if idxPos < 0:
+    return err(unknownIndexErr(spec.idxName))
+  let isUnique = col.indexes[idxPos].unique
+  let prefix = ?col.resolveIndexPrefixAt(snap, idxPos)
   let bounds = indexRangeBounds(prefix, spec.startVal, spec.stopVal)
   let cur = ?col.vol.openCursorAt(
     snap, Opt.some(bounds.startKey), Opt.some(bounds.stopKey), reverse = spec.reverse
@@ -767,11 +951,25 @@ proc openIndexCursorImpl[T](
     snap: snap,
     owned: OwnedSnapshot(vol: col.vol, snap: snap, active: spec.ownsSnap),
     prefix: prefix,
+    isUnique: isUnique,
+    reverse: spec.reverse,
   )
   if spec.hasAfter or spec.afterValue.len > 0 or spec.afterPk.len > 0:
-    let target = buildIndexKey(prefix, spec.afterValue, spec.afterPk)
-    if c.cur.seek(target) and c.cur.key() == target:
-      discard c.cur.next()
+    if isUnique:
+      let target = buildUniqueIndexKey(prefix, spec.afterValue)
+      if c.cur.seek(target) and c.cur.key() == target:
+        let pkRes = col.vol.readString(c.cur.handle())
+        if pkRes.isErr:
+          c.owned.active = false
+          c.close()
+          return err(pkRes.error)
+        if (not spec.reverse and pkRes.value <= spec.afterPk) or
+            (spec.reverse and pkRes.value >= spec.afterPk):
+          discard c.cur.next()
+    else:
+      let target = buildIndexKey(prefix, spec.afterValue, spec.afterPk)
+      if c.cur.seek(target) and c.cur.key() == target:
+        discard c.cur.next()
   discard c.loadIndexEntry()
   if c.lastErr.isSome:
     let e = c.lastErr.get()

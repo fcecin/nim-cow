@@ -28,7 +28,7 @@ proc checkHeaderSlot(
   ## then the version and the flags.
   if not hasMagicAt(slot, 0, SegDataMagic):
     return scBadMagic
-  if crc32(slot.toOpenArray(0, SegSlotCrcPos - 1)) != loadU32LE(slot, SegSlotCrcPos):
+  if crc32c(slot.toOpenArray(0, SegSlotCrcPos - 1)) != loadU32LE(slot, SegSlotCrcPos):
     return scBad
   outVer = loadU32LE(slot, SegSlotVersionPos)
   outFlags = loadU32LE(slot, SegSlotFlagsPos)
@@ -93,7 +93,7 @@ proc makeHeaderSlot(segIdent: SegIdentity): array[SegHeaderSlotSize, byte] {.inl
   storeU32LE(result, SegSlotFlagsPos, 0'u32)
   storeU64LE(result, SegSlotIncarnationPos, segIdent.incarnation)
   storeU32LE(result, SegSlotTruncCountPos, segIdent.tailTruncCount)
-  storeU32LE(result, SegSlotCrcPos, crc32(result.toOpenArray(0, SegSlotCrcPos - 1)))
+  storeU32LE(result, SegSlotCrcPos, crc32c(result.toOpenArray(0, SegSlotCrcPos - 1)))
 
 proc makeDataHeader(segIdent: SegIdentity): array[SegHeaderSize, byte] {.inline.} =
   ## Returns the header of a new file. Both slots hold `segIdent`.
@@ -150,12 +150,12 @@ proc writeSegHeaderIo(f: OsFile, segIdent: SegIdentity): Result[void, CowError] 
 func recordCrcSeed(payloadLen: uint32): uint32 {.inline.} =
   var lenBuf: array[4, byte]
   storeU32LE(lenBuf, 0, payloadLen)
-  crc32Update(Crc32Init, lenBuf)
+  crc32cUpdate(Crc32Init, lenBuf)
 
 proc computeRecordCrc(payloadLen: uint32, data: openArray[byte]): uint32 {.inline.} =
   var c = recordCrcSeed(payloadLen)
   if data.len > 0:
-    c = crc32Update(c, data)
+    c = crc32cUpdate(c, data)
   not c
 
 proc recordPayloadCrcAtBuf(
@@ -173,7 +173,7 @@ proc buildRecordHeader(
   storeU32LE(result, RecFlagsPos, 0'u32)
   storeU32LE(result, RecPayloadLenPos, payloadLen)
   storeU32LE(result, RecTruncGenPos, recTruncGen)
-  let headerCrc = crc32(result.toOpenArray(0, RecHeaderCrcPos - 1))
+  let headerCrc = crc32c(result.toOpenArray(0, RecHeaderCrcPos - 1))
   storeU32LE(result, RecHeaderCrcPos, headerCrc)
   storeU32LE(result, RecPayloadCrcPos, payloadCrc)
 
@@ -208,7 +208,7 @@ proc checkRecordHeader(
     return rhcBad
   if not hasMagicAt(recHdrBytes, 0, SegRecMagic):
     return rhcBad
-  if crc32(recHdrBytes.toOpenArray(0, RecHeaderCrcPos - 1)) != loadU32LE(recHdrBytes, RecHeaderCrcPos):
+  if crc32c(recHdrBytes.toOpenArray(0, RecHeaderCrcPos - 1)) != loadU32LE(recHdrBytes, RecHeaderCrcPos):
     return rhcBad
   if loadU32LE(recHdrBytes, RecFlagsPos) != 0'u32:
     return rhcUnsupported
@@ -248,6 +248,7 @@ proc probeRecordHeaderAtDisk(
     exactRead, checkPlatformLimit: bool,
     outHdr: var RecHeader,
     outEnd: var int64,
+    ra: ptr ReadAheadReader = nil,
 ): Result[RecProbeStatus, CowError] {.gcsafe.} =
   ## Reads and checks the `CREC` header at `pos` within `[0, endLimit)`. Sets
   ## `outHdr` and `outEnd` whenever `checkRecordHeader` returns `rhcValid`
@@ -256,9 +257,14 @@ proc probeRecordHeaderAtDisk(
     return ok(rpsTruncHeader)
   var recHdrBytes: array[SegRecordHeaderSize, byte]
   if exactRead:
-    ?osPreadExact(f, addr recHdrBytes[0], SegRecordHeaderSize, pos)
+    if not ra.isNil:
+      ?ra[].readExactAt(addr recHdrBytes[0], SegRecordHeaderSize, pos)
+    else:
+      ?osPreadExact(f, addr recHdrBytes[0], SegRecordHeaderSize, pos)
   else:
-    let nRead = ?osPreadUpTo(f, addr recHdrBytes[0], SegRecordHeaderSize, pos)
+    let nRead =
+      if not ra.isNil: ?ra[].readUpToAt(addr recHdrBytes[0], SegRecordHeaderSize, pos)
+      else: ?osPreadUpTo(f, addr recHdrBytes[0], SegRecordHeaderSize, pos)
     if nRead < SegRecordHeaderSize:
       return ok(rpsEof)
   case checkRecordHeader(recHdrBytes, outHdr)
@@ -284,6 +290,7 @@ proc probeRecordPayloadAtDisk(
     exactRead: bool,
     chunk: var seq[byte],
     outPayload: ptr seq[byte] = nil,
+    ra: ptr ReadAheadReader = nil,
 ): Result[RecProbeStatus, CowError] {.gcsafe.} =
   ## Reads and CRC32C-verifies the payload of a record whose header was already
   ## validated by `probeRecordHeaderAtDisk`. Populates `outPayload[]` when
@@ -295,9 +302,14 @@ proc probeRecordPayloadAtDisk(
     outPayload[].setLen(payloadLen)
     if payloadLen > 0:
       if exactRead:
-        ?osPreadExact(f, addr outPayload[][0], payloadLen, bodyStart)
+        if not ra.isNil:
+          ?ra[].readExactAt(addr outPayload[][0], payloadLen, bodyStart)
+        else:
+          ?osPreadExact(f, addr outPayload[][0], payloadLen, bodyStart)
       else:
-        let nRead = ?osPreadUpTo(f, addr outPayload[][0], payloadLen, bodyStart)
+        let nRead =
+          if not ra.isNil: ?ra[].readUpToAt(addr outPayload[][0], payloadLen, bodyStart)
+          else: ?osPreadUpTo(f, addr outPayload[][0], payloadLen, bodyStart)
         if nRead < payloadLen:
           return ok(rpsEof)
     if computeRecordCrc(recHdr.payloadLen, outPayload[]) != recHdr.payloadCrc:
@@ -312,12 +324,17 @@ proc probeRecordPayloadAtDisk(
     while off < bodyEnd:
       let n = int(min(int64(chunk.len), bodyEnd - off))
       if exactRead:
-        ?osPreadExact(f, addr chunk[0], n, off)
+        if not ra.isNil:
+          ?ra[].readExactAt(addr chunk[0], n, off)
+        else:
+          ?osPreadExact(f, addr chunk[0], n, off)
       else:
-        let nRead = ?osPreadUpTo(f, addr chunk[0], n, off)
+        let nRead =
+          if not ra.isNil: ?ra[].readUpToAt(addr chunk[0], n, off)
+          else: ?osPreadUpTo(f, addr chunk[0], n, off)
         if nRead < n:
           return ok(rpsEof)
-      crc = crc32Update(crc, chunk.toOpenArray(0, n - 1))
+      crc = crc32cUpdate(crc, chunk.toOpenArray(0, n - 1))
       off += int64(n)
   if (not crc) != recHdr.payloadCrc:
     return ok(rpsBadCrc)
@@ -331,13 +348,14 @@ proc probeRecordAtDisk(
     outEnd: var int64,
     chunk: var seq[byte],
     outPayload: ptr seq[byte] = nil,
+    ra: ptr ReadAheadReader = nil,
 ): Result[RecProbeStatus, CowError] {.inline, gcsafe.} =
   let hdrSt = ?probeRecordHeaderAtDisk(
-    f, pos, endLimit, exactRead, checkPlatformLimit, outHdr, outEnd
+    f, pos, endLimit, exactRead, checkPlatformLimit, outHdr, outEnd, ra = ra
   )
   if hdrSt != rpsValid:
     return ok(hdrSt)
-  probeRecordPayloadAtDisk(f, pos, outHdr, exactRead, chunk, outPayload)
+  probeRecordPayloadAtDisk(f, pos, outHdr, exactRead, chunk, outPayload, ra = ra)
 
 func unsupportedRecordErr(segId: uint64, pos: int64): CowError =
   cowErr(
